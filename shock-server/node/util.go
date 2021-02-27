@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -84,6 +86,9 @@ func SortByteArray(b []byte) []byte {
 // FMOpen drop in replacement for os.Open that attempts to download files from locations stored in MongoDB
 func FMOpen(filepath string) (f *os.File, err error) {
 
+	// Function name - shorthand
+	fn := "FMOpen"
+
 	// try to read file from disk
 	f, err = os.Open(filepath) // this will also open a sym link from the cache location
 
@@ -91,101 +96,125 @@ func FMOpen(filepath string) (f *os.File, err error) {
 		return
 	}
 
+	log.Printf("(%s) No file in %s [log]", fn, filepath)
+	logger.Errorf("(%s) No file in %s [logger]", fn, filepath)
+
 	// extract UUID from path(should be path2UUID function really)
 	ext := path.Ext(filepath)                     // identify extension
 	filename := strings.TrimSuffix(filepath, ext) // find filename
 	uuid := path.Base(filename)                   // implement basename cmd
 
 	// update cache LRU info
+	logger.Errorf("(%s) Updating cache for %s [logger]", fn, uuid)
 	cache.Touch(uuid)
 
 	var nodeInstance, _ = Load(uuid)
 
 	// lock access to map
+	logger.Errorf("(%s) Locking access map %s [logger]", fn, uuid)
 	for true {
 		TransitMapMutex.Lock()
 		if !nodeInstance.CheckTransit() {
+			logger.Errorf("(%s) Checking transit: %s not in transit", fn, uuid)
 			break
 		}
 		TransitMapMutex.Unlock()
+		logger.Errorf("(%s) Checking transit: sleep for 1s (%s)", fn, uuid)
 		time.Sleep(1 * time.Second)
 	}
 	nodeInstance.SetInTransit()
 	TransitMapMutex.Unlock()
-
+	logger.Errorf("(%s) Unlocking access map for %s [logger]", fn, uuid)
+	logger.Errorf("(%s) Checking transit [%s]: %v [logger]", fn, uuid, nodeInstance.CheckTransit)
 	defer nodeInstance.UnSetInTransitLocked() // this is locked internally
 
 	// create the directory infrastructure for node and index
 	err = nodeInstance.Mkdir()
 	if err != nil {
+		logger.Errorf("(%s) Can not create directory for %s", fn, uuid)
 		return
 	}
 
 	success := false
+
+	log.Printf("(FMOpen) No file for %s , checking locations [log]", uuid)
+	logger.Errorf("(FMOpen) No file for %s , checking locations [logger]", uuid)
+
 LocationLoop:
 	for _, location := range nodeInstance.Locations {
 
+		log.Printf("(FMOpen) [%s] Checking for location %s [log]\n", uuid, location.ID)
+		logger.Errorf("(%s) [%s] Checking for location %s [logger]\n", fn, uuid, location.ID)
 		locationConfig, ok := conf.LocationsMap[location.ID]
 		if !ok {
-			err = fmt.Errorf("(FMOpen) location unknown %s", location.ID)
-			return
+			err = fmt.Errorf("(%s) [%s] location unknown %s", fn, uuid, location.ID)
+			logger.Errorf("(%s) %v [logger]", fn, err)
+			// return
+		} else {
+
+			var md5sum string
+			begin := time.Now()
+
+			// below are the location types that will allow streaming download, there are also batch
+			// download location types that are handled by external scripts
+			switch locationConfig.Type {
+			case "S3":
+				// err, md5sum = S3Download(uuid, nodeInstance, locationConfig)
+				logger.Errorf("(%) Starting S3Import for %s [%v]", fn, uuid, begin)
+				err, md5sum = S3Import(uuid, nodeInstance, locationConfig, filepath)
+
+			case "Azure":
+				err, md5sum = AzureDownload(uuid, nodeInstance, locationConfig)
+
+			case "Shock":
+				// this should be expanded to handle Shock servers sharing the same Mongo instance
+				logger.Errorf("(%s) Starting ShockDownload for %s [%v]", fn, uuid, begin)
+				err, md5sum = ShockDownload(uuid, nodeInstance, locationConfig)
+
+			// case "IRods"
+			// 	err, md5sum = IRodsDownload(uuid, nodeInstance, locationConfig)
+
+			case "Daos":
+				// this should call a DAOS downloader
+				err, md5sum = DaosDownload(uuid, nodeInstance)
+
+			default:
+				err = fmt.Errorf("(FMOpen) Location type %s not supported", locationConfig.Type)
+				logger.Errorf("(FMOpen) Location type %s not supported", locationConfig.Type)
+				err = nil
+				continue
+			}
+
+			// catch broken download
+			if err != nil {
+				err = fmt.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
+				logger.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
+				err = nil
+				continue
+			}
+
+			nodeMd5, ok := nodeInstance.File.Checksum["md5"]
+			if !ok { // if the node has no MD5 we cannot compare and no download will work, needs to be fixed
+				err = fmt.Errorf("(FMOpen) node %s has no MD5", nodeInstance.Id)
+				logger.Errorf("%s", err.Error())
+				return
+			}
+
+			if md5sum != "" {
+				if md5sum != nodeMd5 {
+					logger.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
+					continue LocationLoop
+				}
+			} else {
+				log.Printf("Missing md5sum, continue without verification\n")
+			}
+
+			success = true
+			duration := time.Now().Sub(begin)
+			logger.Infof("(FMOpen) %s downloaded, UUID: %s, duration: %d, size:%d", locationConfig.Type, uuid, int(duration.Seconds()), int(nodeInstance.File.Size))
+			// exit the loop
+			break LocationLoop
 		}
-
-		var md5sum string
-		begin := time.Now()
-
-		// below are the location types that will allow streaming download, there are also batch
-		// download location types that are handled by external scripts
-		switch locationConfig.Type {
-		case "S3":
-			err, md5sum = S3Download(uuid, nodeInstance, locationConfig)
-
-		case "Azure":
-			err, md5sum = AzureDownload(uuid, nodeInstance, locationConfig)
-
-		case "Shock":
-			// this should be expanded to handle Shock servers sharing the same Mongo instance
-			err, md5sum = ShockDownload(uuid, nodeInstance, locationConfig)
-
-		// case "IRods"
-		// 	err, md5sum = IRodsDownload(uuid, nodeInstance, locationConfig)
-
-		case "Daos":
-			// this should call a DAOS downloader
-			err, md5sum = DaosDownload(uuid, nodeInstance)
-
-		default:
-			err = fmt.Errorf("(FMOpen) Location type %s not supported", locationConfig.Type)
-			logger.Errorf("(FMOpen) Location type %s not supported", locationConfig.Type)
-			err = nil
-			continue
-		}
-
-		// catch broken download
-		if err != nil {
-			err = fmt.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
-			logger.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
-			err = nil
-			continue
-		}
-
-		nodeMd5, ok := nodeInstance.File.Checksum["md5"]
-		if !ok { // if the node has no MD5 we cannot compare and no download will work, needs to be fixed
-			err = fmt.Errorf("(FMOpen) node %s has no MD5", nodeInstance.Id)
-			logger.Errorf("%s", err.Error())
-			return
-		}
-
-		if md5sum != nodeMd5 {
-			logger.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
-			continue LocationLoop
-		}
-
-		success = true
-		duration := time.Now().Sub(begin)
-		logger.Infof("(FMOpen) %s downloaded, UUID: %s, duration: %d, size:%d", locationConfig.Type, uuid, int(duration.Seconds()), int(nodeInstance.File.Size))
-		// exit the loop
-		break LocationLoop
 
 	} // of for location loop
 
@@ -218,6 +247,7 @@ LocationLoop:
 		err = fmt.Errorf("(FMOpen) error opening file %s, after download d: %s", filepath, err.Error())
 		return
 	}
+
 	return
 }
 
@@ -345,6 +375,113 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 	}
 	tmpfile.Close()
 	return
+}
+
+// S3Download download a file and its indices from an S3 source
+func S3Import(uuid string, nodeInstance *Node, location *conf.LocationConfig, filepath string) (err error, md5sum string) {
+
+	functionName := "S3Import"
+
+	log.Printf("(%s) Downloading %s\n", functionName, uuid)
+	baseArgString := fmt.Sprintf("shockS3 --bucket=%s import %s",
+		location.Bucket, uuid)
+
+	args := strings.Fields(baseArgString)
+	cmd := exec.Command(args[0], args[1:]...)
+
+	lock_file := conf.PATH_CACHE + "/" + uuid + ".s3.import"
+	_, lock_err := os.Stat(lock_file)
+
+	// if lockfile wait till removed and return, otherwise create and proceed with import
+	if lock_err == nil {
+
+		wait_max_minutes := 5
+		counter := 0
+		waited_too_long := false
+		for {
+			_, lock_err := os.Stat(lock_file)
+
+			if counter >= wait_max_minutes {
+				log.Printf("(S3Import) [%v] reached max wait %v [%v]\n", uuid, counter, waited_too_long)
+				waited_too_long = true
+			}
+
+			if os.IsNotExist(err) || waited_too_long {
+				log.Printf("(S3Import) [%v] either no lock file [%v] or waited too long [%v]\n", uuid, lock_err, waited_too_long)
+				break
+			} else {
+				log.Printf("(S3Import) [%v] Waiting for 300s", uuid)
+				time.Sleep(300 * time.Second)
+				counter = counter + 1
+			}
+
+		}
+
+		return
+	}
+
+	lf, err := os.Create(lock_file)
+	lf.Close()
+	if err != nil {
+		return
+	} else {
+		log.Printf("(%s) [%s] Creating lock file %s\n", functionName, uuid, lock_file)
+	}
+
+	log.Printf("(%s) [%s] Command: %s\n", functionName, uuid, cmd)
+	// passing parameters to external program via ENV variables, see https://boto3.amazonaws.com/v1/documentation/api/latest/guide/configuration.html
+	// this is more secure than cmd-line
+	envS3Access := fmt.Sprintf("S3_ACCESS_KEY=%s", location.AuthKey)
+	envS3Secret := fmt.Sprintf("S3_SECRET_KEY=%s", location.SecretKey)
+	envS3URL := fmt.Sprintf("S3_ENDPOINT_URL=%s", location.URL)
+	envShockData := fmt.Sprintf("SHOCK_DATA_DIR=%s", conf.PATH_DATA)
+	envShockCache := fmt.Sprintf("SHOCK_CACHE_DIR=%s", conf.PATH_CACHE)
+	newEnv := append(os.Environ(), envS3Access, envS3Secret, envS3URL, envShockData, envShockCache)
+	cmd.Env = newEnv
+
+	// run and capture the output
+
+	logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
+	out, err := cmd.Output()
+	log.Printf("(%s) Output:%s\n", functionName, out)
+
+	if err != nil {
+		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
+		log.Printf("(%s) [%s] Error: %s\n", functionName, uuid, err)
+		//fmt.Printf("(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err.Error())
+		// remove lock file
+		os.Remove(lock_file)
+		return
+	}
+
+	logger.Debug(1, "(%s) Status: %s\n", functionName, out)
+
+	//md5sum = fmt.Sprintf("%s", string(out))
+
+	// md5 command
+
+	err = os.Remove(lock_file)
+
+	if err != nil {
+		log.Printf("(%s) Error %v removing lock file %v\n", functionName, err, lock_file)
+	}
+	cmd = exec.Command("md5sum", filepath)
+	out, err = cmd.Output()
+	if err != nil {
+		log.Printf("(%s) Error compute md5 sum for %s : %v", functionName, uuid, err)
+		log.Printf("(%s) Command %s", functionName, cmd)
+	}
+	re := regexp.MustCompile(`^([^\s]+)`)
+	match := re.FindAll([]byte(out), -1)
+
+	// md5sum, _ = regexp.MatchString(`, out)
+	md5sum = strings.TrimRight(string(match[0][0:32]), "\r\n")
+	log.Printf("(%s) md5 for %s: %s (%s)\n", functionName, uuid, out, err)
+	log.Printf("(%s) md5 command: %s\n", functionName, cmd)
+
+	// remove lock file
+
+	return nil, md5sum
 }
 
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
@@ -706,12 +843,15 @@ func DaosDownload(uuid string, nodeInstance *Node) (err error, md5sum string) {
 // ShockDownload download a file from a Shock server
 func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfig) (err error, md5sum string) {
 
+	// Shorthand for print statements
+	fn := "ShockDownload"
+
 	itemkey := fmt.Sprintf("%s.data", uuid)
 	indexfile := fmt.Sprintf("%s.idx.zip", uuid) // the zipped contents of the idx directory in S3
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		log.Fatalf("(ShockDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -739,6 +879,8 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	request, err := http.NewRequest("GET", url, nil)
 	// ...
 	request.Header.Add("authorization", authkey)
+
+	log.Printf("(%s) Request %s", fn, url)
 	resp, err := client.Do(request)
 
 	// For control over proxies, TLS configuration, keep-alives, compression, and other settings, create a Transport:
@@ -760,8 +902,10 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 
 	// Check server response
 	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("bad status: %s", resp.Status)
+		err = fmt.Errorf("(%s) bad status: %s", fn, resp.Status)
 		return
+	} else {
+		log.Printf("(%s) Request status: %v", fn, resp.Status)
 	}
 
 	// Writer the body to file
@@ -773,6 +917,7 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 
 	md5sum = fmt.Sprintf("%x", md5h.Sum(nil))
 
+	log.Printf("(%s) moving file in place [%s]", fn, tmpfile.Name)
 	err = handleDataFile(tmpfile.Name(), uuid, "ShockDownload")
 	if err != nil {
 		logger.Debug(3, "(ShockDownload) error moving directory structure and symkink into place for : %s [Err: %s]", uuid, err.Error())
@@ -783,9 +928,12 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	// now download the indices
 	tmpfile.Close()
 
+	// SKIP INDEX - not supported
+	return
+
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		log.Fatalf("(ShockDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -921,7 +1069,7 @@ func handleIdxZipFile(fp *os.File, uuid string, funcName string) (err error) {
 	// add sym link from cacheItemPath to itemPath
 	err = os.Symlink(cacheindexpath+"/idx", indexpath+"/idx")
 	if err != nil {
-		log.Fatalf("(%s) Unable to create symlink from %s to %s, %s", funcName, cacheindexpath, indexpath, err.Error())
+		log.Printf("(%s) ERROR Unable to create symlink from %s to %s, %s", funcName, cacheindexpath, indexpath, err.Error())
 		return
 	}
 
@@ -998,7 +1146,7 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 	// add sym link from cacheItemPath to itemPath
 	err = os.Symlink(cacheitemfile, itemfile)
 	if err != nil {
-		log.Fatalf("(%s) Unable to create symlink from %s to %s, %s", funcName, cacheitemfile, itemfile, err.Error())
+		log.Printf("(%s) ERROR Unable to create symlink from %s to %s, %s", funcName, cacheitemfile, itemfile, err.Error())
 		return
 	}
 	//logger.Infof("(FMOpen-> handleDataFile) created symlink")
@@ -1027,6 +1175,7 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 // CheckTransit - return true if Node is currently being uploaded to an external Location
 func (node *Node) CheckTransit() (locked bool) {
 	_, locked = conf.TransitMap[node.Id]
+	logger.Errorf("CheckTransit) %s = %v", node.Id, locked)
 	return
 }
 
