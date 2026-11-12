@@ -70,3 +70,33 @@ func TestParseMultipartFormValueTooLarge(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("param attributes_str is larger than the limit of %d bytes", MaxFormValueBytes), err.Error())
 	}
 }
+
+func TestParseMultipartFormValuesTotalLimit(t *testing.T) {
+	mib := 1024 * 1024
+	half := strings.Repeat("x", MaxFormValuesTotalBytes/2)
+	twelve := strings.Repeat("y", 12*mib)
+
+	// exactly at the total limit
+	params, _, err := ParseMultipartForm(formRequest(t, [][2]string{{"attributes_str", half}, {"tags", half}}))
+	assert.NoError(t, err)
+	assert.Len(t, params, 2)
+
+	tooLarge := fmt.Sprintf("params are larger than the total limit of %d bytes", MaxFormValuesTotalBytes)
+	for name, fields := range map[string][][2]string{
+		"one_byte_over":          {{"attributes_str", half}, {"tags", half}, {"format", "a"}},
+		"each_under_value_limit": {{"attributes_str", twelve}, {"tags", twelve}, {"format", twelve}},
+		"many_small_values": func() [][2]string {
+			var f [][2]string
+			for i := 0; i < 33; i++ {
+				f = append(f, [2]string{"tags", strings.Repeat("z", mib)})
+			}
+			return f
+		}(),
+	} {
+		params, _, err := ParseMultipartForm(formRequest(t, fields))
+		assert.Nil(t, params, name)
+		if assert.Error(t, err, name) {
+			assert.Equal(t, tooLarge, err.Error(), name)
+		}
+	}
+}

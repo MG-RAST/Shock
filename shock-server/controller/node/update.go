@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -123,6 +124,17 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return
 		}
+	}
+
+	if err = node.CheckSourcesReadable(u, node.VirtualSources(params)); err != nil {
+		err_msg := "err@node_Update: (CheckSourcesReadable) id=" + id + ": " + err.Error()
+		logger.Error(err_msg)
+		if errors.Is(err, node.ErrSourceUnauthorized) {
+			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+		} else {
+			responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+		}
+		return
 	}
 
 	err = n.Update(params, files, true)

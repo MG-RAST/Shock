@@ -309,6 +309,11 @@ func parseAclRequestTyped(r *http.Request, create bool) (ids []string, err error
 		return nil, errors.New("Action requires list of comma separated usernames in 'users' parameter")
 	}
 	for _, v := range users {
+		if v == "" {
+			return nil, errors.New("empty username in 'users' parameter")
+		}
+	}
+	for _, v := range users {
 		if util.IsUUID(v) {
 			ids = append(ids, v)
 		} else if create {

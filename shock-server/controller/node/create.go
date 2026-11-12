@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -121,6 +122,18 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 					responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 					return
 				}
+				// a virtual node's data is read from its sources
+				if n.File.Virtual {
+					if err := node.CheckSourcesReadable(u, n.File.VirtualParts); err != nil {
+						logger.Error("err@node_Create: (download_url) id=" + id + ": " + err.Error())
+						if errors.Is(err, node.ErrSourceUnauthorized) {
+							responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+						} else {
+							responder.RespondWithError(w, r, http.StatusInternalServerError, err.Error())
+						}
+						return
+					}
+				}
 				if n.HasFile() && !n.HasFileLock() {
 					nodeIds = append(nodeIds, n.Id)
 					totalBytes += n.File.Size
@@ -182,6 +195,11 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	// Create node
 	n, err := node.CreateNodeUpload(u, params, files)
+	if errors.Is(err, node.ErrSourceUnauthorized) {
+		logger.Error("err@node_Create: (node.CreateNodeUpload) " + err.Error())
+		responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+		return
+	}
 	if err != nil {
 		err_msg := "err@node_Create: (node.CreateNodeUpload) " + err.Error()
 		logger.Error(err_msg)

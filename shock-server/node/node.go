@@ -117,6 +117,48 @@ func (node *Node) DBInit() {
 	}
 }
 
+// ErrSourceUnauthorized is returned (wrapped) by CheckSourcesReadable when the
+// user may not read one of the source nodes.
+var ErrSourceUnauthorized = errors.New(e.UnAuth)
+
+// CanRead reports whether u may read the node, with the same rules as
+// GET /node/{id}: owner, admin, a user in the read ACL, or public read.
+func (node *Node) CanRead(u *user.User) bool {
+	rights := node.Acl.Check(u.Uuid)
+	prights := node.Acl.Check("public")
+	return rights["read"] || u.Admin || node.Acl.Owner == u.Uuid || prights["read"]
+}
+
+// VirtualSources returns the source node ids of a type=virtual request, or nil.
+func VirtualSources(params map[string]string) []string {
+	if params["type"] != "virtual" {
+		return nil
+	}
+	if source, hasSource := params["source"]; hasSource {
+		return strings.Split(source, ",")
+	}
+	return nil
+}
+
+// CheckSourcesReadable returns an error wrapping ErrSourceUnauthorized if u may
+// not read every existing node in ids. Unknown ids are left to the caller.
+func CheckSourcesReadable(u *user.User, ids []string) (err error) {
+	if len(ids) == 0 {
+		return
+	}
+	nodes := Nodes{}
+	if _, err = dbFind(db.M{"id": db.M{"$in": ids}}, &nodes, "", nil); err != nil {
+		return
+	}
+	for _, n := range nodes {
+		if !n.CanRead(u) {
+			logger.Error("err@CheckSourcesReadable: (Authenticate) id=" + n.Id + ": " + e.UnAuth)
+			return fmt.Errorf("%w: source node %s", ErrSourceUnauthorized, n.Id)
+		}
+	}
+	return
+}
+
 func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFiles) (node *Node, err error) {
 	// if copying node or creating subset node from parent, check if user has rights to the original node
 
@@ -173,6 +215,10 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 			err = fmt.Errorf("parentNode auth error")
 			return
 		}
+	}
+
+	if err = CheckSourcesReadable(u, VirtualSources(params)); err != nil {
+		return
 	}
 
 	node = New("")

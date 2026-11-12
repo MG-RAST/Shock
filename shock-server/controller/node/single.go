@@ -2,6 +2,7 @@ package node
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -84,6 +85,20 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 
 	// Gather query params
 	query := r.URL.Query()
+
+	// a virtual node's data is read from its sources: serving it needs read rights on every source
+	if n.File.Virtual && (query.Has("download") || query.Has("download_raw") || query.Has("download_url") || query.Has("download_post")) {
+		if err = node.CheckSourcesReadable(u, n.File.VirtualParts); err != nil {
+			err_msg := "err@node_Read: (CheckSourcesReadable) id=" + id + ": " + err.Error()
+			logger.Error(err_msg)
+			if errors.Is(err, node.ErrSourceUnauthorized) {
+				responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+			} else {
+				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+			}
+			return
+		}
+	}
 	// set defaults
 	filename := n.Id
 	if n.File.Name != "" {
