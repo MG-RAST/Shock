@@ -84,8 +84,10 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// need delete rights to set expiration
-	if _, hasExpiration := params["expiration"]; hasExpiration {
+	// need delete rights to set or remove expiration
+	_, hasExpiration := params["expiration"]
+	_, hasRemoveExpiration := params["remove_expiration"]
+	if hasExpiration || hasRemoveExpiration {
 		if rights["delete"] == false && u.Admin == false && n.Acl.Owner != u.Uuid && prights["delete"] == false {
 			logger.Error("err@node_Update: (Authenticate) id=" + id + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)

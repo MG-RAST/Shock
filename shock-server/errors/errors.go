@@ -12,6 +12,7 @@ var (
 const (
 	// Authentication and authorization
 	InvalidAuth    = "Invalid Auth Header"
+	InvalidCredentials = "Invalid credentials"
 	UnAuth         = "User Unauthorized"
 	NoAuth         = "No Authorization"
 	InvalidToken   = "Invalid token"

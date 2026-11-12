@@ -41,6 +41,7 @@ func Authenticate(header string) (u *user.User, err error) {
 		return
 	}
 
+	badCredentials := false
 	for _, auth := range authMethods {
 		u, err = auth(header)
 		if err != nil {
@@ -50,6 +51,9 @@ func Authenticate(header string) (u *user.User, err error) {
 				return
 			}
 
+			if err.Error() == e.InvalidCredentials {
+				badCredentials = true
+			}
 			// log actual error, return consistant invalid auth to user
 			logger.Error("Err@auth.Authenticate: " + err.Error())
 			continue
@@ -65,6 +69,9 @@ func Authenticate(header string) (u *user.User, err error) {
 	if conf.DEBUG_AUTH {
 		err = fmt.Errorf("(Authenticate) No authMethod matched (count: %d)", len(authMethods))
 		return
+	}
+	if badCredentials {
+		return nil, errors.New(e.InvalidCredentials)
 	}
 	return nil, errors.New(e.InvalidAuth)
 }

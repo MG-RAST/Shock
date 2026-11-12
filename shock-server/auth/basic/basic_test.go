@@ -6,6 +6,8 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/auth/basic"
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
+	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/stretchr/testify/assert"
 )
@@ -169,4 +171,35 @@ func TestDecodeHeaderWithDebug(t *testing.T) {
 	_, _, err = basic.DecodeHeader(invalidFormatHeader)
 	assert.Error(t, err, "Decoding header with invalid format should error")
 	assert.Contains(t, err.Error(), "(basic/DecodeHeader)", "Error message should contain debug info")
+}
+
+// TestAuthUnknownCredentials checks that a well-formed header whose username
+// and password match no user is reported as invalid credentials, and that a
+// malformed header or another lookup error is not.
+func TestAuthUnknownCredentials(t *testing.T) {
+	originalMock := basic.MockFindByUsernamePassword
+	defer func() { basic.MockFindByUsernamePassword = originalMock }()
+
+	lookupErr := db.ErrNotFound
+	basic.MockFindByUsernamePassword = func(username, password string) (*user.User, error) {
+		return &user.User{}, lookupErr
+	}
+
+	u, err := basic.Auth("Basic aW52YWxpZDppbnZhbGlk") // invalid:invalid
+	assert.Nil(t, u)
+	if assert.Error(t, err) {
+		assert.Equal(t, e.InvalidCredentials, err.Error())
+	}
+
+	u, err = basic.Auth("Basic dGVzdF91c2Vy") // test_user, no colon
+	assert.Nil(t, u)
+	if assert.Error(t, err) {
+		assert.Equal(t, e.InvalidAuth, err.Error())
+	}
+
+	lookupErr = assert.AnError
+	_, err = basic.Auth("Basic aW52YWxpZDppbnZhbGlk")
+	if assert.Error(t, err) {
+		assert.NotEqual(t, e.InvalidCredentials, err.Error())
+	}
 }
