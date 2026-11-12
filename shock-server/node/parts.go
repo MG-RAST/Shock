@@ -82,6 +82,9 @@ func (node *Node) addVirtualParts(ids []string) (err error) {
 }
 
 func (node *Node) addPart(n int, file *file.FormFile) (err error) {
+	if n < 0 {
+		return errors.New("part number out of range: " + strconv.Itoa(n+1))
+	}
 	if n >= node.Parts.Count && !node.Parts.VarLen {
 		return errors.New("part number is greater than node length: " + strconv.Itoa(node.Parts.Length))
 	}

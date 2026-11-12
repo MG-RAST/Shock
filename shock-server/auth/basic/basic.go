@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/user"
 )
@@ -88,11 +89,15 @@ func Auth(header string) (u *user.User, err error) {
 
 	// Use mock if provided
 	if MockFindByUsernamePassword != nil {
-		return MockFindByUsernamePassword(username, password)
+		u, err = MockFindByUsernamePassword(username, password)
+	} else {
+		u, err = user.FindByUsernamePassword(username, password)
 	}
-
-	u, err = user.FindByUsernamePassword(username, password)
 	if err != nil {
+		// well-formed header, but no user matches the username and password
+		if db.IsNotFound(err) {
+			return nil, errors.New(e.InvalidCredentials)
+		}
 		if conf.DEBUG_AUTH {
 			err = fmt.Errorf("(Basic/Auth) user.FindByUsernamePassword returned: %s", err.Error())
 		}

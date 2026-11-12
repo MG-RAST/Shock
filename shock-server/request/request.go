@@ -79,6 +79,10 @@ func AuthError(err error, w http.ResponseWriter, r *http.Request) error {
 	if err.Error() == e.InvalidAuth {
 		return responder.RespondWithError(w, r, http.StatusBadRequest, "Invalid authorization header or content")
 	}
+	// well-formed header with unknown username or wrong password
+	if err.Error() == e.InvalidCredentials {
+		return responder.RespondWithError(w, r, http.StatusUnauthorized, "Invalid authorization header or content")
+	}
 	err_msg := "Error at Auth: " + err.Error()
 	logger.Error(err_msg)
 	return responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)

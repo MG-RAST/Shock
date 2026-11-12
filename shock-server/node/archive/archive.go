@@ -21,7 +21,7 @@ import (
 
 var validUncompress = []string{"gzip", "bzip2"}
 var validCompress = []string{"gzip", "zip"}
-var validToArchive = []string{"zip", "tar"}
+var validToArchive = []string{"zip", "tar", "tar.gz"}
 var validArchive = []string{"zip", "tar", "tar.gz", "tar.bz2"}
 var ArchiveList = strings.Join(validArchive, ", ")
 
@@ -211,8 +211,22 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 
 func ArchiveReader(format string, files []*file.FileInfo) (outReader io.ReadCloser) {
 	pReader, pWriter := io.Pipe()
-	if format == "tar" {
-		tWriter := tar.NewWriter(pWriter)
+	if format == "tar" || format == "tar.gz" {
+		// tar.gz is the same tar stream written through gzip
+		var out io.Writer = pWriter
+		var gWriter *gzip.Writer
+		if format == "tar.gz" {
+			gWriter = gzip.NewWriter(pWriter)
+			out = gWriter
+		}
+		tWriter := tar.NewWriter(out)
+		closeTar := func() {
+			tWriter.Close()
+			if gWriter != nil {
+				gWriter.Close()
+			}
+			pWriter.Close()
+		}
 		go func() {
 			fileNames := map[string]int{}
 			for _, f := range files {
@@ -227,8 +241,7 @@ func ArchiveReader(format string, files []*file.FileInfo) (outReader io.ReadClos
 				err := tWriter.WriteHeader(fHdr)
 				if err != nil {
 					logger.Error("(ArchiveReader) tWriter.WriteHeader returned: " + err.Error())
-					tWriter.Close()
-					pWriter.Close()
+					closeTar()
 					return
 				}
 				io.Copy(tWriter, f.Body)
@@ -241,8 +254,7 @@ func ArchiveReader(format string, files []*file.FileInfo) (outReader io.ReadClos
 					}
 				}
 			}
-			tWriter.Close()
-			pWriter.Close()
+			closeTar()
 		}()
 	} else if format == "zip" {
 		zWriter := zip.NewWriter(pWriter)
