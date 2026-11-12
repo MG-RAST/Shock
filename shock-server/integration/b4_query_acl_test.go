@@ -5,6 +5,8 @@ package integration_test
 // (ReadMany, parseOption, parseTypedValue, RangeRegex) and
 // shock-server/controller/node/acl/acl.go as it is today (mgo + MongoDB 5.0),
 // using only the HTTP API so they can be re-run unchanged after the driver swap.
+// Since ReadMany uses the query compiler (shock-server/query), the assertions
+// whose expectations deliberately changed are marked "B4: behaviour changed".
 //
 // Notes on today's query syntax (pinned below):
 //   - ranges use ';' as separator and '[' / ']' as inclusive/exclusive brackets
@@ -400,24 +402,23 @@ func TestB4QueryWildcards(t *testing.T) {
 	assert.ElementsMatch(t, []string{xxabc}, qaclB4Q(t, tag, "num", "1*"))
 }
 
-// Inputs that make parseOption panic. net/http recovers the handler panic
-// and closes the connection, so the client gets no HTTP response at all.
+// Inputs that made the old parseOption panic (net/http recovered the handler
+// panic and closed the connection, so the client got no HTTP response at all).
 func TestB4QueryPanickingValues(t *testing.T) {
 	tag := qaclB4Tag(t)
 	qaclB4Attrs(t, user1Auth, tag, map[string]interface{}{"name": "x"})
-	client := &http.Client{Timeout: 10 * time.Second}
-	for _, val := range []string{"*", "!"} {
-		v := url.Values{"qtag": {tag}, "name": {val}}
-		req, err := http.NewRequest("GET", serverURL+"/node?query&"+v.Encode(), nil)
-		qaclB4R.NoError(t, err)
-		req.Header.Set("Authorization", user1Auth)
-		resp, err := client.Do(req)
-		if resp != nil {
-			resp.Body.Close()
+	for _, mode := range []string{"query", "querynode"} {
+		key := "name"
+		if mode == "querynode" {
+			key = "attributes.name"
 		}
-		// CURRENT BEHAVIOUR (possible bug): "*" slices value[1:0] and "!"
-		// indexes an empty string in parseOption -> panic, no response.
-		assert.Error(t, err, "value %q: expected the connection to be dropped", val)
+		for _, val := range []string{"*", "!", "!*"} {
+			v := url.Values{"qtag": {tag}, key: {val}}
+			pr, _ := qaclB4List(t, user1Auth, mode, v)
+			// B4: behaviour changed: panic, connection dropped without a response -> 400 with a message
+			assert.Equal(t, http.StatusBadRequest, pr.Status, "%s value %q", mode, val)
+			assert.NotEmpty(t, pr.Error, "%s value %q", mode, val)
+		}
 	}
 	// server keeps serving
 	assert.Equal(t, http.StatusOK, qaclB4Status(t, "GET", "/", ""))
@@ -544,7 +545,9 @@ func TestB4QuerynodeNodeFields(t *testing.T) {
 	assert.ElementsMatch(t, []string{fileA, fileB}, q("attributes.color", ""))
 	assert.ElementsMatch(t, []string{fileB}, q("id", fileB))
 	// a key without "attributes." prefix addresses the node document, not attributes
-	assert.Empty(t, q("color", "red"))
+	// B4: behaviour changed: unknown node field -> 200 with no matches -> 400 (field allowlist)
+	pr, _ := qaclB4List(t, user1Auth, "querynode", url.Values{"attributes.qtag": {tag}, "color": {"red"}})
+	assert.Equal(t, http.StatusBadRequest, pr.Status)
 }
 
 func TestB4QuerynodeCreatedOnRanges(t *testing.T) {
@@ -573,9 +576,9 @@ func TestB4QuerynodeCreatedOnRanges(t *testing.T) {
 }
 
 func TestB4QuerynodeRegexMetacharacters(t *testing.T) {
-	// S8-ESCAPE: expected to change
-	// Wildcard values are inserted into a $regex unescaped today, so regex
-	// metacharacters in the value are interpreted.
+	// B4: behaviour changed: wildcard values were inserted into a $regex
+	// unescaped, so regex metacharacters were interpreted -> the text around
+	// the leading/trailing '*' is now matched literally.
 	tag := qaclB4Tag(t)
 	mk := func(name string) string {
 		t.Helper()
@@ -590,24 +593,24 @@ func TestB4QuerynodeRegexMetacharacters(t *testing.T) {
 	paren := mk("(x")
 	q := func(kv ...string) []string { t.Helper(); return qaclB4QN(t, user1Auth, tag, kv...) }
 
-	// S8-ESCAPE: expected to change -- "." matches any char: a.c* also matches abc
-	assert.ElementsMatch(t, []string{aDotC, abc}, q("file.name", "a.c*"))
-	assert.ElementsMatch(t, []string{aDotC, abc}, q("file.name", "*a.c*"))
-	// S8-ESCAPE: expected to change -- "+" is a quantifier: a+b* = ^a+b, which
-	// matches abc and aab but NOT the literal "a+b"
-	assert.ElementsMatch(t, []string{abc, aab}, q("file.name", "a+b*"))
-	// S8-ESCAPE: expected to change -- same on attributes in query mode
-	assert.ElementsMatch(t, []string{aDotC, abc}, qaclB4Q(t, tag, "name", "a.c*"))
-	assert.ElementsMatch(t, []string{abc, aab}, qaclB4Q(t, tag, "name", "a+b*"))
-	// S8-ESCAPE: expected to change -- negated wildcard is a regex as well
-	assert.ElementsMatch(t, []string{aPlusB, aab, paren}, q("file.name", "!a.c*"))
+	// B4: behaviour changed: "." matched any char (a.c* also matched abc) -> literal "."
+	assert.ElementsMatch(t, []string{aDotC}, q("file.name", "a.c*"))
+	assert.ElementsMatch(t, []string{aDotC}, q("file.name", "*a.c*"))
+	// B4: behaviour changed: "+" was a quantifier (a+b* = ^a+b matched abc and
+	// aab but NOT "a+b") -> literal "+", matches only "a+b"
+	assert.ElementsMatch(t, []string{aPlusB}, q("file.name", "a+b*"))
+	// B4: behaviour changed: same on attributes in query mode ({a.c, abc} / {abc, aab} -> literal)
+	assert.ElementsMatch(t, []string{aDotC}, qaclB4Q(t, tag, "name", "a.c*"))
+	assert.ElementsMatch(t, []string{aPlusB}, qaclB4Q(t, tag, "name", "a+b*"))
+	// B4: behaviour changed: negated wildcard was a regex as well (excluded abc) -> literal
+	assert.ElementsMatch(t, []string{abc, aPlusB, aab, paren}, q("file.name", "!a.c*"))
 
-	// S8-ESCAPE: expected to change -- invalid regexes make MongoDB fail -> 400
-	for _, val := range []string{"(x*", "*(x", "[x*", "!(x*"} {
-		v := url.Values{"attributes.qtag": {tag}, "file.name": {val}}
-		pr, _ := qaclB4List(t, user1Auth, "querynode", v)
-		assert.Equal(t, http.StatusBadRequest, pr.Status, "value %q", val)
-	}
+	// B4: behaviour changed: invalid regexes made MongoDB fail -> 400; now
+	// literal text, 200
+	assert.ElementsMatch(t, []string{paren}, q("file.name", "(x*"))
+	assert.ElementsMatch(t, []string{paren}, q("file.name", "*(x"))
+	assert.Empty(t, q("file.name", "[x*"))
+	assert.ElementsMatch(t, []string{aDotC, abc, aPlusB, aab}, q("file.name", "!(x*"))
 }
 
 // ---------------------------------------------------------------------------
@@ -702,8 +705,11 @@ func TestB4PaginationOrderAndDirection(t *testing.T) {
 	assert.Equal(t, asc, q("query", url.Values{"qtag": {tag}, "order": {"rank"}, "direction": {"asc"}}))
 	assert.Equal(t, desc, q("query", url.Values{"qtag": {tag}, "order": {"rank"}, "direction": {"desc"}}))
 	assert.Equal(t, desc, q("query", url.Values{"qtag": {tag}, "order": {"rank"}}))
-	// anything but exactly "asc" means descending
-	assert.Equal(t, desc, q("query", url.Values{"qtag": {tag}, "order": {"rank"}, "direction": {"ASC"}}))
+	// B4: behaviour changed: anything but exactly "asc" meant descending -> only "asc"/"desc" are accepted, else 400
+	for _, d := range []string{"ASC", "descending", ""} {
+		pr, _ := qaclB4List(t, user1Auth, "query", url.Values{"qtag": {tag}, "order": {"rank"}, "direction": {d}})
+		assert.Equal(t, http.StatusBadRequest, pr.Status, "direction %q", d)
+	}
 	// querynode mode: order is a node field path
 	assert.Equal(t, asc, q("querynode", url.Values{"attributes.qtag": {tag}, "order": {"attributes.rank"}, "direction": {"asc"}}))
 	assert.Equal(t, desc, q("querynode", url.Values{"attributes.qtag": {tag}, "order": {"attributes.rank"}}))
@@ -723,28 +729,35 @@ func TestB4PaginationLimitEdgeCases(t *testing.T) {
 	ids := qaclB4MakeRanked(t, tag, 5)
 	newestFirst := qaclB4Reverse(ids)
 
-	// limit=0 means "no limit" in MongoDB
+	// B4: behaviour changed: limit=0 meant "no limit" (reported limit 0) -> clamped to the maximum page size 1000
 	pr, got := qaclB4List(t, user1Auth, "query", url.Values{"qtag": {tag}, "limit": {"0"}})
 	assert.Equal(t, http.StatusOK, pr.Status)
-	assert.Equal(t, 0, pr.Limit)
+	assert.Equal(t, 1000, pr.Limit)
 	assert.Equal(t, 5, pr.TotalCount)
 	assert.Equal(t, newestFirst, got)
 
-	// non-numeric limit/offset parse to 0
-	pr, got = qaclB4List(t, user1Auth, "query", url.Values{"qtag": {tag}, "limit": {"abc"}, "offset": {"xyz"}})
+	// B4: behaviour changed: limits above the maximum were passed through -> clamped to 1000
+	pr, got = qaclB4List(t, user1Auth, "query", url.Values{"qtag": {tag}, "limit": {"5000"}})
 	assert.Equal(t, http.StatusOK, pr.Status)
-	assert.Equal(t, 0, pr.Limit)
-	assert.Equal(t, 0, pr.Offset)
+	assert.Equal(t, 1000, pr.Limit)
 	assert.Equal(t, newestFirst, got)
 
-	// negative limit: single batch of |limit| documents
-	pr, got = qaclB4List(t, user1Auth, "query", url.Values{"qtag": {tag}, "limit": {"-2"}})
-	assert.Equal(t, http.StatusOK, pr.Status)
-	assert.Equal(t, -2, pr.Limit)
-	assert.Equal(t, 5, pr.TotalCount)
-	assert.Equal(t, newestFirst[0:2], got)
+	// B4: behaviour changed: non-numeric limit/offset parsed to 0 (no limit) -> 400
+	for _, v := range []url.Values{
+		{"qtag": {tag}, "limit": {"abc"}, "offset": {"xyz"}},
+		{"qtag": {tag}, "limit": {"abc"}},
+		{"qtag": {tag}, "offset": {"xyz"}},
+		{"qtag": {tag}, "limit": {"2.5"}},
+	} {
+		pr, _ = qaclB4List(t, user1Auth, "query", v)
+		assert.Equal(t, http.StatusBadRequest, pr.Status, "%v", v)
+	}
 
-	// negative offset is rejected by MongoDB -> 400
+	// B4: behaviour changed: negative limit returned a single batch of |limit| documents (reported limit -2) -> 400
+	pr, _ = qaclB4List(t, user1Auth, "query", url.Values{"qtag": {tag}, "limit": {"-2"}})
+	assert.Equal(t, http.StatusBadRequest, pr.Status)
+
+	// negative offset is rejected -> 400 (by MongoDB before, by the query compiler now)
 	pr, _ = qaclB4List(t, user1Auth, "query", url.Values{"qtag": {tag}, "offset": {"-1"}})
 	assert.Equal(t, http.StatusBadRequest, pr.Status)
 }
