@@ -26,7 +26,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"github.com/MG-RAST/golib/httpclient"
 	"github.com/jum/tinyftp"
 )
 
@@ -278,9 +277,14 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 	}
 }
 
+// urlClient fetches upload_url sources. It uses the default transport (TLS
+// verification, proxy from environment, dial and handshake timeouts) and no
+// overall timeout, since remote files can be large.
+var urlClient = &http.Client{}
+
 func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
-	u, _ := url.Parse(urlStr)
-	if (u.Scheme == "") || (u.Host == "") || (u.Path == "") {
+	u, perr := url.Parse(urlStr)
+	if perr != nil || (u.Scheme == "") || (u.Host == "") || (u.Path == "") {
 		return "", nil, errors.New("Not a valid url: " + urlStr)
 	}
 	pathParts := strings.Split(strings.TrimRight(u.Path, "/"), "/")
@@ -288,12 +292,13 @@ func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
 	cleanPath := strings.Join(pathParts, "/")
 
 	if (u.Scheme == "http") || (u.Scheme == "https") {
-		res, err := httpclient.Get(u.String(), httpclient.Header{}, nil, nil)
+		res, err := urlClient.Get(u.String())
 		if err != nil {
-			return "", nil, errors.New("httpclient returned: " + err.Error())
+			return "", nil, errors.New("http get returned: " + err.Error())
 		}
 		if res.StatusCode != 200 { //err in fetching data
-			resbody, _ := ioutil.ReadAll(res.Body)
+			resbody, _ := ioutil.ReadAll(io.LimitReader(res.Body, 4096))
+			res.Body.Close()
 			return "", nil, fmt.Errorf("url=%s, res=%s", u.String(), resbody)
 		}
 		return fileName, res.Body, err
