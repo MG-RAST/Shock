@@ -1,6 +1,7 @@
 package node
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,8 +9,10 @@ import (
 	"path"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
+	sc "github.com/MG-RAST/Shock/clients/shock-go"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
@@ -24,7 +27,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	sc "github.com/MG-RAST/go-shock-client"
 	"github.com/go-chi/chi/v5"
 	mgo "gopkg.in/mgo.v2"
 )
@@ -612,11 +614,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		var authToken string
-		if _, hasAuth := r.Header["Authorization"]; hasAuth {
-			authToken = r.Header.Get("Authorization")
+		// forward the caller's Authorization header ("<type> <token>") unchanged;
+		// no client timeout, since the copied file can be large
+		clientOpts := []sc.Option{sc.WithHTTPClient(&http.Client{})}
+		if authType, token, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok {
+			clientOpts = append(clientOpts, sc.WithAuthType(authType), sc.WithToken(token))
 		}
-		client := sc.NewShockClient(post_url, authToken, false)
+		client := sc.New(post_url, clientOpts...)
 
 		var uploadPath string
 		if (post_opts["post_data"] == 1) && n.HasFile() && !n.HasFileLock() {
@@ -625,9 +629,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 
 		var nodeAttr map[string]interface{}
 		if (post_opts["post_attr"]) == 1 && (n.Attributes != nil) {
-			var ok bool
-			nodeAttr, ok = n.Attributes.(map[string]interface{})
-			if !ok {
+			// attributes decode as a driver-specific map type (e.g. bson.M), so
+			// normalise through JSON instead of asserting a concrete type
+			attrJSON, jerr := json.Marshal(n.Attributes)
+			if jerr == nil {
+				jerr = json.Unmarshal(attrJSON, &nodeAttr)
+			}
+			if jerr != nil {
 				err_msg := "Node corrupted, got type " + reflect.TypeOf(n.Attributes).String() + " for attributes"
 				logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
@@ -635,7 +643,17 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		postedNode, err := client.PostFileWithAttributes(uploadPath, n.File.Name, nodeAttr)
+		createOpts := []sc.CreateOption{}
+		if uploadPath != "" {
+			createOpts = append(createOpts, sc.WithFilePath(uploadPath))
+			if n.File.Name != "" {
+				createOpts = append(createOpts, sc.WithFileName(n.File.Name))
+			}
+		}
+		if len(nodeAttr) > 0 {
+			createOpts = append(createOpts, sc.WithAttributes(nodeAttr))
+		}
+		postedNode, err := client.CreateNode(r.Context(), createOpts...)
 		if err != nil {
 			err_msg := "err:@node_Read POST: " + err.Error()
 			logger.Error(err_msg)

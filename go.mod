@@ -9,7 +9,6 @@ require (
 	github.com/Azure/azure-pipeline-go v0.2.2
 	github.com/Azure/azure-storage-blob-go v0.8.0
 	github.com/MG-RAST/Shock/clients/shock-go v0.0.0-00010101000000-000000000000
-	github.com/MG-RAST/go-shock-client v0.0.0-20190828185941-363c96852f00
 	github.com/MG-RAST/golib v0.0.0-20190510221542-86643de6f9e0
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 	github.com/go-chi/chi/v5 v5.2.5
