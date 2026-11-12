@@ -1467,8 +1467,9 @@ func TestNodesB4PaginationOrder(t *testing.T) {
 	assert.Equal(t, newest, got)
 	got, _ = nodesB4QueryIDs(t, base+"&order=i")
 	assert.Equal(t, newest, got)
-	got, _ = nodesB4QueryIDs(t, base+"&order=i&direction=bogus")
-	assert.Equal(t, newest, got, "anything but asc sorts descending")
+	// B4: behaviour changed: any direction other than "asc" sorted descending -> 400
+	rep := nodesB4Do(t, "GET", "/node?query&"+base+"&order=i&direction=bogus", user1Auth, nil, nil)
+	assert.Equal(t, http.StatusBadRequest, rep.Status)
 	got, _ = nodesB4QueryIDs(t, base+"&order=i&direction=asc&limit=2&offset=3")
 	assert.Equal(t, ids[3:], got)
 }
