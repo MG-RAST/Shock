@@ -135,7 +135,7 @@ name=unique:true,dropDups:true,sparse:false
 ### [Other]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| reload | string | "" | Path or URL to shock data (WARNING: this will drop all current data) |
+| reload | string | "" | Path or URL to shock data (WARNING: this will drop all current data). Also migrates old installations, see [migration.md](./migration.md) |
 | conf | string | "shock-server.conf" | Path to config file |
 | no_config | bool | false | Do not use config file |
 | force_yes | bool | false | Force yes to all prompts |

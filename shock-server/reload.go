@@ -3,13 +3,17 @@ package main
 import (
 	"errors"
 	"fmt"
-	"github.com/MG-RAST/Shock/shock-server/conf"
-	"github.com/MG-RAST/Shock/shock-server/db"
-	"github.com/MG-RAST/Shock/shock-server/node"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
+	"github.com/MG-RAST/Shock/shock-server/node"
+	"github.com/MG-RAST/Shock/shock-server/preauth"
+	"github.com/MG-RAST/Shock/shock-server/user"
+	"github.com/MG-RAST/Shock/shock-server/versions"
 )
 
 var (
@@ -34,16 +38,42 @@ func reload(source string) (err error) {
 		if err = reloadDB(); err != nil {
 			return err
 		}
-		return filepath.Walk(source, reloadFromDir)
+		r := &dirReloader{}
+		if err = filepath.Walk(source, r.walk); err != nil {
+			return err
+		}
+		fmt.Printf("reloaded %d nodes (%d upgraded from a legacy schema), %d failed\n", r.loaded, r.upgraded, len(r.failed))
+		// Every stored node is now in the current schema: record the schema
+		// versions, or the next start would run the in-database upgrades of
+		// package versions again (the Versions collection was dropped above).
+		if err = versions.PushVersionsToDatabase(); err != nil {
+			return err
+		}
+		if err = versions.Initialize(); err != nil {
+			return err
+		}
+		if len(r.failed) > 0 {
+			return fmt.Errorf("%d node directories could not be reloaded, first: %s", len(r.failed), r.failed[0])
+		}
+		return nil
 	}
 }
 
+// reloadDB drops the database and recreates the indexes (and configured admin
+// users) that the server set up at startup.
 func reloadDB() (err error) {
 	fmt.Printf("dropping & re-initializing database...")
 	if err = db.Drop(); err != nil {
 		return err
 	}
-	db.Initialize()
+	node.Initialize()
+	if err = user.Initialize(); err != nil {
+		return err
+	}
+	preauth.Initialize()
+	if err = versions.Initialize(); err != nil {
+		return err
+	}
 	fmt.Printf("done\n")
 	return
 }
@@ -52,12 +82,28 @@ func reloadFromUrl(url string) error {
 	return errors.New("reload from url not implemented yet")
 }
 
-func reloadFromDir(path string, info os.FileInfo, err error) error {
+// dirReloader reloads every node directory below the data directory. A node
+// that cannot be reloaded is reported and skipped, so that one bad sidecar
+// does not abort the reload of a large installation.
+type dirReloader struct {
+	loaded, upgraded int
+	failed           []string
+}
+
+func (r *dirReloader) walk(path string, info os.FileInfo, err error) error {
 	if dirExp.MatchString(path) {
 		id := filepath.Base(path)
 		fmt.Print(id + "...")
-		if err := node.ReloadFromDisk(path); err != nil {
-			return err
+		steps, err := node.ReloadNode(path)
+		if err != nil {
+			fmt.Printf("FAILED: %s\n", err.Error())
+			r.failed = append(r.failed, path+": "+err.Error())
+			return nil
+		}
+		r.loaded++
+		if len(steps) > 0 {
+			r.upgraded++
+			fmt.Printf("upgraded (%s)...", strings.Join(steps, ", "))
 		}
 		fmt.Printf("done\n")
 	}

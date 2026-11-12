@@ -1,10 +1,7 @@
 package node
 
 import (
-	"bytes"
 	"errors"
-	"io/ioutil"
-	"path/filepath"
 	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -212,25 +209,9 @@ func LoadNodes(ids []string) (n Nodes, err error) {
 	return nil, err
 }
 
-// decodeSidecar decodes a node .bson sidecar (written by this or an older,
-// mgo-based Shock) with embedded documents as plain maps, as from the database.
-func decodeSidecar(b []byte, n *Node) error {
-	dec := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(b)))
-	dec.DefaultDocumentMap()
-	return dec.Decode(n)
-}
-
+// ReloadFromDisk stores the node of the node directory path in the database
+// from its <id>.bson sidecar, upgrading legacy sidecars (see ReloadNode).
 func ReloadFromDisk(path string) (err error) {
-	id := filepath.Base(path)
-	nbson, err := ioutil.ReadFile(path + "/" + id + ".bson")
-	if err != nil {
-		return
-	}
-	node := new(Node)
-	if err = decodeSidecar(nbson, node); err == nil {
-		if err = dbUpsert(node); err != nil {
-			return err
-		}
-	}
-	return
+	_, err = ReloadNode(path)
+	return err
 }
