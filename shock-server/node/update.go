@@ -18,7 +18,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 //Update has node Modification functions
@@ -512,9 +511,9 @@ func (node *Node) Save() (err error) {
 		node.LastModified = time.Now()
 	}
 	// get bson, test size and print
-	nbson, merr := bson.Marshal(node)
+	nbson, merr := encodeSidecar(node)
 	if merr != nil {
-		err = fmt.Errorf("(bson.Marshal) %s", err.Error())
+		err = fmt.Errorf("(bson.Marshal) %s", merr.Error())
 		return
 	}
 	if len(nbson) >= DocumentMaxByte {

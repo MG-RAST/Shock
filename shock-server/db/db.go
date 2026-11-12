@@ -43,6 +43,16 @@ func NotFound(err error) error {
 	return err
 }
 
+// BSONOptions make the driver encode and decode like mgo did: nil slices and
+// maps are stored as empty arrays/documents (the API returns [] and {}, not
+// null), and embedded documents (node attributes) decode as map[string]any.
+var BSONOptions = &options.BSONOptions{
+	DefaultDocumentMap:  true,
+	NilMapAsEmpty:       true,
+	NilSliceAsEmpty:     true,
+	NilByteSliceAsEmpty: true,
+}
+
 var (
 	client   *mongo.Client
 	database *mongo.Database
@@ -80,8 +90,7 @@ func clientOptions() (*options.ClientOptions, error) {
 		SetHosts(strings.Split(conf.MONGODB_HOSTS, ",")).
 		SetConnectTimeout(connectTimeout).
 		SetServerSelectionTimeout(connectTimeout).
-		// decode embedded documents (node attributes) as plain map[string]any
-		SetBSONOptions(&options.BSONOptions{DefaultDocumentMap: true})
+		SetBSONOptions(BSONOptions)
 
 	password := conf.MONGODB_PASSWORD
 	if conf.MONGODB_PASSWORD_FILE != "" {

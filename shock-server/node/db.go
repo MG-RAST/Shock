@@ -220,6 +220,20 @@ func decodeSidecar(b []byte, n *Node) error {
 	return dec.Decode(n)
 }
 
+// encodeSidecar encodes a node for its .bson sidecar with the same rules as
+// the database writes (see db.BSONOptions).
+func encodeSidecar(n *Node) ([]byte, error) {
+	buf := new(bytes.Buffer)
+	enc := bson.NewEncoder(bson.NewDocumentWriter(buf))
+	enc.NilMapAsEmpty()
+	enc.NilSliceAsEmpty()
+	enc.NilByteSliceAsEmpty()
+	if err := enc.Encode(n); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func ReloadFromDisk(path string) (err error) {
 	id := filepath.Base(path)
 	nbson, err := ioutil.ReadFile(path + "/" + id + ".bson")
