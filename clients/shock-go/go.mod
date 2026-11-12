@@ -1,3 +1,3 @@
 module github.com/MG-RAST/Shock/clients/shock-go
 
-go 1.27
+go 1.22
