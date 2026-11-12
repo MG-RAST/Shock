@@ -171,6 +171,9 @@ func Initialize() {
 }
 
 func HasAttributeField(a string) bool {
+	if strings.TrimSpace(a) == "" {
+		return false
+	}
 	for _, b := range strings.Split(conf.MONGODB_ATTRIBUTE_INDEXES, ",") {
 		if a == strings.TrimSpace(b) {
 			return true

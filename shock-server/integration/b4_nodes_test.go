@@ -1269,13 +1269,11 @@ func TestNodesB4DistinctNonIndexed(t *testing.T) {
 			assert.Equal(t, "null", string(rep.Raw))
 		})
 	}
-	// CURRENT BEHAVIOUR (possible bug): an empty field name passes the indexed-field check
-	// and reaches MongoDB, whose message is returned (the wording belongs to the server).
+	// B4: behaviour changed: an empty field name passed the indexed-field check and reached the
+	// database (server-specific error) -> rejected like any non-indexed field
 	rep := nodesB4Do(t, "GET", "/node?query&distinct=", user1Auth, nil, nil)
 	assert.Equal(t, http.StatusBadRequest, rep.HTTP)
-	if assert.Len(t, rep.Errors, 1) {
-		assert.True(t, strings.HasPrefix(rep.Errors[0], "err@node_ReadMany: (DbFindDistinct) "), rep.Errors[0])
-	}
+	assert.Equal(t, []string{"unable to run distinct query on non-indexed attributes field: "}, rep.Errors)
 	// distinct combined with other query terms is still checked first
 	rep = nodesB4Do(t, "GET", "/node?query&distinct=file.name&type=basic", user1Auth, nil, nil)
 	assert.Equal(t, http.StatusBadRequest, rep.HTTP)
