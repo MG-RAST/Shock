@@ -1027,8 +1027,9 @@ func TestB4AclOwnerAndErrorCases(t *testing.T) {
 	st, _ = qaclB4Acl(t, "GET", qaclB4RandUUID(t), "", "", user1Auth)
 	assert.Equal(t, http.StatusNotFound, st)
 
-	// CURRENT BEHAVIOUR (possible bug): an unknown username is silently created
-	// as a new user (user.SetMongoInfo) and its fresh uuid added to the ACL.
+	// granting to an unknown username creates the user (so access can be
+	// granted before the first login) and adds its fresh uuid to the ACL
+	// (see also TestAclUnknownUserGrantCreatesUser)
 	ghost := "qaclb4ghost" + qaclB4Rand(t, 4)
 	st, a := qaclB4Acl(t, "PUT", id, "read", "users="+ghost, user1Auth)
 	assert.Equal(t, http.StatusOK, st)
@@ -1150,9 +1151,8 @@ func TestB4QuerynodeAclFilters(t *testing.T) {
 	assert.ElementsMatch(t, []string{n4}, qaclB4QN(t, "", tag, "owner", "test_user1"))
 	assert.ElementsMatch(t, []string{n4}, qaclB4QN(t, user2Auth, tag, "public_read", ""))
 
-	// CURRENT BEHAVIOUR (possible bug): an unknown username in an ACL filter
-	// is created as a new user by user.SetMongoInfo during a GET; result is
-	// 200 with no matches instead of a 400.
+	// an unknown username in an ACL filter matches nothing (200, empty) and
+	// is not created as a user (see TestAclUnknownUserQueryFilter)
 	ghost := "qaclb4ghost" + qaclB4Rand(t, 4)
 	pr, ids := qaclB4List(t, adminAuth, "querynode", url.Values{"attributes.qtag": {tag}, "read": {ghost}})
 	assert.Equal(t, http.StatusOK, pr.Status)
