@@ -38,8 +38,8 @@ The main configuration file uses INI format with sections and key-value pairs. B
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | read | bool | true | Allow anonymous read access |
-| write | bool | true | Allow anonymous write access |
-| delete | bool | true | Allow anonymous delete access |
+| write | bool | false | Allow anonymous write access |
+| delete | bool | false | Allow anonymous delete access |
 
 ### [Address]
 | Option | Type | Default | Description |
@@ -106,7 +106,7 @@ name=unique:true,dropDups:true,sparse:false
 | site | string | "/usr/local/shock/site" | Path to site files |
 | data | string | "/usr/local/shock/data" | Path to data files |
 | logs | string | "/var/log/shock" | Path to log files |
-| local_paths | string | "/var/tmp" | Path to local temporary files |
+| local_paths | string | "/var/tmp" | Comma-separated allow-list of absolute directories from which files can be imported with server-side path uploads (`path=` with `action=copy_file`, `move_file` or `keep_file`). Symlinks are resolved and the resolved file must lie inside an allowed directory. Relative entries are ignored. Empty means path import is disabled |
 | pidfile | string | "" | Path to PID file |
 
 ### [Cache]

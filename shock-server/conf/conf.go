@@ -509,7 +509,7 @@ func ParseConfiguration() (err error) {
 	PATH_SITE = CleanPath(PATH_SITE)
 	PATH_DATA = CleanPath(PATH_DATA)
 	PATH_LOGS = CleanPath(PATH_LOGS)
-	PATH_LOCAL = CleanPath(PATH_LOCAL)
+	PATH_LOCAL = CleanPathList(PATH_LOCAL)
 	PATH_PIDFILE = CleanPath(PATH_PIDFILE)
 	PATH_CACHE = CleanPath(PATH_CACHE)
 
@@ -521,6 +521,19 @@ func CleanPath(p string) string {
 		p, _ = filepath.Abs(p)
 	}
 	return p
+}
+
+// CleanPathList cleans each entry of a comma separated path list on its own.
+// Empty entries are dropped; relative entries are kept relative.
+func CleanPathList(list string) string {
+	var cleaned []string
+	for _, p := range strings.Split(list, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			cleaned = append(cleaned, filepath.Clean(p))
+		}
+	}
+	return strings.Join(cleaned, ",")
 }
 
 // readYAMLConfig read a YAML style config file with Shock configuration

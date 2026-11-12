@@ -332,3 +332,30 @@ func TestAnonymousDefaults(t *testing.T) {
 	assert.False(t, conf.ANON_WRITE, "anonymous write must default to false")
 	assert.False(t, conf.ANON_DELETE, "anonymous delete must default to false")
 }
+
+// TestParseConfigurationLocalPaths verifies that each local_paths entry is cleaned on its own.
+func TestParseConfigurationLocalPaths(t *testing.T) {
+	originalAdminUsers := conf.ADMIN_USERS
+	originalLogOutput := conf.LOG_OUTPUT
+	originalPathLocal := conf.PATH_LOCAL
+	defer func() {
+		conf.ADMIN_USERS = originalAdminUsers
+		conf.LOG_OUTPUT = originalLogOutput
+		conf.PATH_LOCAL = originalPathLocal
+	}()
+	conf.ADMIN_USERS = ""
+	conf.LOG_OUTPUT = "console"
+
+	tests := []struct{ in, want string }{
+		{"", ""},
+		{" , ,", ""},
+		{"/var/tmp", "/var/tmp"},
+		{"/a/,/../b", "/a,/b"},
+		{"import, /b/./c ,,/d/", "import,/b/c,/d"},
+	}
+	for _, tt := range tests {
+		conf.PATH_LOCAL = tt.in
+		assert.NoError(t, conf.ParseConfiguration())
+		assert.Equal(t, tt.want, conf.PATH_LOCAL, "local_paths=%q", tt.in)
+	}
+}

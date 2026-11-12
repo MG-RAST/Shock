@@ -196,11 +196,12 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 			err = errors.New("path upload requires action field equal to copy_file, move_file, or keep_file")
 			return
 		}
-		if err = checkLocalPath(params["path"], conf.PATH_LOCAL); err != nil {
+		var localPath string
+		if localPath, err = checkLocalPath(params["path"], conf.PATH_LOCAL); err != nil {
 			return
 		}
 
-		err = node.SetFileFromPath(params["path"], params["action"])
+		err = node.SetFileFromPath(localPath, params["action"])
 		if err != nil {
 			err = fmt.Errorf("(node.SetFileFromPath) %s", err.Error())
 			return
