@@ -196,26 +196,12 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 			err = errors.New("path upload requires action field equal to copy_file, move_file, or keep_file")
 			return
 		}
-		localpaths := strings.Split(conf.PATH_LOCAL, ",")
-		if len(localpaths) <= 0 {
-			err = errors.New("local files path uploads must be configured. Please contact your Shock administrator")
+		var localPath string
+		if localPath, err = checkLocalPath(params["path"], conf.PATH_LOCAL); err != nil {
 			return
 		}
 
-		legalPath := false
-		for _, p := range localpaths {
-			if strings.HasPrefix(params["path"], p) {
-				legalPath = true
-				break
-			}
-		}
-
-		if !legalPath {
-			err = errors.New("file not in local files path. Please contact your Shock administrator")
-			return
-		}
-
-		err = node.SetFileFromPath(params["path"], params["action"])
+		err = node.SetFileFromPath(localPath, params["action"])
 		if err != nil {
 			err = fmt.Errorf("(node.SetFileFromPath) %s", err.Error())
 			return

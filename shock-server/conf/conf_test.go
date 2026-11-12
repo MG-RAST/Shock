@@ -319,3 +319,43 @@ func TestGetConfiguration(t *testing.T) {
 	assert.NoError(t, err, "GetConfiguration should not error")
 	assert.NotNil(t, c_store, "Config store should not be nil")
 }
+
+// TestAnonymousDefaults verifies that anonymous write and delete are off unless configured.
+func TestAnonymousDefaults(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+
+	conf.ANON_WRITE, conf.ANON_DELETE = true, true
+	_, err := conf.GetConfiguration(config.NewDefault())
+	assert.NoError(t, err)
+	assert.False(t, conf.ANON_WRITE, "anonymous write must default to false")
+	assert.False(t, conf.ANON_DELETE, "anonymous delete must default to false")
+}
+
+// TestParseConfigurationLocalPaths verifies that each local_paths entry is cleaned on its own.
+func TestParseConfigurationLocalPaths(t *testing.T) {
+	originalAdminUsers := conf.ADMIN_USERS
+	originalLogOutput := conf.LOG_OUTPUT
+	originalPathLocal := conf.PATH_LOCAL
+	defer func() {
+		conf.ADMIN_USERS = originalAdminUsers
+		conf.LOG_OUTPUT = originalLogOutput
+		conf.PATH_LOCAL = originalPathLocal
+	}()
+	conf.ADMIN_USERS = ""
+	conf.LOG_OUTPUT = "console"
+
+	tests := []struct{ in, want string }{
+		{"", ""},
+		{" , ,", ""},
+		{"/var/tmp", "/var/tmp"},
+		{"/a/,/../b", "/a,/b"},
+		{"import, /b/./c ,,/d/", "import,/b/c,/d"},
+	}
+	for _, tt := range tests {
+		conf.PATH_LOCAL = tt.in
+		assert.NoError(t, conf.ParseConfiguration())
+		assert.Equal(t, tt.want, conf.PATH_LOCAL, "local_paths=%q", tt.in)
+	}
+}
