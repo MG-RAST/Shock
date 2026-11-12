@@ -28,6 +28,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/node"
+	"github.com/MG-RAST/Shock/shock-server/preauth"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -36,7 +37,7 @@ const (
 	prB4NoAuthMsg      = "No Authorization"
 	prB4UnAuthMsg      = "User Unauthorized"
 	prB4NotFoundMsg    = "Node not found"
-	prB4PreauthGoneMsg = "err:@preAuth load: not found"
+	prB4PreauthGoneMsg = "preauth not found"
 	prB4NoFilesMsg     = "err:@preAuth: no files available to download for given combination of options"
 	prB4ZeroTime       = "0001-01-01T00:00:00Z"
 )
@@ -293,12 +294,11 @@ func TestB4PreauthSingleUse(t *testing.T) {
 	assert.Equal(t, http.StatusOK, first.Status)
 	assert.Equal(t, content, first.Body)
 
-	// the preauth is deleted after the first use; unknown/used id gives 500, not 404
-	// CURRENT BEHAVIOUR (possible bug): a consumed preauth reports 500 "not found" instead of 404/410.
+	// the preauth is deleted after the first use; a used id gives 404
 	second := prB4Fetch(t, p.Url)
 	sr := second.std(t)
-	assert.Equal(t, http.StatusInternalServerError, second.Status)
-	assert.Equal(t, http.StatusInternalServerError, sr.Status)
+	assert.Equal(t, http.StatusNotFound, second.Status)
+	assert.Equal(t, http.StatusNotFound, sr.Status)
 	assert.Equal(t, []string{prB4PreauthGoneMsg}, sr.Error)
 
 	// two separate preauths for the same node are independent
@@ -311,17 +311,16 @@ func TestB4PreauthSingleUse(t *testing.T) {
 
 func TestB4PreauthUnknownID(t *testing.T) {
 	for _, tok := range []string{"nonexistent_token_b4_12345", "A", "00000000-0000-0000-0000-000000000000"} {
-		// CURRENT BEHAVIOUR (possible bug): unknown preauth id answers 500 with the raw db error text.
 		r := prB4Fetch(t, serverURL+"/preauth/"+tok)
 		sr := r.std(t)
-		assert.Equal(t, http.StatusInternalServerError, r.Status, tok)
-		assert.Equal(t, http.StatusInternalServerError, sr.Status, tok)
+		assert.Equal(t, http.StatusNotFound, r.Status, tok)
+		assert.Equal(t, http.StatusNotFound, sr.Status, tok)
 		assert.Equal(t, []string{prB4PreauthGoneMsg}, sr.Error, tok)
 		assert.Equal(t, "null", string(sr.Data), tok)
 	}
 	// credentials make no difference to the preauth endpoint
 	r := prB4Req(t, "GET", "/preauth/nonexistent_token_b4_12345", user1Auth, nil, "")
-	assert.Equal(t, http.StatusInternalServerError, r.Status)
+	assert.Equal(t, http.StatusNotFound, r.Status)
 	// not found without an id at all is routed elsewhere; just pin it is not 200
 	r = prB4Req(t, "GET", "/preauth/", "", nil, "")
 	assert.NotEqual(t, http.StatusOK, r.Status)
@@ -418,15 +417,136 @@ func TestB4PreauthConsumedWhenNodeGone(t *testing.T) {
 	p, _, _ := prB4PreauthGet(t, user1Auth, "/node/"+id+"?download_url")
 	deleteNode(t, user1Auth, id)
 
-	// the node vanished: fetch fails with 400 and still burns the preauth
-	// CURRENT BEHAVIOUR (possible bug): the preauth is deleted even though nothing was delivered.
-	r := prB4Fetch(t, p.Url)
-	assert.Equal(t, http.StatusBadRequest, r.Status)
-	assert.Equal(t, []string{prB4NoFilesMsg}, r.std(t).Error)
+	// the node vanished: fetch fails with 404 naming the node and does not
+	// burn the preauth, so a retry gives the same answer
+	for i := 0; i < 2; i++ {
+		r := prB4Fetch(t, p.Url)
+		assert.Equal(t, http.StatusNotFound, r.Status)
+		assert.Equal(t, []string{prB4NodeGoneMsg(id)}, r.std(t).Error)
+	}
+}
 
-	r = prB4Fetch(t, p.Url)
+func prB4NodeGoneMsg(id string) string {
+	return "err:@preAuth: node " + id + ": " + prB4NotFoundMsg
+}
+
+// prB4DataFile returns the path of a node's data file on the server's disk;
+// it skips the test when the server configuration is not available.
+func prB4DataFile(t *testing.T, id string) string {
+	t.Helper()
+	cfgPath := os.Getenv("SHOCK_CONFIG")
+	if cfgPath == "" {
+		t.Skip("SHOCK_CONFIG not set; cannot locate the server data directory")
+	}
+	c, err := conf.ReadINI(cfgPath)
+	prB4Fatal(t, assert.NoError(t, err))
+	dataDir, err := c.String("Paths", "data")
+	prB4Fatal(t, assert.NoError(t, err))
+	prB4Fatal(t, assert.NotEmpty(t, dataDir))
+	return filepath.Join(prB4NodeDir(dataDir, id), id+".data")
+}
+
+func TestB4PreauthKeptWhenFileMissing(t *testing.T) {
+	content := []byte("file goes away for a moment")
+	id := prB4Create(t, user1Auth, "b4_nofile.txt", content, nil, nil)
+	dataFile := prB4DataFile(t, id)
+	p, _, _ := prB4PreauthGet(t, user1Auth, "/node/"+id+"?download_url")
+
+	// move the data file aside: the fetch fails without consuming the preauth
+	aside := dataFile + ".aside"
+	prB4Fatal(t, assert.NoError(t, os.Rename(dataFile, aside)))
+	restored := false
+	t.Cleanup(func() {
+		if !restored {
+			os.Rename(aside, dataFile)
+		}
+	})
+	r := prB4Fetch(t, p.Url)
 	assert.Equal(t, http.StatusInternalServerError, r.Status)
+	sr := r.std(t)
+	if assert.Len(t, sr.Error, 1) {
+		assert.True(t, strings.HasPrefix(sr.Error[0], "err:@preAuth: (node.FileReader) node "+id+": "), sr.Error[0])
+	}
+
+	// with the file back, the same preauth delivers once
+	prB4Fatal(t, assert.NoError(t, os.Rename(aside, dataFile)))
+	restored = true
+	r = prB4Fetch(t, p.Url)
+	assert.Equal(t, http.StatusOK, r.Status)
+	assert.Equal(t, content, r.Body)
+	r = prB4Fetch(t, p.Url)
+	assert.Equal(t, http.StatusNotFound, r.Status)
 	assert.Equal(t, []string{prB4PreauthGoneMsg}, r.std(t).Error)
+}
+
+func TestB4PreauthKeptOnUnsupportedOptions(t *testing.T) {
+	content := []byte("bad options content")
+	id := prB4Create(t, user1Auth, "b4_badopt.txt", content, nil, nil)
+	for _, c := range []struct{ key, val, msg string }{
+		{"archive", "bogus", "unsupported archive format: bogus"},
+		{"compression", "bogus", "unsupported compression: bogus"},
+		{"filter", "bogus", "unsupported filter: bogus"},
+	} {
+		// such options are never stored by the API; write the preauth directly
+		pid := "b4badopt" + c.key
+		_, err := preauth.New(pid, "download", []string{id}, map[string]string{"filename": "x", c.key: c.val})
+		prB4Fatal(t, assert.NoError(t, err))
+		for i := 0; i < 2; i++ {
+			r := prB4Fetch(t, serverURL+"/preauth/"+pid)
+			assert.Equal(t, http.StatusBadRequest, r.Status, c.key)
+			assert.Equal(t, []string{"err:@preAuth: " + c.msg}, r.std(t).Error, c.key)
+		}
+		_, err = preauth.Load(pid)
+		assert.NoError(t, err, "preauth %s must not be consumed", pid)
+		preauth.Delete(pid)
+	}
+}
+
+func TestB4PreauthConcurrentFetch(t *testing.T) {
+	content := bytes.Repeat([]byte("concurrent preauth fetch\n"), 4096)
+	id := prB4Create(t, user1Auth, "b4_race.txt", content, nil, nil)
+	for round := 0; round < 5; round++ {
+		p, _, _ := prB4PreauthGet(t, user1Auth, "/node/"+id+"?download_url")
+		const n = 8
+		type result struct {
+			r   prB4Resp
+			err error
+		}
+		results := make(chan result, n)
+		start := make(chan struct{})
+		for i := 0; i < n; i++ {
+			go func() {
+				<-start
+				resp, err := (&http.Client{Timeout: 30 * time.Second}).Get(p.Url)
+				if err != nil {
+					results <- result{err: err}
+					return
+				}
+				defer resp.Body.Close()
+				b, err := io.ReadAll(resp.Body)
+				results <- result{r: prB4Resp{Status: resp.StatusCode, Header: resp.Header, Body: b}, err: err}
+			}()
+		}
+		close(start)
+		ok := 0
+		for i := 0; i < n; i++ {
+			res := <-results
+			if !assert.NoError(t, res.err) {
+				continue
+			}
+			r := res.r
+			switch r.Status {
+			case http.StatusOK:
+				ok++
+				assert.Equal(t, content, r.Body)
+			case http.StatusNotFound:
+				assert.Equal(t, []string{prB4PreauthGoneMsg}, r.std(t).Error)
+			default:
+				t.Errorf("unexpected status %d: %.200s", r.Status, r.Body)
+			}
+		}
+		assert.Equal(t, 1, ok, "round %d: exactly one fetch may use the preauth", round)
+	}
 }
 
 func TestB4PreauthMultiNodeQuery(t *testing.T) {
@@ -460,7 +580,7 @@ func TestB4PreauthMultiNodeQuery(t *testing.T) {
 		assert.Equal(t, "", r.Header.Get("Content-Length"), "archives are streamed without a length")
 		assert.Equal(t, wantEntries, prB4ReadZip(t, r.Body))
 		// single use
-		assert.Equal(t, http.StatusInternalServerError, prB4Fetch(t, p.Url).Status)
+		assert.Equal(t, http.StatusNotFound, prB4Fetch(t, p.Url).Status)
 	})
 
 	t.Run("archive tar", func(t *testing.T) {
@@ -547,10 +667,13 @@ func TestB4PreauthMultiNodeQuery(t *testing.T) {
 		p, _, _ := prB4PreauthGet(t, user1Auth, "/node?query&b4tag="+tg+"&download_url")
 		assert.Equal(t, 2, p.Files)
 		deleteNode(t, user1Auth, b)
-		// CURRENT BEHAVIOUR (possible bug): a missing node makes the whole multi download fail with 400.
-		r := prB4Fetch(t, p.Url)
-		assert.Equal(t, http.StatusBadRequest, r.Status)
-		assert.Equal(t, []string{prB4NoFilesMsg}, r.std(t).Error)
+		// a missing node fails the whole download with 404 naming it; the
+		// preauth is not consumed
+		for i := 0; i < 2; i++ {
+			r := prB4Fetch(t, p.Url)
+			assert.Equal(t, http.StatusNotFound, r.Status)
+			assert.Equal(t, []string{prB4NodeGoneMsg(b)}, r.std(t).Error)
+		}
 	})
 }
 

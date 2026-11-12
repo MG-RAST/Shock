@@ -57,8 +57,8 @@ func TestPreAuthInvalidToken(t *testing.T) {
 	// Try to access a preauth with a non-existent token
 	resp := doRequest(t, "GET", "/preauth/nonexistent_token_12345", "", nil, "")
 	sr := parseStandardResponse(t, resp)
-	assert.Equal(t, http.StatusInternalServerError, sr.Status)
-	assert.NotEmpty(t, sr.Error)
+	assert.Equal(t, http.StatusNotFound, sr.Status)
+	assert.Equal(t, []string{"preauth not found"}, sr.Error)
 }
 
 func TestPreAuthAutoDelete(t *testing.T) {
