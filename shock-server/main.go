@@ -350,7 +350,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	node.Initialize()
+	err = node.Initialize()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Err@node.Initialize: creating node indexes (check [Mongodb] attribute_indexes): %s\n", err.Error())
+		logger.Error("Err@node.Initialize: creating node indexes (check [Mongodb] attribute_indexes): " + err.Error())
+		os.Exit(1)
+	}
 	preauth.Initialize()
 	auth.Initialize()
 

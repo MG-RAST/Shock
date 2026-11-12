@@ -10,7 +10,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/go-chi/chi/v5"
-	"gopkg.in/mgo.v2/bson"
+	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 // Load location
@@ -69,26 +69,26 @@ func LocRequest(w http.ResponseWriter, r *http.Request) {
 
 	// find Node Types with Priority > MinPrio
 	nodes := node.Nodes{}
-	matchesminprioquery := bson.M{"priority": bson.M{"$ge": MinPrio}} // the node has a priority higher than the Locations minimum threshold
+	matchesminprioquery := db.M{"priority": db.M{"$gte": MinPrio}} // the node has a priority higher than the Locations minimum threshold
 
 	switch function {
 
 	case "missing":
 
 		// 1) find nodes that have specific locationID but are not stored
-		locationStoredFalseQuery := bson.M{"locations": bson.M{"id": "anltsm", "stored": false}}
+		locationStoredFalseQuery := db.M{"locations": db.M{"id": "anltsm", "stored": false}}
 
 		// 2) array with locations but specific location
-		noLocationQuery := bson.M{"locations.id": bson.M{"$ne": locationID}}
+		noLocationQuery := db.M{"locations.id": db.M{"$ne": locationID}}
 
 		// 3) array is missing completely
-		locationArrayMissing := bson.M{"locations": bson.M{"$exists": "false"}}
+		locationArrayMissing := db.M{"locations": db.M{"$exists": "false"}}
 
 		// combine 1-3) we ensure we only list nodes with Priority higher or equal to the one defined for the location
-		allNodesLocationMissingQuery := bson.M{"$or": []bson.M{locationStoredFalseQuery, noLocationQuery, locationArrayMissing}}
+		allNodesLocationMissingQuery := db.M{"$or": []db.M{locationStoredFalseQuery, noLocationQuery, locationArrayMissing}}
 
 		// add priority
-		missingNodesWithHighPriorityQuery := bson.M{"$and": []bson.M{allNodesLocationMissingQuery, matchesminprioquery}}
+		missingNodesWithHighPriorityQuery := db.M{"$and": []db.M{allNodesLocationMissingQuery, matchesminprioquery}}
 
 		// nodes with no JSON priority but Attr.Type that has a priority
 		nodes.GetAll(missingNodesWithHighPriorityQuery)
@@ -99,22 +99,22 @@ func LocRequest(w http.ResponseWriter, r *http.Request) {
 
 	// 	list all nodes marked as stored==true in Location in MongoDB
 	case "present":
-		query := bson.M{"locations.stored": bson.M{"$eq": "true"}}
+		query := db.M{"locations.stored": db.M{"$eq": "true"}}
 		nodes.GetAll(query)
 		responder.RespondWithData(w, r, nodes)
 		return
 
 		// // list all nodes marked as Location.stored==false and priority
 	case "inflight":
-		locationstoredfalsequery := bson.M{"locations.stored": bson.M{"$eq": "false"}}
-		query := bson.M{"$and": []bson.M{locationstoredfalsequery, matchesminprioquery}}
+		locationstoredfalsequery := db.M{"locations.stored": db.M{"$eq": "false"}}
+		query := db.M{"$and": []db.M{locationstoredfalsequery, matchesminprioquery}}
 		nodes.GetAll(query)
 		responder.RespondWithData(w, r, nodes)
 		return
 
 		// list all nodes that need to be restored from tape
 	case "restore":
-		query := bson.M{"locations.restore": bson.M{"$eq": "true"}}
+		query := db.M{"locations.restore": db.M{"$eq": "true"}}
 		nodes.GetAll(query)
 		responder.RespondWithData(w, r, nodes)
 		return

@@ -7,7 +7,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
-	"gopkg.in/mgo.v2/bson"
+	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 var (
@@ -74,10 +74,10 @@ func (nr *NodeReaper) Handle() {
 	}
 }
 
-func (nr *NodeReaper) getQuery() (query bson.M) {
-	hasExpire := bson.M{"expiration": bson.M{"$exists": true}}   // has the field
-	toExpire := bson.M{"expiration": bson.M{"$ne": time.Time{}}} // value has been set, not default
-	isExpired := bson.M{"expiration": bson.M{"$lt": time.Now()}} // value is too old
-	query = bson.M{"$and": []bson.M{hasExpire, toExpire, isExpired}}
+func (nr *NodeReaper) getQuery() (query db.M) {
+	hasExpire := db.M{"expiration": db.M{"$exists": true}}   // has the field
+	toExpire := db.M{"expiration": db.M{"$ne": time.Time{}}} // value has been set, not default
+	isExpired := db.M{"expiration": db.M{"$lt": time.Now()}} // value is too old
+	query = db.M{"$and": []db.M{hasExpire, toExpire, isExpired}}
 	return
 }

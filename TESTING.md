@@ -112,7 +112,7 @@ The test environment is defined in `docker-compose.test.yml` and includes:
   - Configurable via environment variables
 
 - **shock-mongo-test**: MongoDB instance for testing
-  - Uses MongoDB 3.6
+  - Uses MongoDB 9.0
   - Includes health checks to ensure it's ready before tests run
 
 ### Environment Variables

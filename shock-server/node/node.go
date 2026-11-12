@@ -20,7 +20,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"gopkg.in/mgo.v2/bson"
+	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 type Node struct {
@@ -124,7 +124,7 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 	if hasCheckSumMD5 {
 		matchingNodes := Nodes{}
 
-		_, err = dbFind(bson.M{"file.checksum.md5": checkSumMD5, "type": "basic"}, &matchingNodes, "", nil) // TODO search in public and owner nodes only
+		_, err = dbFind(db.M{"file.checksum.md5": checkSumMD5, "type": "basic"}, &matchingNodes, "", nil) // TODO search in public and owner nodes only
 		if err != nil {
 			return nil, err
 		}
@@ -288,7 +288,7 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 	if node.File.Virtual {
 		readers := []file.ReaderAt{}
 		nodes := Nodes{}
-		if _, err := dbFind(bson.M{"id": bson.M{"$in": node.File.VirtualParts}}, &nodes, "", nil); err != nil {
+		if _, err := dbFind(db.M{"id": db.M{"$in": node.File.VirtualParts}}, &nodes, "", nil); err != nil {
 			return nil, err
 		}
 		if len(nodes) > 0 {
@@ -343,7 +343,7 @@ func (node *Node) deleteFiles() (err error) {
 	}
 	newDataFilePath := ""
 	copiedNodes := Nodes{}
-	if _, err = dbFind(bson.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
+	if _, err = dbFind(db.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
 		return err
 	}
 	if len(copiedNodes) != 0 && dataFileExists {
@@ -398,7 +398,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 
 	// check to make sure this node isn't referenced by a vnode
 	virtualNodes := Nodes{}
-	if _, err = dbFind(bson.M{"file.virtual_parts": node.Id}, &virtualNodes, "", nil); err != nil {
+	if _, err = dbFind(db.M{"file.virtual_parts": node.Id}, &virtualNodes, "", nil); err != nil {
 		return
 	}
 	if len(virtualNodes) != 0 {
@@ -415,7 +415,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 	}
 	newDataFilePath := ""
 	copiedNodes := Nodes{}
-	if _, err = dbFind(bson.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
+	if _, err = dbFind(db.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
 		return
 	}
 	if len(copiedNodes) != 0 && dataFileExists {
@@ -445,7 +445,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 		}
 	}
 
-	err = dbDelete(bson.M{"id": node.Id})
+	err = dbDelete(db.M{"id": node.Id})
 	if err != nil {
 		logger.Debug(2, "(Node->Delete) we failed to delete %s from Mongo database: %s", node.Id, err.Error())
 		return

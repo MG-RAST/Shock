@@ -397,3 +397,21 @@ func TestGetConfigurationFromFile(t *testing.T) {
 	assert.Contains(t, logs.String(), "level=WARN msg=\"config value is not a bool, using default\" section=Anonymous key=read")
 	assert.Contains(t, logs.String(), "level=WARN msg=\"config value is not an int, using default\" section=Address key=api-port")
 }
+
+// TestMongoHostsForDisplay checks that the password of a connection string in
+// [Mongodb] hosts is masked and that host lists are shown unchanged.
+func TestMongoHostsForDisplay(t *testing.T) {
+	saved := conf.MONGODB_HOSTS
+	t.Cleanup(func() { conf.MONGODB_HOSTS = saved })
+	for in, want := range map[string]string{
+		"h1:27017,h2:27017":                            "h1:27017,h2:27017",
+		"mongodb://h1,h2/ShockDB?replicaSet=rs0":       "mongodb://h1,h2/ShockDB?replicaSet=rs0",
+		"mongodb://shock@h1/ShockDB":                   "mongodb://shock@h1/ShockDB",
+		"mongodb://shock:s3cr@t@h1,h2/db?replicaSet=r": "mongodb://shock:xxxxx@h1,h2/db?replicaSet=r",
+		"mongodb+srv://u:pw@cluster.example.org/":      "mongodb+srv://u:xxxxx@cluster.example.org/",
+		"mongodb://h1/db?x=a@b":                        "mongodb://h1/db?x=a@b",
+	} {
+		conf.MONGODB_HOSTS = in
+		assert.Equal(t, want, conf.MongoHostsForDisplay(), in)
+	}
+}

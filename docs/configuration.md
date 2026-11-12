@@ -99,7 +99,7 @@ Changes from the parser used before Shock switched to go-ini:
 |--------|------|---------|-------------|
 | attribute_indexes | string | "" | Comma-separated list of attribute indexes |
 | database | string | "ShockDB" | MongoDB database name |
-| hosts | string | "mongo" | MongoDB host(s) |
+| hosts | string | "mongo" | MongoDB host(s): comma-separated host:port list or mongodb:// / mongodb+srv:// URL (see mongodb.md) |
 | password | string | "" | MongoDB password |
 | user | string | "" | MongoDB username |
 
@@ -150,7 +150,7 @@ name=unique:true,dropDups:true,sparse:false
 ### [Other]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| reload | string | "" | Path or URL to shock data (WARNING: this will drop all current data) |
+| reload | string | "" | Path or URL to shock data (WARNING: this will drop all current data). Also migrates old installations, see [migration.md](./migration.md) |
 | conf | string | "shock-server.conf" | Path to config file |
 | no_config | bool | false | Do not use config file |
 | force_yes | bool | false | Force yes to all prompts |

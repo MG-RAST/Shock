@@ -98,7 +98,10 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	filename := strings.TrimSuffix(filepath, ext) // find filename
 	uuid := path.Base(filename)                   // implement basename cmd
 
-	var nodeInstance, _ = Load(uuid)
+	nodeInstance, err := Load(uuid)
+	if err != nil {
+		return nil, fmt.Errorf("(FMOpen) loading node %s: %w", uuid, err)
+	}
 
 	// lock access to map
 	for true {

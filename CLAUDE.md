@@ -84,7 +84,7 @@ REST API → Controllers → Node Package → MongoDB (metadata) + Filesystem/Cl
 
 - **Go 1.27**
 - **MongoDB** - Required for metadata storage
-- **gopkg.in/mgo.v2** - MongoDB driver
+- **go.mongodb.org/mongo-driver/v2** - MongoDB driver (MongoDB 4.4+; tested with 5.0 and 9.0)
 - **github.com/stretchr/testify** - Testing assertions
 - AWS, Azure, and GCS SDKs for cloud storage
 

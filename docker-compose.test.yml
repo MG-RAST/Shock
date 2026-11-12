@@ -45,13 +45,13 @@ services:
 
   # MongoDB for testing
   shock-mongo-test:
-    image: mongo:3.6
+    image: mongo:9.0
     ports:
       - "27017"
     volumes:
       - shock-mongo-test-data:/data/db
     healthcheck:
-      test: ["CMD", "mongo", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
       interval: 5s
       timeout: 5s
       retries: 3

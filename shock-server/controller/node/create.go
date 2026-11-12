@@ -16,7 +16,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	mgo "gopkg.in/mgo.v2"
+	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 // POST: /node
@@ -100,7 +100,7 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 				// check if node exists
 				n, err := node.Load(id)
 				if err != nil {
-					if err == mgo.ErrNotFound {
+					if db.IsNotFound(err) {
 						logger.Error("err@node_Create: (download_url) (node.Load) id=" + id + ": " + e.NodeNotFound)
 						responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 						return

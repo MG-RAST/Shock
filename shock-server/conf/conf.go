@@ -158,6 +158,7 @@ var (
 	MONGODB_DATABASE          string
 	MONGODB_USER              string
 	MONGODB_PASSWORD          string
+	MONGODB_PASSWORD_FILE     string // file holding the MongoDB password (preferred over password)
 	MONGODB_ATTRIBUTE_INDEXES string
 
 	// Node Indices
@@ -204,6 +205,24 @@ var (
 // Initialize is an explicit init. Enables outside use
 // of shock-server packages. Parses config and populates
 // the conf variables.
+// MongoHostsForDisplay returns [Mongodb] hosts for output and logs, with the
+// password of a mongodb:// or mongodb+srv:// connection string masked.
+func MongoHostsForDisplay() string {
+	h := MONGODB_HOSTS
+	scheme, rest, ok := strings.Cut(h, "://")
+	if !ok || (scheme != "mongodb" && scheme != "mongodb+srv") {
+		return h
+	}
+	at := strings.LastIndex(rest, "@")
+	if slash := strings.Index(rest, "/"); at < 0 || (slash >= 0 && slash < at) {
+		return h
+	}
+	if user, _, hasPw := strings.Cut(rest[:at], ":"); hasPw {
+		return scheme + "://" + user + ":xxxxx" + rest[at:]
+	}
+	return h
+}
+
 func Initialize() (err error) {
 
 	USE_CONFIG := true
@@ -333,7 +352,7 @@ func Print() {
 	} else {
 		fmt.Printf("##### SSL disabled #####\n\n")
 	}
-	fmt.Printf("##### Mongodb #####\nhost(s):\t%s\ndatabase:\t%s\nattribute_indexes:\t%s\n\n", MONGODB_HOSTS, MONGODB_DATABASE, MONGODB_ATTRIBUTE_INDEXES)
+	fmt.Printf("##### Mongodb #####\nhost(s):\t%s\ndatabase:\t%s\nattribute_indexes:\t%s\n\n", MongoHostsForDisplay(), MONGODB_DATABASE, MONGODB_ATTRIBUTE_INDEXES)
 	fmt.Printf("##### Address #####\nip:\t%s\nport:\t%d\n\n", API_IP, API_PORT)
 	if LOG_PERF {
 		fmt.Printf("##### PerfLog enabled #####\n\n")
@@ -402,6 +421,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddString(&MONGODB_DATABASE, "ShockDB", "Mongodb", "database", "", "")
 	c_store.AddString(&MONGODB_HOSTS, "mongo", "Mongodb", "hosts", "", "")
 	c_store.AddString(&MONGODB_PASSWORD, "", "Mongodb", "password", "", "")
+	c_store.AddString(&MONGODB_PASSWORD_FILE, "", "Mongodb", "password_file", "", "file containing the MongoDB password")
 	c_store.AddString(&MONGODB_USER, "", "Mongodb", "user", "", "")
 
 	// parse Node-Indices
