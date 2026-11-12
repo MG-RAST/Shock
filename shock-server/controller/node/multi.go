@@ -71,24 +71,30 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 
 	// Allowing user to query based on ACL's with a comma-separated list of users.
 	// Users can be written as a username or a UUID.
-	// Note: an unknown username is created as a new user by SetMongoInfo.
+	// Usernames are looked up without creating users; an unknown username
+	// matches no node.
+	unknownUser := false
 	aclFilter, err := cq.ACL.Filter(func(v string) (string, error) {
 		if util.IsUUID(v) {
 			return v, nil
 		}
-		u := user.User{Username: v}
-		if err := u.SetMongoInfo(); err != nil {
-			return "", err
+		uuid, err := user.LookupUuid(v)
+		if db.IsNotFound(err) {
+			unknownUser = true
+			return "", nil
 		}
-		return u.Uuid, nil
+		return uuid, err
 	})
 	if err != nil {
-		err_msg := "err@node_ReadMany: (SetMongoInfo) " + err.Error()
+		err_msg := "err@node_ReadMany: (LookupUuid) " + err.Error()
 		logger.Error(err_msg)
 		responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 		return
 	}
 	qAcls := query.RenderFilter(aclFilter)
+	if unknownUser {
+		qAcls = db.M{"_id": db.M{"$exists": false}}
+	}
 
 	// Combine permissions query with query parameters and ACL query into one AND clause
 	q["$and"] = []db.M{qPerm, qOpts, qAcls}

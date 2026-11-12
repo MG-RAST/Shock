@@ -111,6 +111,16 @@ func AdminGet(u *Users) (err error) {
 	return
 }
 
+// LookupUuid returns the uuid of an existing user. Unlike SetMongoInfo it never
+// creates a user: it returns db.ErrNotFound when the username is unknown.
+func LookupUuid(username string) (uuid string, err error) {
+	uuid, _, err = dbGetInfo(username)
+	return
+}
+
+// SetMongoInfo loads the uuid and admin flag of u.Username, creating the user
+// record when the username is unknown. Use LookupUuid where a user must not be
+// created.
 func (u *User) SetMongoInfo() (err error) {
 	// Use mock if provided
 	if MockSetMongoInfo != nil {
