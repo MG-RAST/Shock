@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/MG-RAST/golib/goconfig/config"
 	"gopkg.in/yaml.v2"
 )
 
@@ -225,13 +224,13 @@ func Initialize() (err error) {
 		}
 	}
 
-	var c *config.Config = nil
+	var c *INI = nil
 	if CONFIG_FILE == "" && USE_CONFIG { // use a default config file if none is specified
 		CONFIG_FILE = "/etc/shock.d/shock-server.conf"
 		fmt.Printf("Using default file: [%s].\n", CONFIG_FILE)
 	}
 	if CONFIG_FILE != "" && USE_CONFIG {
-		c, err = config.ReadDefault(CONFIG_FILE)
+		c, err = ReadINI(CONFIG_FILE)
 		if err != nil {
 			return errors.New("error reading conf file: " + err.Error())
 		}
@@ -239,7 +238,7 @@ func Initialize() (err error) {
 
 	} else {
 		fmt.Printf("No config file specified.\n")
-		c = config.NewDefault()
+		c = NewINI()
 	}
 
 	CONFIG_PATH := path.Dir(CONFIG_FILE)
@@ -358,7 +357,7 @@ func Print() {
 	fmt.Printf("API_PORT: %d\n", API_PORT)
 }
 
-func GetConfiguration(c *config.Config) (c_store *Config_store, err error) {
+func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store = NewCS(c)
 
 	// Admin
@@ -407,7 +406,7 @@ func GetConfiguration(c *config.Config) (c_store *Config_store, err error) {
 
 	// parse Node-Indices
 	NODE_IDXS = map[string]idxOpts{}
-	nodeIdx, _ := c.Options("Node-Indices")
+	nodeIdx := c.Keys("Node-Indices")
 	for _, opt := range nodeIdx {
 		val, _ := c.String("Node-Indices", opt)
 		opts := idxOpts{}

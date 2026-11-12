@@ -16,7 +16,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/user"
-	"github.com/MG-RAST/golib/goconfig/config"
 )
 
 var (
@@ -124,7 +123,7 @@ func TestMain(m *testing.M) {
 	// Read settings from the server config file (shared single source of truth)
 	// when SHOCK_CONFIG is set; otherwise fall back to env vars / defaults.
 	if configFile := os.Getenv("SHOCK_CONFIG"); configFile != "" {
-		c, err := config.ReadDefault(configFile)
+		c, err := conf.ReadINI(configFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: reading config %s: %s\n", configFile, err.Error())
 			os.Exit(1)

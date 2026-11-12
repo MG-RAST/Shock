@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
-	"github.com/MG-RAST/golib/goconfig/config"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -312,7 +311,7 @@ func TestGetConfiguration(t *testing.T) {
 	os.Args = []string{"shock-server"}
 
 	// Create a test config
-	c := config.NewDefault()
+	c := conf.NewINI()
 
 	// Get the configuration
 	c_store, err := conf.GetConfiguration(c)

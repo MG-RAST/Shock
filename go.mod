@@ -14,6 +14,7 @@ require (
 	github.com/jlaffaye/ftp v0.2.4
 	github.com/stretchr/testify v1.12.1
 	google.golang.org/api v0.10.1-0.20190918000732-634b73c1f50b
+	gopkg.in/ini.v1 v1.68.0
 	gopkg.in/mgo.v2 v2.0.0-20190816093944-a6b53ec6cb22
 	gopkg.in/yaml.v2 v2.4.0
 )
