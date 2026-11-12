@@ -61,6 +61,9 @@ func (cr *NodeController) Delete(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := n.Delete(); err == nil {
 		responder.RespondOK(w, r)
+	} else if err.Error() == e.NodeReferenced {
+		logger.Error("err@node_Delete: (node.Delete) id=" + id + ": " + err.Error())
+		responder.RespondWithError(w, r, http.StatusConflict, e.NodeReferenced)
 	} else {
 		err_msg := "err@node_Delete: (node.Delete) " + err.Error()
 		logger.Error(err_msg)

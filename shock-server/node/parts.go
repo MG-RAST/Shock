@@ -63,7 +63,7 @@ func (node *Node) addVirtualParts(ids []string) (err error) {
 		if n.HasFile() && !n.HasFileLock() {
 			node.File.VirtualParts = append(node.File.VirtualParts, n.Id)
 		} else {
-			return errors.New("node %s: has no file or file is locked. All nodes in source must have available files.")
+			return fmt.Errorf("node %s: has no file or file is locked. All nodes in source must have available files.", n.Id)
 		}
 	}
 	if reader, err := node.FileReader(); err == nil {
