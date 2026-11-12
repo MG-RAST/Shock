@@ -112,6 +112,10 @@ func DataUpload(r *http.Request) (params map[string]string, files file.FormFiles
 	return
 }
 
+// MaxFormValueBytes is the largest non-file multipart value ParseMultipartForm
+// accepts; it matches MongoDB's document size limit (node.DocumentMaxByte).
+const MaxFormValueBytes = 16 * 1024 * 1024
+
 // ParseMultipartForm helper function for create & update
 func ParseMultipartForm(r *http.Request) (params map[string]string, files file.FormFiles, err error) {
 
@@ -148,23 +152,16 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 			if !util.IsValidParamName(part.FormName()) {
 				return nil, files, errors.New("invalid param: " + part.FormName())
 			}
-			buffer := make([]byte, 32*1024)
-			var n int
-			n, err = part.Read(buffer)
-			if n == 0 { // first handle n !
-				return
-			}
+			var value []byte
+			value, err = io.ReadAll(io.LimitReader(part, MaxFormValueBytes+1))
 			if err != nil {
-				//fmt.Printf("(ParseMultipartForm) part.Read n: %d\n", n)
-				//fmt.Printf("(ParseMultipartForm) part.Read: %s\n", err.Error())
-				if err != io.EOF {
-					// return errors other than EOF
-					return
-				}
-				// ignore EOF
+				return nil, files, fmt.Errorf("(ParseMultipartForm) reading param %s: %s", part.FormName(), err.Error())
+			}
+			if len(value) > MaxFormValueBytes {
+				return nil, files, fmt.Errorf("param %s is larger than the limit of %d bytes", part.FormName(), MaxFormValueBytes)
 			}
 
-			formValue := string(buffer[0:n])
+			formValue := string(value)
 			//fmt.Printf("(ParseMultipartForm) part.FormName(): %s\n", part.FormName())
 			if part.FormName() == "upload_url" {
 				tempDir := path.Join(conf.PATH_DATA, "temp")
