@@ -160,3 +160,25 @@ func TestIsValidUploadFile(t *testing.T) {
 	assert.False(t, util.IsValidUploadFile("attributes"), "attributes should not be a valid upload file")
 	assert.False(t, util.IsValidUploadFile(""), "empty string should not be a valid upload file")
 }
+
+func TestIsUUID(t *testing.T) {
+	tests := []struct {
+		in   string
+		want bool
+	}{
+		{"0f3c6b1e-8d2a-4e5f-9a7b-1c2d3e4f5a6b", true},
+		{"urn:uuid:0f3c6b1e-8d2a-4e5f-9a7b-1c2d3e4f5a6b", true},
+		{"0f3c6b1e8d2a4e5f9a7b1c2d3e4f5a6b", false},       // no dashes: treated as a username, as before
+		{"{0f3c6b1e-8d2a-4e5f-9a7b-1c2d3e4f5a6b}", false}, // braces: treated as a username, as before
+		{"0f3c6b1e-8d2a-4e5f-9a7b-1c2d3e4f5a6g", false},
+		{"alice", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			if got := util.IsUUID(tt.in); got != tt.want {
+				t.Errorf("IsUUID(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+}

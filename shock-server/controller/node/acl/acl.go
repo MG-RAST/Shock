@@ -14,7 +14,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
-	"github.com/MG-RAST/golib/go-uuid/uuid"
+	"github.com/MG-RAST/Shock/shock-server/util"
 	"github.com/go-chi/chi/v5"
 	mgo "gopkg.in/mgo.v2"
 )
@@ -304,7 +304,7 @@ func parseAclRequestTyped(r *http.Request) (ids []string, err error) {
 		return nil, errors.New("Action requires list of comma separated usernames in 'users' parameter")
 	}
 	for _, v := range users {
-		if uuid.Parse(v) != nil {
+		if util.IsUUID(v) {
 			ids = append(ids, v)
 		} else {
 			u := user.User{Username: v}

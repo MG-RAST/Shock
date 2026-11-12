@@ -5,7 +5,7 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
-	"github.com/MG-RAST/golib/go-uuid/uuid"
+	"github.com/google/uuid"
 	mgo "gopkg.in/mgo.v2"
 	"gopkg.in/mgo.v2/bson"
 )
@@ -58,7 +58,7 @@ func Initialize() (err error) {
 }
 
 func New(username string, password string, isAdmin bool) (u *User, err error) {
-	u = &User{Uuid: uuid.New(), Username: username, Password: password, Admin: isAdmin}
+	u = &User{Uuid: uuid.NewString(), Username: username, Password: password, Admin: isAdmin}
 	err = u.Save()
 	if err != nil {
 		u = nil
@@ -117,7 +117,7 @@ func (u *User) SetMongoInfo() (err error) {
 		return nil
 	} else {
 		// this is a new user
-		u.Uuid = uuid.New()
+		u.Uuid = uuid.NewString()
 		// check if user is on admin list, if so set as true
 		for _, v := range conf.AdminUsers {
 			if v == u.Username {

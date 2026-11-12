@@ -14,6 +14,7 @@ require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 	github.com/go-chi/chi/v5 v5.2.5
 	github.com/golang/groupcache v0.0.0-20190702054246-869f871628b6
+	github.com/google/uuid v1.6.0
 	github.com/golang/protobuf v1.3.3-0.20190827175835-822fe56949f5
 	github.com/googleapis/gax-go/v2 v2.0.6-0.20190829211521-e18837313485
 	github.com/jum/tinyftp v1.0.0

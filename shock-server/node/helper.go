@@ -11,7 +11,7 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
-	"github.com/MG-RAST/golib/go-uuid/uuid"
+	"github.com/google/uuid"
 )
 
 // has
@@ -84,7 +84,7 @@ func (node *Node) FilePath() string {
 
 // misc
 func (node *Node) setId() {
-	node.Id = uuid.New()
+	node.Id = uuid.NewString()
 	return
 }
 
