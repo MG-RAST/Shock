@@ -366,8 +366,8 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 
 	// Access-Control
 	c_store.AddBool(&ANON_READ, true, "Anonymous", "read", "", "")
-	c_store.AddBool(&ANON_WRITE, true, "Anonymous", "write", "", "")
-	c_store.AddBool(&ANON_DELETE, true, "Anonymous", "delete", "", "")
+	c_store.AddBool(&ANON_WRITE, false, "Anonymous", "write", "", "")
+	c_store.AddBool(&ANON_DELETE, false, "Anonymous", "delete", "", "")
 
 	// Address
 	c_store.AddString(&API_IP, "0.0.0.0", "Address", "api-ip", "", "")

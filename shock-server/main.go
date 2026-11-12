@@ -328,11 +328,11 @@ func main() {
 
 	if conf.ANON_WRITE {
 		warnstr := "Warning: anonymous write is activated, only use for development !!!!"
-		logger.Info(warnstr)
+		logger.Warning(warnstr)
 	}
 	if conf.ANON_DELETE {
 		warnstr := "Warning: anonymous delete is activated, only use for development !!!!"
-		logger.Info(warnstr)
+		logger.Warning(warnstr)
 	}
 
 	// init database
