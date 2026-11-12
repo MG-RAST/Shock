@@ -2,7 +2,7 @@
 // from latest upstream. Always build with -mod=vendor.
 module github.com/MG-RAST/Shock
 
-go 1.22
+go 1.27
 
 require (
 	cloud.google.com/go v0.45.2-0.20190912001407-6ae710637747

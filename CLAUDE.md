@@ -82,7 +82,7 @@ REST API → Controllers → Node Package → MongoDB (metadata) + Filesystem/Cl
 
 ## Dependencies
 
-- **Go 1.22**
+- **Go 1.27**
 - **MongoDB** - Required for metadata storage
 - **gopkg.in/mgo.v2** - MongoDB driver
 - **github.com/stretchr/testify** - Testing assertions

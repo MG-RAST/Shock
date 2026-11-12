@@ -23,7 +23,7 @@ This starts Shock and MongoDB. See the [tutorial](docs/tutorial.md) for a hands-
 
 ## Requirements
 
-- **Go 1.22+** (for building from source)
+- **Go 1.27+** (for building from source)
 - **MongoDB 3.6+** (metadata storage)
 
 ## Building

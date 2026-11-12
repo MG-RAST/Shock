@@ -36,7 +36,6 @@ func reload(source string) (err error) {
 		}
 		return filepath.Walk(source, reloadFromDir)
 	}
-	return
 }
 
 func reloadDB() (err error) {
@@ -56,7 +55,7 @@ func reloadFromUrl(url string) error {
 func reloadFromDir(path string, info os.FileInfo, err error) error {
 	if dirExp.MatchString(path) {
 		id := filepath.Base(path)
-		fmt.Printf(id + "...")
+		fmt.Print(id + "...")
 		if err := node.ReloadFromDisk(path); err != nil {
 			return err
 		}

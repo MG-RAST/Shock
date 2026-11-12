@@ -14,7 +14,7 @@ RUN npm install && \
     cd shock-ts && npm run build && \
     cd ../shock-ui && npm run build
 
-FROM golang:alpine
+FROM golang:1.27-alpine
 
 ENV PYTHONUNBUFFERED=1
 
