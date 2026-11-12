@@ -458,9 +458,8 @@ func TestNodesB4AttributesInvalid(t *testing.T) {
 		{"str_trailing_data", [][2]string{{"attributes_str", `{"a":1} trailing`}}, nil, create + "(node.SetAttributesFromString) invalid character 't' after top-level value"},
 		{"file_truncated", nil, []nodesB4File{{"attributes", "a.json", []byte(`{"a":[1,2`)}}, create + "(node.SetAttributes) unexpected end of JSON input"},
 		{"both_file_and_str", [][2]string{{"attributes_str", `{"s":1}`}}, []nodesB4File{{"attributes", "a.json", []byte(`{"f":1}`)}}, create + "Cannot define an attributes file and an attributes_str parameter in the same request."},
-		// CURRENT BEHAVIOUR (possible bug): an empty multipart value makes ParseMultipartForm fail with io.EOF
-		// (request.go reads the value with a single part.Read), so attributes_str="" is a 400 "unable to parse form: EOF".
-		{"str_empty_value", [][2]string{{"attributes_str", ``}}, nil, "err@node_Create: unable to parse form: EOF"},
+		// an empty value reaches the handler as "" and fails JSON decoding
+		{"str_empty_value", [][2]string{{"attributes_str", ``}}, nil, create + "(node.SetAttributesFromString) unexpected end of JSON input"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -474,14 +473,30 @@ func TestNodesB4AttributesInvalid(t *testing.T) {
 }
 
 func TestNodesB4AttributesStrTruncation(t *testing.T) {
-	// CURRENT BEHAVIOUR (possible bug): non-file multipart values are read with one part.Read, so
-	// attributes_str longer than the read buffer (about 4KB) is cut off and fails as invalid JSON.
-	long := `{"long":"` + strings.Repeat("abcdefghij", 600) + `"}`
-	rep := nodesB4Create(t, [][2]string{{"attributes_str", long}}, nil)
+	// non-file multipart values are read whole, however many reads that takes
+	for _, n := range []int{600, 10000} {
+		long := `{"long":"` + strings.Repeat("abcdefghij", n) + `"}`
+		rep := nodesB4Create(t, [][2]string{{"attributes_str", long}}, nil)
+		assert.Equal(t, http.StatusOK, rep.Status, "%d bytes: %v", len(long), rep.Errors)
+		id := nodesB4ID(t, rep)
+		assert.Equal(t, nodesB4J(t, long), nodesB4Obj(t, rep)["attributes"])
+		assert.Equal(t, nodesB4J(t, long), nodesB4Get(t, id)["attributes"])
+
+		// PUT replaces the attributes with the full value too
+		repl := `{"repl":"` + strings.Repeat("0123456789", n) + `"}`
+		p := nodesB4Put(t, id, [][2]string{{"attributes_str", repl}}, nil)
+		assert.Equal(t, http.StatusOK, p.Status, "%d bytes: %v", len(repl), p.Errors)
+		assert.Equal(t, nodesB4J(t, repl), nodesB4Get(t, id)["attributes"])
+	}
+
+	// a value above the 16 MiB cap is rejected, not truncated
+	over := strings.Repeat("x", 16*1024*1024+1)
+	rep := nodesB4Create(t, [][2]string{{"attributes_str", over}}, nil)
 	assert.Equal(t, http.StatusBadRequest, rep.HTTP)
-	assert.Equal(t, []string{"err@node_Create: (node.CreateNodeUpload) (node.Update) (node.SetAttributesFromString) unexpected end of JSON input"}, rep.Errors)
+	assert.Equal(t, []string{"err@node_Create: unable to parse form: param attributes_str is larger than the limit of 16777216 bytes"}, rep.Errors)
 
 	// the same document as a file part is not limited
+	long := `{"long":"` + strings.Repeat("abcdefghij", 600) + `"}`
 	rep = nodesB4Create(t, nil, []nodesB4File{{"attributes", "a.json", []byte(long)}})
 	assert.Equal(t, http.StatusOK, rep.Status)
 	assert.Equal(t, nodesB4J(t, long), nodesB4Get(t, nodesB4ID(t, rep))["attributes"])
@@ -750,10 +765,10 @@ func TestNodesB4Tags(t *testing.T) {
 	assert.Nil(t, nodesB4Obj(t, rep)["tags"])
 	assert.Equal(t, []interface{}{}, nodesB4Get(t, nodesB4ID(t, rep))["tags"])
 
-	// CURRENT BEHAVIOUR (possible bug): an empty value fails the multipart parse with EOF
-	rep = nodesB4Do(t, "POST", "/node", user1Auth, [][2]string{{"tags", ""}}, nil)
-	assert.Equal(t, http.StatusBadRequest, rep.HTTP)
-	assert.Equal(t, []string{"err@node_Create: unable to parse form: EOF"}, rep.Errors)
+	// an empty value is the empty tag list string: one empty tag
+	rep = nodesB4Create(t, [][2]string{{"tags", ""}}, nil)
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	assert.Equal(t, nodesB4J(t, `[""]`), nodesB4Get(t, nodesB4ID(t, rep))["tags"])
 }
 
 func TestNodesB4Linkage(t *testing.T) {
@@ -966,10 +981,10 @@ func TestNodesB4Expiration(t *testing.T) {
 		assert.Equal(t, nodesB4ZeroTime, nodesB4Get(t, nodesB4ID(t, rep))["expiration"])
 	})
 	t.Run("remove_empty_value", func(t *testing.T) {
-		// CURRENT BEHAVIOUR (possible bug): empty multipart value fails with EOF
-		rep := nodesB4Do(t, "POST", "/node", user1Auth, [][2]string{{"remove_expiration", ""}}, nil)
-		assert.Equal(t, http.StatusBadRequest, rep.HTTP)
-		assert.Equal(t, []string{"err@node_Create: unable to parse form: EOF"}, rep.Errors)
+		// remove_expiration is tested for presence, so an empty value removes it too
+		rep := nodesB4Create(t, [][2]string{{"expiration", "1D"}, {"remove_expiration", ""}}, nil)
+		assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+		assert.Equal(t, nodesB4ZeroTime, nodesB4Get(t, nodesB4ID(t, rep))["expiration"])
 	})
 }
 

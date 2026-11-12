@@ -797,11 +797,10 @@ func TestB4Expiration(t *testing.T) {
 		assert.Equal(t, keep, prB4Expiration(t, prB4RawNode(t, user1Auth, id)), "%q", bad)
 	}
 
-	// CURRENT BEHAVIOUR (possible bug): an empty form value is not an "invalid expiration"
-	// error but a multipart parse failure (EOF).
+	// an empty value reaches the handler and is an invalid expiration
 	r0 := prB4Put(t, user1Auth, id, map[string]string{"expiration": ""})
 	assert.Equal(t, http.StatusBadRequest, r0.Status)
-	assert.Equal(t, []string{"err@node_Update: (ParseMultipartForm) id=" + id + ": EOF"}, r0.std(t).Error)
+	assert.Equal(t, []string{"err@node_Update: (node.Update) id=" + id + ": (node.SetExpiration) expiration format is invalid"}, r0.std(t).Error)
 	assert.Equal(t, keep, prB4Expiration(t, prB4RawNode(t, user1Auth, id)))
 
 	// remove_expiration resets to the zero time
