@@ -1,6 +1,7 @@
 package archive_test
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
@@ -20,9 +21,9 @@ func TestIsValidToArchive(t *testing.T) {
 	// Test valid archive formats
 	assert.True(t, archive.IsValidToArchive("zip"), "zip should be a valid archive format")
 	assert.True(t, archive.IsValidToArchive("tar"), "tar should be a valid archive format")
+	assert.True(t, archive.IsValidToArchive("tar.gz"), "tar.gz should be a valid to-archive format")
 
 	// Test invalid archive formats
-	assert.False(t, archive.IsValidToArchive("tar.gz"), "tar.gz should not be a valid to-archive format")
 	assert.False(t, archive.IsValidToArchive("tar.bz2"), "tar.bz2 should not be a valid to-archive format")
 	assert.False(t, archive.IsValidToArchive("invalid"), "invalid should not be a valid archive format")
 	assert.False(t, archive.IsValidToArchive(""), "empty string should not be a valid archive format")
@@ -188,6 +189,39 @@ func TestArchiveReader(t *testing.T) {
 	invalidData, err := ioutil.ReadAll(invalidReader)
 	assert.NoError(t, err, "Reading with invalid format should not error")
 	assert.Equal(t, "file1 datafile2 data", string(invalidData), "Invalid format should concatenate file data")
+}
+
+// TestArchiveReaderTarGz checks that tar.gz output is a gzip compressed tar
+// with the same entries as the tar output
+func TestArchiveReaderTarGz(t *testing.T) {
+	files := []*file.FileInfo{
+		{Name: "file1.txt", Size: 10, ModTime: testTime, Body: ioutil.NopCloser(bytes.NewReader([]byte("file1 data"))), Checksum: "sum1"},
+		{Name: "file1.txt", Size: 10, ModTime: testTime, Body: ioutil.NopCloser(bytes.NewReader([]byte("file2 data")))},
+	}
+	data, err := ioutil.ReadAll(archive.ArchiveReader("tar.gz", files))
+	assert.NoError(t, err)
+
+	gReader, err := gzip.NewReader(bytes.NewReader(data))
+	if !assert.NoError(t, err, "tar.gz output must be gzip compressed") {
+		return
+	}
+	tReader := tar.NewReader(gReader)
+	got := map[string]string{}
+	var names []string
+	for {
+		hdr, nerr := tReader.Next()
+		if nerr != nil {
+			assert.Equal(t, "EOF", nerr.Error())
+			break
+		}
+		body, rerr := ioutil.ReadAll(tReader)
+		assert.NoError(t, rerr)
+		got[hdr.Name] = string(body)
+		names = append(names, hdr.Name)
+	}
+	assert.Equal(t, []string{"file1.txt", "file1.txt.md5", "file1.txt.2"}, names)
+	assert.Equal(t, map[string]string{"file1.txt": "file1 data", "file1.txt.md5": "sum1", "file1.txt.2": "file2 data"}, got)
+	assert.NoError(t, gReader.Close())
 }
 
 // TestFilesFromArchive tests the FilesFromArchive function

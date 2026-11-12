@@ -231,6 +231,16 @@ func prB4ReadZip(t *testing.T, b []byte) map[string]string {
 	return out
 }
 
+func prB4Gunzip(t *testing.T, b []byte) []byte {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(b))
+	prB4Fatal(t, assert.NoError(t, err))
+	out, err := io.ReadAll(zr)
+	prB4Fatal(t, assert.NoError(t, err))
+	prB4Fatal(t, assert.NoError(t, zr.Close()))
+	return out
+}
+
 func prB4ReadTar(t *testing.T, b []byte) map[string]string {
 	t.Helper()
 	tr := tar.NewReader(bytes.NewReader(b))
@@ -474,9 +484,26 @@ func TestB4PreauthMultiNodeQuery(t *testing.T) {
 		assert.Equal(t, wantEntries, prB4ReadTar(t, r.Body))
 	})
 
-	t.Run("tar.gz and unknown formats fall back to zip", func(t *testing.T) {
-		// CURRENT BEHAVIOUR (possible bug): tar.gz is a valid archive for upload but is silently replaced by zip here.
-		for _, a := range []string{"tar.gz", "tar.bz2", "bogus"} {
+	t.Run("archive tar.gz", func(t *testing.T) {
+		p, pid, _ := prB4PreauthGet(t, user1Auth, q+"&archive=tar.gz")
+		assert.Equal(t, "tar.gz", p.Format)
+		assert.Equal(t, pid+".tar.gz", p.Filename)
+		assert.Equal(t, 2, p.Files)
+		r := prB4Fetch(t, p.Url)
+		assert.Equal(t, http.StatusOK, r.Status)
+		assert.Equal(t, "attachment; filename="+pid+".tar.gz", r.Header.Get("Content-Disposition"))
+		assert.Equal(t, wantEntries, prB4ReadTar(t, prB4Gunzip(t, r.Body)))
+
+		// the extension is not doubled
+		p, _, _ = prB4PreauthGet(t, user1Auth, q+"&archive=tar.gz&file_name=bundle.tar.gz")
+		assert.Equal(t, "bundle.tar.gz", p.Filename)
+		r = prB4Fetch(t, p.Url)
+		assert.Equal(t, wantEntries, prB4ReadTar(t, prB4Gunzip(t, r.Body)))
+	})
+
+	t.Run("unknown formats fall back to zip", func(t *testing.T) {
+		// tar.bz2 is accepted for upload, but there is no bzip2 writer for downloads
+		for _, a := range []string{"tar.bz2", "bogus"} {
 			p, pid, _ := prB4PreauthGet(t, user1Auth, q+"&archive="+a)
 			assert.Equal(t, "zip", p.Format, a)
 			assert.Equal(t, pid+".zip", p.Filename, a)
@@ -576,9 +603,19 @@ func TestB4PreauthFromIDList(t *testing.T) {
 	assert.Equal(t, string(c1), entries["b4_l1.txt"])
 	assert.Equal(t, string(c2), entries["b4_l2.txt"])
 
-	// archive_format defaults to zip and invalid values fall back to it
 	r = post(user1Auth, map[string]string{"download_url": "1", "ids": id1 + "," + id2, "archive_format": "tar.gz"})
 	p, pid, _ := prB4DecodePreauth(t, r)
+	assert.Equal(t, "tar.gz", p.Format)
+	assert.Equal(t, pid+".tar.gz", p.Filename)
+	f = prB4Fetch(t, p.Url)
+	assert.Equal(t, http.StatusOK, f.Status)
+	entries = prB4ReadTar(t, prB4Gunzip(t, f.Body))
+	assert.Equal(t, string(c1), entries["b4_l1.txt"])
+	assert.Equal(t, string(c2), entries["b4_l2.txt"])
+
+	// archive_format defaults to zip and invalid values fall back to it
+	r = post(user1Auth, map[string]string{"download_url": "1", "ids": id1 + "," + id2, "archive_format": "tar.bz2"})
+	p, pid, _ = prB4DecodePreauth(t, r)
 	assert.Equal(t, "zip", p.Format)
 	assert.Equal(t, pid+".zip", p.Filename)
 
@@ -610,18 +647,22 @@ func TestB4AuthErrors(t *testing.T) {
 
 	validUser1 := strings.TrimPrefix(user1Auth, "Basic ")
 
-	badHeaders := []struct{ name, header string }{
-		{"wrong password", basicAuth("test_user1", "wrong-password")},
-		{"unknown user", basicAuth("b4_no_such_user", "x")},
-		{"empty password for user with password", basicAuth("test_user1", "")},
-		{"no scheme", "garbage"},
-		{"scheme only", "Basic"},
-		{"not base64", "Basic !!!notbase64"},
-		{"base64 without colon", "Basic " + "dGVzdF91c2VyMQ=="},
-		{"unsupported scheme", "Bearer abc"},
-		{"three parts", "Basic a b"},
-		{"valid credentials, extra part", "Basic " + validUser1 + " extra"},
-		{"empty header value", ""},
+	// well-formed credentials that match no user answer 401, malformed headers 400
+	badHeaders := []struct {
+		name, header string
+		status       int
+	}{
+		{"wrong password", basicAuth("test_user1", "wrong-password"), http.StatusUnauthorized},
+		{"unknown user", basicAuth("b4_no_such_user", "x"), http.StatusUnauthorized},
+		{"empty password for user with password", basicAuth("test_user1", ""), http.StatusUnauthorized},
+		{"no scheme", "garbage", http.StatusBadRequest},
+		{"scheme only", "Basic", http.StatusBadRequest},
+		{"not base64", "Basic !!!notbase64", http.StatusBadRequest},
+		{"base64 without colon", "Basic " + "dGVzdF91c2VyMQ==", http.StatusBadRequest},
+		{"unsupported scheme", "Bearer abc", http.StatusBadRequest},
+		{"three parts", "Basic a b", http.StatusBadRequest},
+		{"valid credentials, extra part", "Basic " + validUser1 + " extra", http.StatusBadRequest},
+		{"empty header value", "", http.StatusBadRequest},
 	}
 	for _, bh := range badHeaders {
 		for _, c := range []struct{ method, path string }{
@@ -636,10 +677,9 @@ func TestB4AuthErrors(t *testing.T) {
 		} {
 			name := bh.name + " " + c.method + " " + c.path
 			r := prB4Do(t, c.method, serverURL+c.path, true, bh.header, nil, "")
-			// CURRENT BEHAVIOUR (possible bug): bad credentials are reported as 400, not 401.
-			assert.Equal(t, http.StatusBadRequest, r.Status, name)
+			assert.Equal(t, bh.status, r.Status, name)
 			sr := r.std(t)
-			assert.Equal(t, http.StatusBadRequest, sr.Status, name)
+			assert.Equal(t, bh.status, sr.Status, name)
 			assert.Equal(t, []string{prB4InvalidAuthMsg}, sr.Error, name)
 			assert.Equal(t, "null", string(sr.Data), name)
 		}
@@ -854,12 +894,18 @@ func TestB4ExpirationPermissions(t *testing.T) {
 	assert.Equal(t, []string{prB4UnAuthMsg}, r.std(t).Error)
 	assert.Equal(t, prB4ZeroTime, prB4Expiration(t, prB4RawNode(t, user1Auth, id)))
 
-	// ... but it is enough to remove one
-	// CURRENT BEHAVIOUR (possible bug): remove_expiration is not guarded by the delete-right check.
+	// ... nor to remove one
 	prB4Fatal(t, assert.Equal(t, http.StatusOK, prB4Put(t, user1Auth, id, map[string]string{"expiration": "1D"}).Status))
 	r = prB4Put(t, user2Auth, id, map[string]string{"remove_expiration": "1"})
-	assert.Equal(t, http.StatusOK, r.Status)
-	assert.Equal(t, prB4ZeroTime, prB4Expiration(t, prB4RawNode(t, user1Auth, id)))
+	assert.Equal(t, http.StatusUnauthorized, r.Status)
+	assert.Equal(t, []string{prB4UnAuthMsg}, r.std(t).Error)
+	prB4AssertExpiresIn(t, prB4Expiration(t, prB4RawNode(t, user1Auth, id)), 24*time.Hour)
+
+	// the check applies to the whole request: other changes in it are not made either
+	r = prB4Put(t, user2Auth, id, map[string]string{"remove_expiration": "1", "tags": "b4_exp_denied"})
+	assert.Equal(t, http.StatusUnauthorized, r.Status)
+	assert.NotContains(t, fmt.Sprint(prB4RawNode(t, user1Auth, id)["tags"]), "b4_exp_denied")
+	prB4AssertExpiresIn(t, prB4Expiration(t, prB4RawNode(t, user1Auth, id)), 24*time.Hour)
 
 	// with delete access it works
 	prB4Fatal(t, assert.Equal(t, http.StatusOK, prB4Req(t, "PUT", "/node/"+id+"/acl/delete?users="+user2UUID, user1Auth, nil, "").Status))

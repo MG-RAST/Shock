@@ -448,9 +448,17 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		}
 
 		if node.Parts.Count > 0 || node.Parts.VarLen {
+			// check all part numbers before adding any
+			for key := range files {
+				keyn, errf := strconv.Atoi(key)
+				if errf == nil && (keyn < 1 || (keyn > node.Parts.Count && !node.Parts.VarLen)) {
+					err = fmt.Errorf("part number out of range: %s", key)
+					return
+				}
+			}
 			for key, file := range files {
 				keyn, errf := strconv.Atoi(key)
-				if errf == nil && (keyn <= node.Parts.Count || node.Parts.VarLen) {
+				if errf == nil {
 					if err = node.addPart(keyn-1, &file); err != nil {
 						err = fmt.Errorf("(node.addPart) %s", err.Error())
 						return

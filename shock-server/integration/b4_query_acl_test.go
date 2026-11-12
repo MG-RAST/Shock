@@ -828,12 +828,12 @@ func TestB4AclVisibilityMatrix(t *testing.T) {
 		assert.ElementsMatch(t, listing[w.name], ids, "querynode listing as %s", w.name)
 	}
 
-	// bad credentials are rejected (400 "Invalid authorization header or
+	// bad credentials are rejected (401 "Invalid authorization header or
 	// content"), not treated as anonymous -- even for a public node
 	bad := basicAuth("test_user1", "wrong-password")
 	pr, _ := qaclB4List(t, bad, "query", url.Values{"qtag": {tag}})
-	assert.Equal(t, http.StatusBadRequest, pr.Status)
-	assert.Equal(t, http.StatusBadRequest, qaclB4Status(t, "GET", "/node/"+pub, bad))
+	assert.Equal(t, http.StatusUnauthorized, pr.Status)
+	assert.Equal(t, http.StatusUnauthorized, qaclB4Status(t, "GET", "/node/"+pub, bad))
 }
 
 func TestB4AclOwnerVisibilityWithoutReadRight(t *testing.T) {

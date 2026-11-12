@@ -1150,12 +1150,38 @@ func TestNodesB4TypeParts(t *testing.T) {
 
 	t.Run("too_many_parts", func(t *testing.T) {
 		id := nodesB4ID(t, nodesB4Create(t, [][2]string{{"parts", "2"}}, nil))
-		// CURRENT BEHAVIOUR (possible bug): a part number above the count is silently skipped
-		// (update.go only takes keys <= count), the request succeeds and the node is unchanged.
-		p := nodesB4Put(t, id, nil, []nodesB4File{{"3", "p3", []byte("x")}})
+		empty := nodesB4J(t, `{"count":2,"length":0,"varlen":false,"parts":[[],[]],"compression":""}`)
+		// part numbers outside 1..count are rejected
+		for _, n := range []string{"3", "0", "-1"} {
+			p := nodesB4Put(t, id, nil, []nodesB4File{{n, "p" + n, []byte("x")}})
+			assert.Equal(t, http.StatusBadRequest, p.HTTP, n)
+			assert.Equal(t, []string{"err@node_Update: (node.Update) id=" + id + ": part number out of range: " + n}, p.Errors, n)
+			assert.Equal(t, empty, nodesB4Get(t, id)["parts"], n)
+		}
+		// a valid part in the same request is not added either
+		p := nodesB4Put(t, id, nil, []nodesB4File{{"1", "p1", []byte("aaa\n")}, {"3", "p3", []byte("x")}})
+		assert.Equal(t, http.StatusBadRequest, p.HTTP)
+		assert.Equal(t, []string{"err@node_Update: (node.Update) id=" + id + ": part number out of range: 3"}, p.Errors)
+		assert.Equal(t, empty, nodesB4Get(t, id)["parts"])
+		// non-integer part names are not accepted as file fields
+		for _, n := range []string{"1.5", "one"} {
+			p := nodesB4Put(t, id, nil, []nodesB4File{{n, "px", []byte("x")}})
+			assert.Equal(t, http.StatusBadRequest, p.HTTP, n)
+			assert.Equal(t, []string{"err@node_Update: (ParseMultipartForm) id=" + id + ": invalid file param (part.FileName()=px): " + n + " "}, p.Errors, n)
+		}
+		assert.Equal(t, empty, nodesB4Get(t, id)["parts"])
+		// the node still takes its parts
+		p = nodesB4Put(t, id, nil, []nodesB4File{{"1", "p1", []byte("aaa\n")}})
 		assert.Equal(t, http.StatusOK, p.Status)
-		assert.Equal(t, nodesB4J(t, `{"count":2,"length":0,"varlen":false,"parts":[[],[]],"compression":""}`), nodesB4Obj(t, p)["parts"])
-		assert.Equal(t, nodesB4J(t, `{"count":2,"length":0,"varlen":false,"parts":[[],[]],"compression":""}`), nodesB4Get(t, id)["parts"])
+		assert.Equal(t, nodesB4J(t, `{"count":2,"length":1,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`"],[]],"compression":""}`), nodesB4Obj(t, p)["parts"])
+	})
+
+	t.Run("unknown_count_part_zero", func(t *testing.T) {
+		id := nodesB4ID(t, nodesB4Create(t, [][2]string{{"parts", "unknown"}}, nil))
+		p := nodesB4Put(t, id, nil, []nodesB4File{{"0", "p0", []byte("x")}})
+		assert.Equal(t, http.StatusBadRequest, p.HTTP)
+		assert.Equal(t, []string{"err@node_Update: (node.Update) id=" + id + ": part number out of range: 0"}, p.Errors)
+		assert.Equal(t, nodesB4J(t, `{"count":0,"length":0,"varlen":true,"parts":[],"compression":""}`), nodesB4Get(t, id)["parts"])
 	})
 
 	t.Run("unknown_count", func(t *testing.T) {

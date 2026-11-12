@@ -8,6 +8,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/auth/basic"
 	"github.com/MG-RAST/Shock/shock-server/auth/oauth"
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/user"
@@ -134,4 +135,35 @@ func TestMultipleAuthMethods(t *testing.T) {
 func TestAuthExpiration(t *testing.T) {
 	// Skip this test for now as it's not working correctly
 	t.Skip("Skipping TestAuthExpiration as it's not working correctly")
+}
+
+// TestInvalidCredentials checks that a rejected username/password is kept
+// apart from a header no method could parse.
+func TestInvalidCredentials(t *testing.T) {
+	setupAuthTest()
+	basic.MockFindByUsernamePassword = func(username, password string) (*user.User, error) {
+		if username == "test_user" && password == "test_password" {
+			return &user.User{Uuid: "test_user", Username: "test_user"}, nil
+		}
+		return nil, db.ErrNotFound
+	}
+	defer func() { basic.MockFindByUsernamePassword = nil }()
+
+	u, err := auth.Authenticate("Basic dGVzdF91c2VyOndyb25n") // test_user:wrong
+	assert.Nil(t, u)
+	if assert.Error(t, err) {
+		assert.Equal(t, e.InvalidCredentials, err.Error())
+	}
+
+	u, err = auth.Authenticate("Basic !!!notbase64")
+	assert.Nil(t, u)
+	if assert.Error(t, err) {
+		assert.Equal(t, e.InvalidAuth, err.Error())
+	}
+
+	u, err = auth.Authenticate("Basic dGVzdF91c2VyOnRlc3RfcGFzc3dvcmQ=") // test_user:test_password
+	assert.NoError(t, err)
+	if assert.NotNil(t, u) {
+		assert.Equal(t, "test_user", u.Username)
+	}
 }
