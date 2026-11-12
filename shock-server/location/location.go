@@ -5,12 +5,12 @@ import (
 	"net/http"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/node"
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/go-chi/chi/v5"
-	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 // Load location
@@ -67,55 +67,31 @@ func LocRequest(w http.ResponseWriter, r *http.Request) {
 
 	MinPrio := locConf.MinPriority
 
-	// find Node Types with Priority > MinPrio
 	nodes := node.Nodes{}
-	matchesminprioquery := db.M{"priority": db.M{"$gte": MinPrio}} // the node has a priority higher than the Locations minimum threshold
 
 	switch function {
 
 	case "missing":
-
-		// 1) find nodes that have specific locationID but are not stored
-		locationStoredFalseQuery := db.M{"locations": db.M{"id": "anltsm", "stored": false}}
-
-		// 2) array with locations but specific location
-		noLocationQuery := db.M{"locations.id": db.M{"$ne": locationID}}
-
-		// 3) array is missing completely
-		locationArrayMissing := db.M{"locations": db.M{"$exists": "false"}}
-
-		// combine 1-3) we ensure we only list nodes with Priority higher or equal to the one defined for the location
-		allNodesLocationMissingQuery := db.M{"$or": []db.M{locationStoredFalseQuery, noLocationQuery, locationArrayMissing}}
-
-		// add priority
-		missingNodesWithHighPriorityQuery := db.M{"$and": []db.M{allNodesLocationMissingQuery, matchesminprioquery}}
-
-		// nodes with no JSON priority but Attr.Type that has a priority
-		nodes.GetAll(missingNodesWithHighPriorityQuery)
-
 		// list all nodes without Location set or marked as Location.stored==false  MongoDB
+		nodes.GetAll(missingQuery(locationID, MinPrio))
 		responder.RespondWithData(w, r, nodes)
 		return
 
 	// 	list all nodes marked as stored==true in Location in MongoDB
 	case "present":
-		query := db.M{"locations.stored": db.M{"$eq": "true"}}
-		nodes.GetAll(query)
+		nodes.GetAll(presentQuery(locationID))
 		responder.RespondWithData(w, r, nodes)
 		return
 
 		// // list all nodes marked as Location.stored==false and priority
 	case "inflight":
-		locationstoredfalsequery := db.M{"locations.stored": db.M{"$eq": "false"}}
-		query := db.M{"$and": []db.M{locationstoredfalsequery, matchesminprioquery}}
-		nodes.GetAll(query)
+		nodes.GetAll(inflightQuery(locationID, MinPrio))
 		responder.RespondWithData(w, r, nodes)
 		return
 
 		// list all nodes that need to be restored from tape
 	case "restore":
-		query := db.M{"locations.restore": db.M{"$eq": "true"}}
-		nodes.GetAll(query)
+		nodes.GetAll(restoreQuery())
 		responder.RespondWithData(w, r, nodes)
 		return
 
@@ -132,4 +108,47 @@ func LocRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	return
+}
+
+// minPriorityQuery matches nodes whose priority is at least the location's MinPriority.
+func minPriorityQuery(minPrio int) db.M {
+	return db.M{"priority": db.M{"$gte": minPrio}}
+}
+
+// notStoredAtQuery matches nodes that have an entry for locationID that is not
+// marked stored. Location.Stored is omitted from the document when false, so
+// "not stored" is expressed as $ne true (matches both absent and false).
+func notStoredAtQuery(locationID string) db.M {
+	return db.M{"locations": db.M{"$elemMatch": db.M{"id": locationID, "stored": db.M{"$ne": true}}}}
+}
+
+// missingQuery lists nodes with priority >= minPrio that are not stored at
+// locationID: the location entry exists but is not stored, the node has other
+// locations only, or the node has no locations at all.
+func missingQuery(locationID string, minPrio int) db.M {
+	// 1) nodes that have the location entry but are not stored there
+	locationStoredFalseQuery := notStoredAtQuery(locationID)
+	// 2) nodes whose locations array does not contain the location
+	noLocationQuery := db.M{"locations.id": db.M{"$ne": locationID}}
+	// 3) nodes without a locations array
+	locationArrayMissing := db.M{"locations": db.M{"$exists": false}}
+
+	allNodesLocationMissingQuery := db.M{"$or": []db.M{locationStoredFalseQuery, noLocationQuery, locationArrayMissing}}
+	return db.M{"$and": []db.M{allNodesLocationMissingQuery, minPriorityQuery(minPrio)}}
+}
+
+// presentQuery lists nodes marked stored at locationID.
+func presentQuery(locationID string) db.M {
+	return db.M{"locations": db.M{"$elemMatch": db.M{"id": locationID, "stored": true}}}
+}
+
+// inflightQuery lists nodes with priority >= minPrio that have an entry for
+// locationID that is not yet marked stored.
+func inflightQuery(locationID string, minPrio int) db.M {
+	return db.M{"$and": []db.M{notStoredAtQuery(locationID), minPriorityQuery(minPrio)}}
+}
+
+// restoreQuery lists nodes marked for restore (Node.Restore).
+func restoreQuery() db.M {
+	return db.M{"restore": true}
 }
