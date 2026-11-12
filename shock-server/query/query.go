@@ -348,7 +348,9 @@ func filterField(mode, key string) (string, error) {
 	return key, nil
 }
 
-var nameRegex = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+// nameRegex allows Unicode letters and digits (attribute names such as "名前"
+// are legitimate) but no "$", spaces, slashes or control characters.
+var nameRegex = regexp.MustCompile(`^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$`)
 
 func checkName(name string) error {
 	if !nameRegex.MatchString(name) {

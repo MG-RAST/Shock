@@ -286,8 +286,8 @@ func TestReservedParams(t *testing.T) {
 }
 
 func TestFieldAllowlist(t *testing.T) {
-	queryOK := []string{"a", "a-b", "0a", "_x", "a.b.c", "A_9", "querynode", "file.path"}
-	queryBad := []string{"", "$where", "a..b", ".a", "a.", "a b", "a$b", "-a", "a/b", "a\x00", "é"}
+	queryOK := []string{"a", "a-b", "0a", "_x", "a.b.c", "A_9", "querynode", "file.path", "é", "名前", "größe.ü"}
+	queryBad := []string{"", "$where", "a..b", ".a", "a.", "a b", "a$b", "-a", "a/b", "a\x00", "\xff", "a\u200bb", "＄where"}
 	for _, k := range queryOK {
 		if _, err := Compile(ModeQuery, url.Values{"query": {""}, k: {"v"}}); err != nil {
 			t.Errorf("query mode key %q rejected: %v", k, err)
