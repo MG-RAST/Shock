@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -66,6 +67,18 @@ func TestPartsUploadSha256Checksum(t *testing.T) {
 		sr := parseStandardResponse(t, doRequest(t, "PUT", "/node/"+nodeID, user1Auth, &pb, pw.FormDataContentType()))
 		if !assert.Equal(t, http.StatusOK, sr.Status, "part %d errors: %v", i+1, sr.Error) {
 			return
+		}
+		if i == 0 {
+			// Each part entry is [name, md5, sha256] while the upload is incomplete.
+			var nd struct {
+				Parts struct {
+					Parts [][]string `json:"parts"`
+				} `json:"parts"`
+			}
+			if assert.NoError(t, json.Unmarshal(sr.Data, &nd)) && assert.NotEmpty(t, nd.Parts.Parts) &&
+				assert.Len(t, nd.Parts.Parts[0], 3) {
+				assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256(p)), nd.Parts.Parts[0][2])
+			}
 		}
 	}
 

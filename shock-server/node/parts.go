@@ -91,7 +91,7 @@ func (node *Node) addPart(n int, file *file.FormFile) (err error) {
 	}
 
 	// create part
-	part := partsFile{file.Name, file.Checksum["md5"]}
+	part := partsFile{file.Name, file.Checksum["md5"], file.Checksum["sha256"]}
 
 	// add part to node
 	if node.Parts.VarLen == true && n >= node.Parts.Count {

@@ -100,7 +100,7 @@ returns
 
 The resulting JSON object contains an `id` field (line 4 in this example), in this example its value is `8eb28ad3-2561-4847-8034-6d5473fecfad`. This identifier is a [uuid](https://en.wikipedia.org/wiki/Universally_unique_identifier), which can be used to download the file. 
 
-Files uploaded with this version of Shock also carry a `sha256` entry next to `md5` in `file.checksum` (nodes created earlier have only `md5`). A node can be found by its checksum with `GET /node?querynode&file.checksum.sha256=<hex>`. Subset nodes do not have checksums yet.
+Files uploaded with this version of Shock also carry a `sha256` entry next to `md5` in `file.checksum`, and each entry of an incomplete parts upload is `[name, md5, sha256]`. Nodes created earlier have only `md5`, and so do copies of them (`copy_data` and the `checksum-md5` shortcut copy the source's checksums). A node can be found by its checksum with `GET /node?querynode&file.checksum.sha256=<hex>`. Subset nodes built from a non-empty index have no checksums yet.
 
 Saving the node id in an environment variable allows to simply copy-and-paste the following examples:
 
