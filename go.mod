@@ -8,7 +8,6 @@ require (
 	cloud.google.com/go v0.45.2-0.20190912001407-6ae710637747
 	github.com/Azure/azure-storage-blob-go v0.8.0
 	github.com/MG-RAST/Shock/clients/shock-go v0.0.0-00010101000000-000000000000
-	github.com/MG-RAST/golib v0.0.0-20190510221542-86643de6f9e0
 	github.com/go-chi/chi/v5 v5.2.5
 	github.com/google/uuid v1.6.0
 	github.com/jlaffaye/ftp v0.2.4
