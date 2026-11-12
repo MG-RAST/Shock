@@ -25,12 +25,22 @@ const (
 // M is a driver-neutral filter or update document.
 type M = map[string]any
 
-// ErrNotFound is returned when a single document was requested but none matched.
-var ErrNotFound = mongo.ErrNoDocuments
+// ErrNotFound is returned when a single document was requested but none
+// matched. Its text matches what mgo returned, which API responses show.
+var ErrNotFound = errors.New("not found")
 
 // IsNotFound reports whether err means "no document matched".
 func IsNotFound(err error) bool {
-	return errors.Is(err, mongo.ErrNoDocuments)
+	return errors.Is(err, ErrNotFound) || errors.Is(err, mongo.ErrNoDocuments)
+}
+
+// NotFound translates the driver's "no documents" error into ErrNotFound and
+// returns other errors unchanged.
+func NotFound(err error) error {
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return ErrNotFound
+	}
+	return err
 }
 
 var (

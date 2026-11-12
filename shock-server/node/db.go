@@ -17,11 +17,18 @@ import (
 // mongodb has hard limit of 16 MB docuemnt size
 var DocumentMaxByte = 16777216
 
+// Page selects a slice of a result set. Limit follows MongoDB: 0 means no
+// limit, and a negative limit returns at most -Limit documents.
+type Page struct {
+	Limit, Offset int
+}
+
 // Store is the persistence interface for nodes. Filters are driver-neutral
 // maps; order is a field name, prefixed with "-" for descending.
 type Store interface {
 	EnsureIndexes() error
-	Find(q db.M, results *Nodes, order string, limit, offset int) (count int, err error)
+	// Find returns the matching nodes; with a page it also returns the total count.
+	Find(q db.M, results *Nodes, order string, page *Page) (count int, err error)
 	Distinct(q db.M, field string) ([]any, error)
 	Load(id string) (*Node, error)
 	Upsert(n *Node) error
@@ -75,7 +82,7 @@ func sortSpec(order string) bson.D {
 	return bson.D{{Key: order, Value: 1}}
 }
 
-func (mongoStore) Find(q db.M, results *Nodes, order string, limit, offset int) (count int, err error) {
+func (mongoStore) Find(q db.M, results *Nodes, order string, page *Page) (count int, err error) {
 	if q == nil {
 		q = db.M{}
 	}
@@ -86,13 +93,13 @@ func (mongoStore) Find(q db.M, results *Nodes, order string, limit, offset int) 
 	ctx, cancel := db.Ctx()
 	defer cancel()
 	opts := options.Find().SetSort(sortSpec(order))
-	if limit >= 0 {
+	if page != nil {
 		n, err := c.CountDocuments(ctx, q)
 		if err != nil {
 			return 0, err
 		}
 		count = int(n)
-		opts.SetLimit(int64(limit)).SetSkip(int64(offset))
+		opts.SetLimit(int64(page.Limit)).SetSkip(int64(page.Offset))
 	}
 	cur, err := c.Find(ctx, q, opts)
 	if err != nil {
@@ -130,7 +137,7 @@ func (mongoStore) Load(id string) (*Node, error) {
 	defer cancel()
 	n := new(Node)
 	if err := c.FindOne(ctx, db.M{"id": id}).Decode(n); err != nil {
-		return nil, err
+		return nil, db.NotFound(err)
 	}
 	n.DBInit()
 	return n, nil
@@ -182,10 +189,11 @@ func dbFind(q db.M, results *Nodes, order string, options map[string]int) (count
 	if hasLimit != hasOffset {
 		return 0, errors.New("store.db.Find options limit and offset must be used together")
 	}
-	if !hasLimit {
-		limit = -1
+	var page *Page
+	if hasLimit {
+		page = &Page{Limit: limit, Offset: offset}
 	}
-	return store.Find(q, results, order, limit, offset)
+	return store.Find(q, results, order, page)
 }
 
 // DbFindDistinct returns the distinct values of attributes.<d> among the matching nodes.

@@ -55,7 +55,7 @@ func Load(id string) (p *PreAuth, err error) {
 	ctx, cancel := db.Ctx()
 	defer cancel()
 	if err = collection().FindOne(ctx, db.M{"id": id}).Decode(p); err != nil {
-		return nil, err
+		return nil, db.NotFound(err)
 	}
 	return p, nil
 }

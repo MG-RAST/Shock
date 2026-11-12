@@ -79,7 +79,7 @@ func FindByUuid(uuid string) (u *User, err error) {
 	c := db.Collection("Users")
 	u = &User{Uuid: uuid}
 	if err = c.FindOne(ctx, db.M{"uuid": u.Uuid}).Decode(u); err != nil {
-		return nil, err
+		return nil, db.NotFound(err)
 	}
 	return
 }
@@ -89,7 +89,7 @@ func FindByUsernamePassword(username string, password string) (u *User, err erro
 	defer cancel()
 	c := db.Collection("Users")
 	u = &User{}
-	err = c.FindOne(ctx, db.M{"username": username, "password": password}).Decode(u)
+	err = db.NotFound(c.FindOne(ctx, db.M{"username": username, "password": password}).Decode(u))
 	if err != nil {
 		if conf.DEBUG_AUTH {
 			err = fmt.Errorf("(FindByUsernamePassword) (username: %s) c.Find returned: %s", username, err.Error())
@@ -143,7 +143,7 @@ func dbGetInfo(username string) (uuid string, admin bool, err error) {
 	defer cancel()
 	c := db.Collection("Users")
 	u := User{}
-	if err = c.FindOne(ctx, db.M{"username": username}).Decode(&u); err != nil {
+	if err = db.NotFound(c.FindOne(ctx, db.M{"username": username}).Decode(&u)); err != nil {
 		return "", false, err
 	}
 	return u.Uuid, u.Admin, nil
