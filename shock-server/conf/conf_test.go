@@ -326,7 +326,7 @@ func TestAnonymousDefaults(t *testing.T) {
 	os.Args = []string{"shock-server"}
 
 	conf.ANON_WRITE, conf.ANON_DELETE = true, true
-	_, err := conf.GetConfiguration(config.NewDefault())
+	_, err := conf.GetConfiguration(conf.NewINI())
 	assert.NoError(t, err)
 	assert.False(t, conf.ANON_WRITE, "anonymous write must default to false")
 	assert.False(t, conf.ANON_DELETE, "anonymous delete must default to false")

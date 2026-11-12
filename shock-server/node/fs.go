@@ -1,7 +1,6 @@
 package node
 
 import (
-	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
@@ -187,7 +186,7 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 
 	// Set writer
 	var dst io.Writer
-	md5h := md5.New()
+	hasher := file.NewHasher()
 
 	if action == "copy_file" {
 		tmpFile, err := os.Create(tmpPath)
@@ -195,16 +194,16 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 			return err
 		}
 		defer tmpFile.Close()
-		dst = io.MultiWriter(tmpFile, md5h)
+		dst = io.MultiWriter(tmpFile, hasher)
 	} else {
-		dst = md5h
+		dst = hasher
 	}
 
 	if _, err = io.Copy(dst, f); err != nil {
 		return err
 	}
 
-	node.File.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+	hasher.SetChecksums(node.File.Checksum)
 
 	//fill size index info
 	totalunits := node.File.Size / conf.CHUNK_SIZE
@@ -306,8 +305,8 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 		cError <- ferr
 	}()
 
-	md5h := md5.New()
-	dst := io.MultiWriter(outh, md5h)
+	hasher := file.NewHasher()
+	dst := io.MultiWriter(outh, hasher)
 
 	// write from pipe to outfile / md5
 	// handle optional compression
@@ -356,7 +355,7 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 		node.File.Name = node.Id
 	}
 	node.File.Size = fileStat.Size()
-	node.File.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+	hasher.SetChecksums(node.File.Checksum)
 	node.File.CreatedOn = fileStat.ModTime()
 
 	//fill size index info
