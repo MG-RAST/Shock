@@ -2,14 +2,15 @@
 package preauth
 
 import (
-	"github.com/MG-RAST/Shock/shock-server/db"
-	mgo "gopkg.in/mgo.v2"
-	"gopkg.in/mgo.v2/bson"
 	"time"
+
+	"github.com/MG-RAST/Shock/shock-server/db"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// Database collection handle
-var DB *mgo.Collection
+func collection() *mongo.Collection { return db.Collection("PreAuth") }
 
 type PreAuthResponse struct {
 	Url       string `json:"url"`
@@ -31,14 +32,18 @@ type PreAuth struct {
 // Initialize is an explicit init. Requires db.Initialize
 // Indexes are applied to the collection at this time.
 func Initialize() {
-	DB = db.Connection.DB.C("PreAuth")
-	DB.EnsureIndex(mgo.Index{Key: []string{"id"}, Unique: true})
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	collection().Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "id", Value: 1}}, Options: options.Index().SetUnique(true)})
 }
 
 // New preauth takes the id, type, node ids, and a map of options
-func New(id string, t string, nids []string, options map[string]string) (p *PreAuth, err error) {
-	p = &PreAuth{Id: id, Type: t, Nodes: nids, Options: options, ValidTill: time.Now().AddDate(0, 1, 0)}
-	if _, err = DB.Upsert(bson.M{"id": p.Id}, &p); err != nil {
+func New(id string, t string, nids []string, opts map[string]string) (p *PreAuth, err error) {
+	p = &PreAuth{Id: id, Type: t, Nodes: nids, Options: opts, ValidTill: time.Now().AddDate(0, 1, 0)}
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	if _, err = collection().ReplaceOne(ctx, db.M{"id": p.Id}, p, options.Replace().SetUpsert(true)); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -47,7 +52,9 @@ func New(id string, t string, nids []string, options map[string]string) (p *PreA
 // Load preauth by id
 func Load(id string) (p *PreAuth, err error) {
 	p = &PreAuth{}
-	if err = DB.Find(bson.M{"id": id}).One(&p); err != nil {
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	if err = collection().FindOne(ctx, db.M{"id": id}).Decode(p); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -55,6 +62,8 @@ func Load(id string) (p *PreAuth, err error) {
 
 // Delete preauth by id
 func Delete(id string) (err error) {
-	_, err = DB.RemoveAll(bson.M{"id": id})
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	_, err = collection().DeleteMany(ctx, db.M{"id": id})
 	return err
 }

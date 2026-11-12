@@ -6,7 +6,7 @@ import (
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
-	"gopkg.in/mgo.v2/bson"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	"io"
 	"os"
 	"strconv"
@@ -52,7 +52,7 @@ func (node *Node) initParts(partsCount string, compressionFormat string) (err er
 
 func (node *Node) addVirtualParts(ids []string) (err error) {
 	nodes := Nodes{}
-	if _, err := dbFind(bson.M{"id": bson.M{"$in": ids}}, &nodes, "", nil); err != nil {
+	if _, err := dbFind(db.M{"id": db.M{"$in": ids}}, &nodes, "", nil); err != nil {
 		return err
 	}
 	if len(ids) != len(nodes) {

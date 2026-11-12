@@ -158,6 +158,7 @@ var (
 	MONGODB_DATABASE          string
 	MONGODB_USER              string
 	MONGODB_PASSWORD          string
+	MONGODB_PASSWORD_FILE     string // file holding the MongoDB password (preferred over password)
 	MONGODB_ATTRIBUTE_INDEXES string
 
 	// Node Indices
@@ -402,6 +403,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddString(&MONGODB_DATABASE, "ShockDB", "Mongodb", "database", "", "")
 	c_store.AddString(&MONGODB_HOSTS, "mongo", "Mongodb", "hosts", "", "")
 	c_store.AddString(&MONGODB_PASSWORD, "", "Mongodb", "password", "", "")
+	c_store.AddString(&MONGODB_PASSWORD_FILE, "", "Mongodb", "password_file", "", "file containing the MongoDB password")
 	c_store.AddString(&MONGODB_USER, "", "Mongodb", "user", "", "")
 
 	// parse Node-Indices

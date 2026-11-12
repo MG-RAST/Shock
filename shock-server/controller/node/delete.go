@@ -11,7 +11,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/go-chi/chi/v5"
-	mgo "gopkg.in/mgo.v2"
+	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 // DELETE: /node/{id}
@@ -37,7 +37,7 @@ func (cr *NodeController) Delete(w http.ResponseWriter, r *http.Request) {
 	// Load node by id
 	n, err := node.Load(id)
 	if err != nil {
-		if err == mgo.ErrNotFound {
+		if db.IsNotFound(err) {
 			logger.Error("err@node_Delete: (node.Load) id=" + id + ": " + e.NodeNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 			return

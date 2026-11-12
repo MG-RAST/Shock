@@ -12,7 +12,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"gopkg.in/mgo.v2/bson"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -47,16 +47,16 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 	// 1) qPerm - user permissions (system-defined)
 	// 2) qOpts - query options (user-defined)
 	// 3) qAcls - ACL queries (user-defined)
-	q := bson.M{}
-	qPerm := bson.M{}
-	qOpts := bson.M{}
-	qAcls := bson.M{}
+	q := db.M{}
+	qPerm := db.M{}
+	qOpts := db.M{}
+	qAcls := db.M{}
 	nodes := node.Nodes{}
 
 	if u != nil {
 		// Skip this part if user is an admin
 		if !u.Admin {
-			qPerm["$or"] = []bson.M{bson.M{"acl.read": "public"}, bson.M{"acl.read": u.Uuid}, bson.M{"acl.owner": u.Uuid}}
+			qPerm["$or"] = []db.M{db.M{"acl.read": "public"}, db.M{"acl.read": u.Uuid}, db.M{"acl.owner": u.Uuid}}
 		}
 	} else {
 		// User is anonymous
@@ -69,8 +69,8 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// bson.M is a convenient alias for a map[string]interface{} map, useful for dealing with BSON in a native way.
-	var OptsMArray []bson.M
+	// db.M is a convenient alias for a map[string]interface{} map, useful for dealing with BSON in a native way.
+	var OptsMArray []db.M
 
 	// Gather params to make db query. Do not include the following list.
 	if _, ok := query["query"]; ok {
@@ -82,7 +82,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 					if value != "" {
 						OptsMArray = append(OptsMArray, parseOption(keyStr, value))
 					} else {
-						OptsMArray = append(OptsMArray, bson.M{keyStr: map[string]bool{"$exists": true}})
+						OptsMArray = append(OptsMArray, db.M{keyStr: map[string]bool{"$exists": true}})
 					}
 				}
 			}
@@ -95,7 +95,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 					if value != "" {
 						OptsMArray = append(OptsMArray, parseOption(key, value))
 					} else {
-						OptsMArray = append(OptsMArray, bson.M{key: map[string]bool{"$exists": true}})
+						OptsMArray = append(OptsMArray, db.M{key: map[string]bool{"$exists": true}})
 					}
 				}
 			}
@@ -106,8 +106,8 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 		qOpts["$and"] = OptsMArray
 	}
 
-	// bson.M is a convenient alias for a map[string]interface{} map, useful for dealing with BSON in a native way.
-	var AclsMArray []bson.M
+	// db.M is a convenient alias for a map[string]interface{} map, useful for dealing with BSON in a native way.
+	var AclsMArray []db.M
 
 	// Allowing user to query based on ACL's with a comma-separated list of users.
 	// Restricting ACL queries to just the querynode operation.
@@ -118,7 +118,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 				users := strings.Split(query.Get(atype), ",")
 				for _, v := range users {
 					if util.IsUUID(v) {
-						AclsMArray = append(AclsMArray, bson.M{"acl." + atype: v})
+						AclsMArray = append(AclsMArray, db.M{"acl." + atype: v})
 					} else {
 						u := user.User{Username: v}
 						if err = u.SetMongoInfo(); err != nil {
@@ -127,7 +127,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 							responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 							return
 						}
-						AclsMArray = append(AclsMArray, bson.M{"acl." + atype: u.Uuid})
+						AclsMArray = append(AclsMArray, db.M{"acl." + atype: u.Uuid})
 					}
 				}
 			}
@@ -135,7 +135,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 		// Allowing users to query based on whether ACL is public
 		for _, atype := range []string{"owner", "read", "write", "delete"} {
 			if _, ok := query["public_"+atype]; ok {
-				AclsMArray = append(AclsMArray, bson.M{"acl." + atype: "public"})
+				AclsMArray = append(AclsMArray, db.M{"acl." + atype: "public"})
 			}
 		}
 	}
@@ -145,7 +145,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Combine permissions query with query parameters and ACL query into one AND clause
-	q["$and"] = []bson.M{qPerm, qOpts, qAcls}
+	q["$and"] = []db.M{qPerm, qOpts, qAcls}
 
 	// process distinct query
 	if _, ok := query["distinct"]; ok {
@@ -261,7 +261,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 	responder.RespondWithPaginatedData(w, r, nodes, limit, offset, count)
 }
 
-func parseOption(key string, value string) bson.M {
+func parseOption(key string, value string) db.M {
 	not := false
 	// If value starts with ! then set flag to encapsulate query with $not operator and
 	//  remove ! character from the beginning of the value string
@@ -270,8 +270,8 @@ func parseOption(key string, value string) bson.M {
 		not = true
 	}
 
-	// Parsing query option into bson.M query object
-	opt := bson.M{}
+	// Parsing query option into db.M query object
+	opt := db.M{}
 
 	// Only one of the following conditions can be met at a time
 	// mongodb doesn't allow for negating the entire query so the logic
@@ -279,49 +279,49 @@ func parseOption(key string, value string) bson.M {
 	if numValue, err := strconv.Atoi(value); err == nil {
 		// numeric values
 		if not {
-			opt = bson.M{"$and": []bson.M{bson.M{key: bson.M{"$ne": value}}, bson.M{key: bson.M{"$ne": numValue}}}}
+			opt = db.M{"$and": []db.M{db.M{key: db.M{"$ne": value}}, db.M{key: db.M{"$ne": numValue}}}}
 		} else {
-			opt = bson.M{"$or": []bson.M{bson.M{key: value}, bson.M{key: numValue}}}
+			opt = db.M{"$or": []db.M{db.M{key: value}, db.M{key: numValue}}}
 		}
 	} else if value == "null" {
 		// value is "null" => nil
 		if not {
-			opt = bson.M{"$and": []bson.M{bson.M{key: bson.M{"$ne": value}}, bson.M{key: bson.M{"$ne": nil}}}}
+			opt = db.M{"$and": []db.M{db.M{key: db.M{"$ne": value}}, db.M{key: db.M{"$ne": nil}}}}
 		} else {
-			opt = bson.M{"$or": []bson.M{bson.M{key: value}, bson.M{key: nil}}}
+			opt = db.M{"$or": []db.M{db.M{key: value}, db.M{key: nil}}}
 		}
 	} else if matches := RangeRegex.FindStringSubmatch(value); len(matches) > 0 {
 		// value matches the regex for a range
-		lowerBound := bson.M{}
-		upperBound := bson.M{}
+		lowerBound := db.M{}
+		upperBound := db.M{}
 		var val1 interface{} = matches[2]
 		var val2 interface{} = matches[3]
 		parseTypedValue(&val1)
 		parseTypedValue(&val2)
 		if not {
 			if matches[1] == "[" {
-				lowerBound = bson.M{key: bson.M{"$lt": val1}}
+				lowerBound = db.M{key: db.M{"$lt": val1}}
 			} else {
-				lowerBound = bson.M{key: bson.M{"$lte": val1}}
+				lowerBound = db.M{key: db.M{"$lte": val1}}
 			}
 			if matches[4] == "]" {
-				upperBound = bson.M{key: bson.M{"$gt": val2}}
+				upperBound = db.M{key: db.M{"$gt": val2}}
 			} else {
-				upperBound = bson.M{key: bson.M{"$gte": val2}}
+				upperBound = db.M{key: db.M{"$gte": val2}}
 			}
-			opt = bson.M{"$or": []bson.M{lowerBound, upperBound}}
+			opt = db.M{"$or": []db.M{lowerBound, upperBound}}
 		} else {
 			if matches[1] == "[" {
-				lowerBound = bson.M{key: bson.M{"$gte": val1}}
+				lowerBound = db.M{key: db.M{"$gte": val1}}
 			} else {
-				lowerBound = bson.M{key: bson.M{"$gt": val1}}
+				lowerBound = db.M{key: db.M{"$gt": val1}}
 			}
 			if matches[4] == "]" {
-				upperBound = bson.M{key: bson.M{"$lte": val2}}
+				upperBound = db.M{key: db.M{"$lte": val2}}
 			} else {
-				upperBound = bson.M{key: bson.M{"$lt": val2}}
+				upperBound = db.M{key: db.M{"$lt": val2}}
 			}
-			opt = bson.M{"$and": []bson.M{lowerBound, upperBound}}
+			opt = db.M{"$and": []db.M{lowerBound, upperBound}}
 		}
 	} else if string(value[0]) == "*" || string(value[len(value)-1]) == "*" {
 		// value starts or ends with wildcard, or both
@@ -331,31 +331,31 @@ func parseOption(key string, value string) bson.M {
 		if not {
 			if string(value[0]) != "*" {
 				value = value[0 : len(value)-1]
-				opt = bson.M{key: bson.M{"$regex": "^(?!" + value + ").*$"}}
+				opt = db.M{key: db.M{"$regex": "^(?!" + value + ").*$"}}
 			} else if string(value[len(value)-1]) != "*" {
 				value = value[1:]
-				opt = bson.M{key: bson.M{"$regex": "^.*(?<!" + value + ")$"}}
+				opt = db.M{key: db.M{"$regex": "^.*(?<!" + value + ")$"}}
 			} else {
 				value = value[1 : len(value)-1]
-				opt = bson.M{key: bson.M{"$regex": "^((?!" + value + ").)*$"}}
+				opt = db.M{key: db.M{"$regex": "^((?!" + value + ").)*$"}}
 			}
 		} else {
 			if string(value[0]) != "*" {
 				value = value[0 : len(value)-1]
-				opt = bson.M{key: bson.M{"$regex": "^" + value}}
+				opt = db.M{key: db.M{"$regex": "^" + value}}
 			} else if string(value[len(value)-1]) != "*" {
 				value = value[1:]
-				opt = bson.M{key: bson.M{"$regex": value + "$"}}
+				opt = db.M{key: db.M{"$regex": value + "$"}}
 			} else {
 				value = value[1 : len(value)-1]
-				opt = bson.M{key: bson.M{"$regex": value}}
+				opt = db.M{key: db.M{"$regex": value}}
 			}
 		}
 	} else {
 		if not {
-			opt = bson.M{key: bson.M{"$ne": value}}
+			opt = db.M{key: db.M{"$ne": value}}
 		} else {
-			opt = bson.M{key: value}
+			opt = db.M{key: value}
 		}
 	}
 	return opt

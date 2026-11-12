@@ -15,6 +15,7 @@ import (
 
 // TestNodeCreation tests the creation of a new node
 func TestNodeCreation(t *testing.T) {
+	needDB(t)
 	// Create a test user
 	u := &user.User{
 		Uuid:         "test_user",
@@ -34,8 +35,9 @@ func TestNodeCreation(t *testing.T) {
 	// Create a test file
 	testContent := []byte("test file content")
 	testFile := file.FormFile{
-		Name: "test_file.txt",
-		Path: tempDir + "/test_file.txt",
+		Name:     "test_file.txt",
+		Path:     tempDir + "/test_file.txt",
+		Checksum: map[string]string{"md5": "computed-by-request-layer"}, // request.go hashes uploads
 	}
 	err = ioutil.WriteFile(testFile.Path, testContent, 0644)
 	if err != nil {
@@ -75,6 +77,7 @@ func TestNodeCreation(t *testing.T) {
 
 // TestNodeFileOperations tests file operations on a node
 func TestNodeFileOperations(t *testing.T) {
+	needDB(t)
 	// Create a test user
 	u := &user.User{
 		Uuid:         "test_user",
@@ -110,8 +113,9 @@ func TestNodeFileOperations(t *testing.T) {
 
 	// Set file on node
 	formFile := file.FormFile{
-		Name: "test_file.txt",
-		Path: testFilePath,
+		Name:     "test_file.txt",
+		Path:     testFilePath,
+		Checksum: map[string]string{"md5": "computed-by-request-layer"}, // request.go hashes uploads
 	}
 	err = n.SetFile(formFile)
 	assert.NoError(t, err, "Setting file should not error")
@@ -141,6 +145,7 @@ func TestNodeFileOperations(t *testing.T) {
 
 // TestNodeAttributes tests setting and getting node attributes
 func TestNodeAttributes(t *testing.T) {
+	needDB(t)
 	// Create a test user
 	u := &user.User{
 		Uuid:         "test_user",
@@ -211,6 +216,7 @@ func TestNodeAttributes(t *testing.T) {
 
 // TestNodeExpiration tests setting and checking node expiration
 func TestNodeExpiration(t *testing.T) {
+	needDB(t)
 	// Create a test user
 	u := &user.User{
 		Uuid:         "test_user",
@@ -234,9 +240,8 @@ func TestNodeExpiration(t *testing.T) {
 	err = n.Save()
 	assert.NoError(t, err, "Node save should not error")
 
-	// Set expiration to 1 day from now
-	tomorrow := time.Now().AddDate(0, 0, 1).Format("2006-01-02")
-	err = n.SetExpiration(tomorrow)
+	// Set expiration to 1 day from now (SetExpiration takes <n>M, <n>H or <n>D)
+	err = n.SetExpiration("1D")
 	assert.NoError(t, err, "Setting expiration should not error")
 
 	// Save the node again
@@ -247,9 +252,8 @@ func TestNodeExpiration(t *testing.T) {
 	loadedNode, err := node.Load(n.Id)
 	assert.NoError(t, err, "Loading node should not error")
 
-	// Verify expiration date (should be within 24 hours of tomorrow)
-	expectedTime, _ := time.Parse("2006-01-02", tomorrow)
-	assert.WithinDuration(t, expectedTime, loadedNode.Expiration, 24*time.Hour, "Expiration should be set to tomorrow")
+	// Verify expiration date (one day from now, within a minute)
+	assert.WithinDuration(t, time.Now().Add(24*time.Hour), loadedNode.Expiration, time.Minute, "Expiration should be set to tomorrow")
 
 	// Clean up
 	deleted, err := n.Delete()

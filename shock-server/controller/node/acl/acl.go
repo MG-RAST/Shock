@@ -16,7 +16,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
 	"github.com/go-chi/chi/v5"
-	mgo "gopkg.in/mgo.v2"
+	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 var (
@@ -49,7 +49,7 @@ func AclRequest(w http.ResponseWriter, r *http.Request) {
 	// Load node by id
 	n, err := node.Load(nid)
 	if err != nil {
-		if err == mgo.ErrNotFound {
+		if db.IsNotFound(err) {
 			logger.Error("err@node_Acl: (node.Load) id=" + nid + ": " + e.NodeNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 			return
@@ -113,7 +113,7 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 	// Load node by id
 	n, err := node.Load(nid)
 	if err != nil {
-		if err == mgo.ErrNotFound {
+		if db.IsNotFound(err) {
 			logger.Error("err@node_Acl: (node.Load) id=" + nid + ": " + e.NodeNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 			return

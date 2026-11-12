@@ -1,7 +1,7 @@
 package node
 
 import (
-	"gopkg.in/mgo.v2/bson"
+	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 // Node array type
@@ -13,17 +13,12 @@ func (n *Nodes) DBInit() {
 	}
 }
 
-func (n *Nodes) GetAll(q bson.M) (err error) {
+func (n *Nodes) GetAll(q db.M) (err error) {
 	_, err = dbFind(q, n, "", nil)
 	return
 }
 
-func (n *Nodes) GetAllD(q bson.D) (err error) {
-	_, err = dbFindD(q, n, "", nil)
-	return
-}
-
-func (n *Nodes) GetPaginated(q bson.M, limit int, offset int, order string) (count int, err error) {
+func (n *Nodes) GetPaginated(q db.M, limit int, offset int, order string) (count int, err error) {
 	count, err = dbFind(q, n, order, map[string]int{"limit": limit, "offset": offset})
 	return
 }
