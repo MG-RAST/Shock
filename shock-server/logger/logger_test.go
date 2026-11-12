@@ -129,8 +129,7 @@ func TestWarningf(t *testing.T) {
 	assert.Contains(t, content, "Test warning message with formatting", "Error log should contain the formatted warning message")
 }
 
-// TestDebug tests that Debug does not panic. Debug logs go to "debug" log
-// which is not configured by default, so messages are silently dropped.
+// TestDebug tests Debug. Debug logs go to the error log
 func TestDebug(t *testing.T) {
 	tempDir := setupFileLogger(t)
 	defer os.RemoveAll(tempDir)
@@ -149,6 +148,11 @@ func TestDebug(t *testing.T) {
 	assert.NotPanics(t, func() {
 		logger.Debug(2, "Test debug message level 2")
 	}, "Debug with high level should not panic")
+
+	// debug messages within DEBUG_LEVEL are written to the error log
+	content := readLogFile(t, tempDir, "error.log")
+	assert.Contains(t, content, "Test debug message level 1")
+	assert.NotContains(t, content, "Test debug message level 2")
 }
 
 // TestDebugf tests that Debugf does not panic

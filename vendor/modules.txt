@@ -13,21 +13,11 @@ github.com/Azure/azure-pipeline-go/pipeline
 # github.com/Azure/azure-storage-blob-go v0.8.0
 ## explicit
 github.com/Azure/azure-storage-blob-go/azblob
+# github.com/Azure/go-autorest/autorest/adal v0.9.24
+## explicit; go 1.15
 # github.com/MG-RAST/Shock/clients/shock-go v0.0.0-00010101000000-000000000000 => ./clients/shock-go
-## explicit; go 1.22
+## explicit; go 1.27
 github.com/MG-RAST/Shock/clients/shock-go
-# github.com/MG-RAST/go-shock-client v0.0.0-20190828185941-363c96852f00
-## explicit
-github.com/MG-RAST/go-shock-client
-# github.com/MG-RAST/golib v0.0.0-20190510221542-86643de6f9e0
-## explicit
-github.com/MG-RAST/golib/go-uuid/uuid
-github.com/MG-RAST/golib/goconfig/config
-github.com/MG-RAST/golib/httpclient
-github.com/MG-RAST/golib/log4go
-# github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
-## explicit
-github.com/davecgh/go-spew/spew
 # github.com/go-chi/chi/v5 v5.2.5
 ## explicit; go 1.22
 github.com/go-chi/chi/v5
@@ -42,22 +32,26 @@ github.com/golang/protobuf/ptypes
 github.com/golang/protobuf/ptypes/any
 github.com/golang/protobuf/ptypes/duration
 github.com/golang/protobuf/ptypes/timestamp
+# github.com/google/uuid v1.6.0
+## explicit
+github.com/google/uuid
 # github.com/googleapis/gax-go/v2 v2.0.6-0.20190829211521-e18837313485
 ## explicit
 github.com/googleapis/gax-go/v2
-# github.com/jum/tinyftp v1.0.0
-## explicit; go 1.11
-github.com/jum/tinyftp
+# github.com/jlaffaye/ftp v0.2.4
+## explicit; go 1.20
+github.com/jlaffaye/ftp
 # github.com/mattn/go-ieproxy v0.0.0-20190805055040-f9202b1cfdeb
 ## explicit
 github.com/mattn/go-ieproxy
-# github.com/pmezard/go-difflib v1.0.0
+# github.com/pkg/errors v0.9.1
 ## explicit
-github.com/pmezard/go-difflib/difflib
-# github.com/stretchr/testify v1.10.0
+# github.com/stretchr/testify v1.12.1
 ## explicit; go 1.17
 github.com/stretchr/testify/assert
 github.com/stretchr/testify/assert/yaml
+github.com/stretchr/testify/internal/difflib
+github.com/stretchr/testify/internal/spew
 # go.opencensus.io v0.22.2-0.20190911211948-65310139a05d
 ## explicit; go 1.13
 go.opencensus.io
@@ -76,6 +70,9 @@ go.opencensus.io/trace
 go.opencensus.io/trace/internal
 go.opencensus.io/trace/propagation
 go.opencensus.io/trace/tracestate
+# go.yaml.in/yaml/v3 v3.0.5
+## explicit; go 1.16
+go.yaml.in/yaml/v3
 # golang.org/x/net v0.33.0
 ## explicit; go 1.18
 golang.org/x/net/context
@@ -171,6 +168,9 @@ google.golang.org/grpc/resolver/passthrough
 google.golang.org/grpc/stats
 google.golang.org/grpc/status
 google.golang.org/grpc/tap
+# gopkg.in/ini.v1 v1.68.0
+## explicit; go 1.13
+gopkg.in/ini.v1
 # gopkg.in/mgo.v2 v2.0.0-20190816093944-a6b53ec6cb22
 ## explicit
 gopkg.in/mgo.v2
@@ -181,7 +181,4 @@ gopkg.in/mgo.v2/internal/scram
 # gopkg.in/yaml.v2 v2.4.0
 ## explicit; go 1.15
 gopkg.in/yaml.v2
-# gopkg.in/yaml.v3 v3.0.1
-## explicit
-gopkg.in/yaml.v3
 # github.com/MG-RAST/Shock/clients/shock-go => ./clients/shock-go

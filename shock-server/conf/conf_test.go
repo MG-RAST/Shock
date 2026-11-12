@@ -1,12 +1,13 @@
 package conf_test
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
-	"github.com/MG-RAST/golib/goconfig/config"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -312,7 +313,7 @@ func TestGetConfiguration(t *testing.T) {
 	os.Args = []string{"shock-server"}
 
 	// Create a test config
-	c := config.NewDefault()
+	c := conf.NewINI()
 
 	// Get the configuration
 	c_store, err := conf.GetConfiguration(c)
@@ -327,7 +328,7 @@ func TestAnonymousDefaults(t *testing.T) {
 	os.Args = []string{"shock-server"}
 
 	conf.ANON_WRITE, conf.ANON_DELETE = true, true
-	_, err := conf.GetConfiguration(config.NewDefault())
+	_, err := conf.GetConfiguration(conf.NewINI())
 	assert.NoError(t, err)
 	assert.False(t, conf.ANON_WRITE, "anonymous write must default to false")
 	assert.False(t, conf.ANON_DELETE, "anonymous delete must default to false")
@@ -358,4 +359,41 @@ func TestParseConfigurationLocalPaths(t *testing.T) {
 		assert.NoError(t, conf.ParseConfiguration())
 		assert.Equal(t, tt.want, conf.PATH_LOCAL, "local_paths=%q", tt.in)
 	}
+}
+
+// TestGetConfigurationFromFile checks that blank lines and indented comments
+// after a value do not reset it to its default, and that values that cannot
+// be parsed keep the default and are logged.
+func TestGetConfigurationFromFile(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	origRead, origWrite, origDelete, origPort := conf.ANON_READ, conf.ANON_WRITE, conf.ANON_DELETE, conf.API_PORT
+	defer func() {
+		conf.ANON_READ, conf.ANON_WRITE, conf.ANON_DELETE, conf.API_PORT = origRead, origWrite, origDelete, origPort
+	}()
+	var logs bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(origLogger)
+
+	path := filepath.Join(t.TempDir(), "shock-server.conf")
+	content := "[Anonymous]\nread=maybe\nwrite=false\n    # disabled for prod\ndelete=false\n   \n" +
+		"[Address]\napi-port=abc\n"
+	if !assert.NoError(t, os.WriteFile(path, []byte(content), 0644)) {
+		return
+	}
+	c, err := conf.ReadINI(path)
+	if !assert.NoError(t, err) {
+		return
+	}
+	_, err = conf.GetConfiguration(c)
+	assert.NoError(t, err)
+
+	assert.False(t, conf.ANON_WRITE)
+	assert.False(t, conf.ANON_DELETE)
+	assert.True(t, conf.ANON_READ, "unparseable bool keeps the default")
+	assert.Equal(t, 7445, conf.API_PORT, "unparseable int keeps the default")
+	assert.Contains(t, logs.String(), "level=WARN msg=\"config value is not a bool, using default\" section=Anonymous key=read")
+	assert.Contains(t, logs.String(), "level=WARN msg=\"config value is not an int, using default\" section=Address key=api-port")
 }

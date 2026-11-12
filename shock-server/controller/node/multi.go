@@ -12,7 +12,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"github.com/MG-RAST/golib/go-uuid/uuid"
 	"gopkg.in/mgo.v2/bson"
 	"net/http"
 	"regexp"
@@ -118,7 +117,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 			if _, ok := query[atype]; ok {
 				users := strings.Split(query.Get(atype), ",")
 				for _, v := range users {
-					if uuid.Parse(v) != nil {
+					if util.IsUUID(v) {
 						AclsMArray = append(AclsMArray, bson.M{"acl." + atype: v})
 					} else {
 						u := user.User{Username: v}

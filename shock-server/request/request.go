@@ -1,6 +1,7 @@
 package request
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"hash"
@@ -15,6 +16,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/auth"
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -25,8 +27,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"github.com/MG-RAST/golib/httpclient"
-	"github.com/jum/tinyftp"
+	"github.com/jlaffaye/ftp"
 )
 
 type checkSumCom struct {
@@ -190,13 +191,16 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 				dst := io.MultiWriter(tmpFile, hasher)
 				var fileName string
 				var body io.ReadCloser
-				fileName, body, err = fetchFileStream(formValue)
+				fileName, body, err = fetchFileStream(r.Context(), formValue)
 				if err != nil {
 					return nil, files, errors.New("unable to stream url: " + err.Error())
 				}
-				defer body.Close()
-				if _, err = io.Copy(dst, body); err != nil {
-					err = fmt.Errorf("(ParseMultipartForm) io.Copy returned: %s", err.Error())
+				_, err = io.Copy(dst, body)
+				if cerr := body.Close(); err == nil && cerr != nil {
+					err = cerr // e.g. FTP transfer not confirmed complete
+				}
+				if err != nil {
+					err = fmt.Errorf("(ParseMultipartForm) url download failed: %s", err.Error())
 					return nil, files, err
 				}
 				tmpform.Name = fileName
@@ -277,9 +281,27 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 	}
 }
 
-func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
-	u, _ := url.Parse(urlStr)
-	if (u.Scheme == "") || (u.Host == "") || (u.Path == "") {
+// urlClient fetches upload_url sources. It uses a copy of the default
+// transport (TLS verification, proxy from environment, dial and handshake
+// timeouts), waits at most urlHeaderTimeout for the response headers and has
+// no overall timeout, since remote files can be large.
+var urlClient = &http.Client{Transport: newURLTransport()}
+
+const urlHeaderTimeout = 2 * time.Minute
+
+func newURLTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = urlHeaderTimeout
+	return t
+}
+
+// ftpShutTimeout limits the wait for the server's end-of-transfer reply after
+// the data connection is closed.
+var ftpShutTimeout = time.Minute
+
+func fetchFileStream(ctx context.Context, urlStr string) (f string, r io.ReadCloser, err error) {
+	u, perr := url.Parse(urlStr)
+	if perr != nil || (u.Scheme == "") || (u.Host == "") || (u.Path == "") {
 		return "", nil, errors.New("Not a valid url: " + urlStr)
 	}
 	pathParts := strings.Split(strings.TrimRight(u.Path, "/"), "/")
@@ -287,37 +309,82 @@ func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
 	cleanPath := strings.Join(pathParts, "/")
 
 	if (u.Scheme == "http") || (u.Scheme == "https") {
-		res, err := httpclient.Get(u.String(), httpclient.Header{}, nil, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 		if err != nil {
-			return "", nil, errors.New("httpclient returned: " + err.Error())
+			return "", nil, errors.New("http request: " + err.Error())
+		}
+		res, err := urlClient.Do(req)
+		if err != nil {
+			return "", nil, errors.New("http get returned: " + err.Error())
 		}
 		if res.StatusCode != 200 { //err in fetching data
-			resbody, _ := ioutil.ReadAll(res.Body)
+			resbody, _ := ioutil.ReadAll(io.LimitReader(res.Body, 4096))
+			res.Body.Close()
 			return "", nil, fmt.Errorf("url=%s, res=%s", u.String(), resbody)
 		}
 		return fileName, res.Body, err
 	} else if u.Scheme == "ftp" {
-		// set port if missing
-		ftpHost := u.Host
-		hostParts := strings.Split(u.Host, ":")
-		if len(hostParts) == 1 {
-			ftpHost = u.Host + ":21"
+		if !conf.UPLOAD_FTP {
+			return "", nil, errors.New("ftp:// sources are disabled on this server ([Uploads] ftp=false)")
 		}
-		c, _, _, err := tinyftp.Dial("tcp", ftpHost)
+		body, err := fetchFTP(ctx, u, cleanPath)
 		if err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
+			return "", nil, errors.New("ftp: " + err.Error())
 		}
-		defer c.Close()
-		if _, _, err = c.Login("", ""); err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
-		}
-		dconn, _, _, err := c.RetrieveFrom(cleanPath)
-		if err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
-		}
-		return fileName, dconn, err
+		return fileName, body, nil
 	}
 	return "", nil, errors.New("unsupported protocol scheme: " + u.Scheme)
+}
+
+// fetchFTP retrieves path anonymously in binary mode. The data connection
+// always goes to the control-connection host (the PASV address is ignored).
+// Cancelling ctx closes the connections, so pending commands and reads of
+// the returned body fail.
+func fetchFTP(ctx context.Context, u *url.URL, path string) (io.ReadCloser, error) {
+	addr := u.Host
+	if u.Port() == "" {
+		addr = net.JoinHostPort(u.Hostname(), "21")
+	}
+	c, err := ftp.Dial(addr, ftp.DialWithContext(ctx), ftp.DialWithTimeout(30*time.Second),
+		ftp.DialWithShutTimeout(ftpShutTimeout))
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { c.Quit() })
+	if err = c.Login("anonymous", "anonymous"); err != nil { // also switches to binary (TYPE I)
+		stop()
+		c.Quit()
+		return nil, err
+	}
+	resp, err := c.Retr(path)
+	stop()
+	if err != nil {
+		c.Quit()
+		return nil, err
+	}
+	b := &ftpBody{resp: resp, conn: c}
+	b.stop = context.AfterFunc(ctx, func() {
+		resp.SetDeadline(time.Now())
+		c.Quit()
+	})
+	return b, nil
+}
+
+// ftpBody is the data stream of an FTP retrieval. Close reports an error if
+// the server did not confirm a complete transfer.
+type ftpBody struct {
+	resp *ftp.Response
+	conn *ftp.ServerConn
+	stop func() bool
+}
+
+func (b *ftpBody) Read(p []byte) (int, error) { return b.resp.Read(p) }
+
+func (b *ftpBody) Close() error {
+	b.stop()
+	err := b.resp.Close()
+	b.conn.Quit()
+	return err
 }
 
 func writeChecksum(f func() hash.Hash, c chan checkSumCom) {

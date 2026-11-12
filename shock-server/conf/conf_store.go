@@ -3,29 +3,33 @@ package conf
 import (
 	"flag"
 	"fmt"
-	"github.com/MG-RAST/golib/goconfig/config"
+	"log/slog"
 	"os"
 )
 
 // writes to target only if has been defined in config
 // avoids overwriting of default values if config is not defined
-func getDefinedValueInt(c *config.Config, section string, key string, target *int) {
-	if c.HasOption(section, key) {
+func getDefinedValueInt(c *INI, section string, key string, target *int) {
+	if c.Has(section, key) {
 		if int_value, err := c.Int(section, key); err == nil {
 			*target = int_value
+		} else {
+			slog.Warn("config value is not an int, using default", "section", section, "key", key, "default", *target, "error", err)
 		}
 	}
 }
 
-func getDefinedValueBool(c *config.Config, section string, key string, target *bool) {
-	if c.HasOption(section, key) {
+func getDefinedValueBool(c *INI, section string, key string, target *bool) {
+	if c.Has(section, key) {
 		if bool_value, err := c.Bool(section, key); err == nil {
 			*target = bool_value
+		} else {
+			slog.Warn("config value is not a bool, using default", "section", section, "key", key, "default", *target, "error", err)
 		}
 	}
 }
 
-func getDefinedValueString(c *config.Config, section string, key string, target *string) {
+func getDefinedValueString(c *INI, section string, key string, target *string) {
 	if string_value, err := c.String(section, key); err == nil {
 		string_value = os.ExpandEnv(string_value)
 		*target = string_value
@@ -70,10 +74,10 @@ type Config_value_bool struct {
 type Config_store struct {
 	Store []*Config_value
 	Fs    *flag.FlagSet
-	Con   *config.Config
+	Con   *INI
 }
 
-func NewCS(c *config.Config) *Config_store {
+func NewCS(c *INI) *Config_store {
 	cs := &Config_store{Store: make([]*Config_value, 0, 100), Con: c} // length 0, capacity 100
 	cs.Fs = flag.NewFlagSet("name", flag.ContinueOnError)
 	cs.Fs.BoolVar(&FAKE_VAR, "fake_var", true, "ignore this")
@@ -188,7 +192,7 @@ func (this Config_store) PrintHelp() {
 
 }
 
-func get_my_config_string(c *config.Config, f *flag.FlagSet, val *Config_value_string) {
+func get_my_config_string(c *INI, f *flag.FlagSet, val *Config_value_string) {
 	//overwrite variable if defined in config file
 	if c != nil {
 		getDefinedValueString(c, val.Section, val.Key, val.Target)
@@ -197,7 +201,7 @@ func get_my_config_string(c *config.Config, f *flag.FlagSet, val *Config_value_s
 	f.StringVar(val.Target, val.Key, *val.Target, val.Descr_short)
 }
 
-func get_my_config_int(c *config.Config, f *flag.FlagSet, val *Config_value_int) {
+func get_my_config_int(c *INI, f *flag.FlagSet, val *Config_value_int) {
 	//overwrite variable if defined in config file
 	if c != nil {
 		getDefinedValueInt(c, val.Section, val.Key, val.Target)
@@ -206,7 +210,7 @@ func get_my_config_int(c *config.Config, f *flag.FlagSet, val *Config_value_int)
 	f.IntVar(val.Target, val.Key, *val.Target, val.Descr_short)
 }
 
-func get_my_config_bool(c *config.Config, f *flag.FlagSet, val *Config_value_bool) {
+func get_my_config_bool(c *INI, f *flag.FlagSet, val *Config_value_bool) {
 	//overwrite variable if defined in config file
 	if c != nil {
 		getDefinedValueBool(c, val.Section, val.Key, val.Target)
