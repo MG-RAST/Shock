@@ -3,6 +3,7 @@ package conf
 import (
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 )
 
@@ -12,6 +13,8 @@ func getDefinedValueInt(c *INI, section string, key string, target *int) {
 	if c.Has(section, key) {
 		if int_value, err := c.Int(section, key); err == nil {
 			*target = int_value
+		} else {
+			slog.Warn("config value is not an int, using default", "section", section, "key", key, "default", *target, "error", err)
 		}
 	}
 }
@@ -20,6 +23,8 @@ func getDefinedValueBool(c *INI, section string, key string, target *bool) {
 	if c.Has(section, key) {
 		if bool_value, err := c.Bool(section, key); err == nil {
 			*target = bool_value
+		} else {
+			slog.Warn("config value is not a bool, using default", "section", section, "key", key, "default", *target, "error", err)
 		}
 	}
 }

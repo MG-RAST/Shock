@@ -282,10 +282,23 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 	}
 }
 
-// urlClient fetches upload_url sources. It uses the default transport (TLS
-// verification, proxy from environment, dial and handshake timeouts) and no
-// overall timeout, since remote files can be large.
-var urlClient = &http.Client{}
+// urlClient fetches upload_url sources. It uses a copy of the default
+// transport (TLS verification, proxy from environment, dial and handshake
+// timeouts), waits at most urlHeaderTimeout for the response headers and has
+// no overall timeout, since remote files can be large.
+var urlClient = &http.Client{Transport: newURLTransport()}
+
+const urlHeaderTimeout = 2 * time.Minute
+
+func newURLTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = urlHeaderTimeout
+	return t
+}
+
+// ftpShutTimeout limits the wait for the server's end-of-transfer reply after
+// the data connection is closed.
+var ftpShutTimeout = time.Minute
 
 func fetchFileStream(ctx context.Context, urlStr string) (f string, r io.ReadCloser, err error) {
 	u, perr := url.Parse(urlStr)
@@ -326,25 +339,36 @@ func fetchFileStream(ctx context.Context, urlStr string) (f string, r io.ReadClo
 
 // fetchFTP retrieves path anonymously in binary mode. The data connection
 // always goes to the control-connection host (the PASV address is ignored).
+// Cancelling ctx closes the connections, so pending commands and reads of
+// the returned body fail.
 func fetchFTP(ctx context.Context, u *url.URL, path string) (io.ReadCloser, error) {
 	addr := u.Host
 	if u.Port() == "" {
 		addr = net.JoinHostPort(u.Hostname(), "21")
 	}
-	c, err := ftp.Dial(addr, ftp.DialWithContext(ctx), ftp.DialWithTimeout(30*time.Second))
+	c, err := ftp.Dial(addr, ftp.DialWithContext(ctx), ftp.DialWithTimeout(30*time.Second),
+		ftp.DialWithShutTimeout(ftpShutTimeout))
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { c.Quit() })
 	if err = c.Login("anonymous", "anonymous"); err != nil { // also switches to binary (TYPE I)
+		stop()
 		c.Quit()
 		return nil, err
 	}
 	resp, err := c.Retr(path)
+	stop()
 	if err != nil {
 		c.Quit()
 		return nil, err
 	}
-	return &ftpBody{resp: resp, conn: c}, nil
+	b := &ftpBody{resp: resp, conn: c}
+	b.stop = context.AfterFunc(ctx, func() {
+		resp.SetDeadline(time.Now())
+		c.Quit()
+	})
+	return b, nil
 }
 
 // ftpBody is the data stream of an FTP retrieval. Close reports an error if
@@ -352,11 +376,13 @@ func fetchFTP(ctx context.Context, u *url.URL, path string) (io.ReadCloser, erro
 type ftpBody struct {
 	resp *ftp.Response
 	conn *ftp.ServerConn
+	stop func() bool
 }
 
 func (b *ftpBody) Read(p []byte) (int, error) { return b.resp.Read(p) }
 
 func (b *ftpBody) Close() error {
+	b.stop()
 	err := b.resp.Close()
 	b.conn.Quit()
 	return err

@@ -13,21 +13,28 @@ import (
 //   - "=" or ":" separate key and value
 //   - # and ; start a comment at the beginning of a line, or inside a value
 //     when preceded by a space or tab
-//   - indented lines continue the previous value (indentation is trimmed)
+//   - leading whitespace is ignored, so indented lines are ordinary keys,
+//     comments or blank lines
 //   - %(name)s is replaced by key "name" from the same section or [DEFAULT];
 //     otherwise keys in [DEFAULT] are not visible from other sections
 //   - quotes around values are kept as written
 //   - booleans accept t/true/y/yes/on/1 and f/false/n/no/off/0 in any case
 //
-// Unlike goconfig, lines starting with "rem" are not comments.
+// Differences from goconfig (see docs/configuration.md):
+//   - lines starting with "rem" are not comments
+//   - a line without "=" or ":" (goconfig appended it to the previous value)
+//     is an error
+//   - a value starting with ` or """ is quoted: the quotes are removed and the
+//     value may span lines up to the closing quote; without one the file
+//     fails to load
 type INI struct {
 	f *ini.File
 }
 
 var iniOptions = ini.LoadOptions{
-	SpaceBeforeInlineComment:   true,
-	AllowPythonMultilineValues: true,
-	PreserveSurroundedQuote:    true,
+	SpaceBeforeInlineComment: true,
+	PreserveSurroundedQuote:  true,
+	IgnoreContinuation:       true, // a trailing \ is part of the value
 }
 
 // ReadINI parses the file at path.
@@ -69,13 +76,6 @@ func (c *INI) String(section, key string) (string, error) {
 		if i := strings.Index(v, c); i != -1 {
 			v = strings.TrimSpace(v[:i])
 		}
-	}
-	if strings.Contains(v, "\n") {
-		lines := strings.Split(v, "\n")
-		for i := range lines {
-			lines[i] = strings.TrimSpace(lines[i])
-		}
-		v = strings.Join(lines, "\n")
 	}
 	return v, nil
 }

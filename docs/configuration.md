@@ -28,6 +28,21 @@ Configuration files are typically located in the `/etc/shock.d/` directory, but 
 
 The main configuration file uses INI format with sections and key-value pairs. Below are the available sections and options:
 
+### Syntax
+
+- `key=value` or `key: value`; whitespace around keys and values, and indentation, is ignored.
+- Lines starting with `#` or `;` are comments. Inside a value, `#` or `;` start a comment only when preceded by a space or tab (`password=abc#def` keeps the `#`).
+- `%(name)s` is replaced by the value of `name` from the same section or from `[DEFAULT]`; `$VAR` and `${VAR}` in string values are replaced by environment variables.
+- Quotes around values are kept as written (`key="x"` gives `"x"`), with two exceptions: a value starting with a backtick or with `"""` is quoted. The quotes are removed, and the value can span several lines up to the closing quote. If there is no closing quote, the file fails to load.
+- A trailing `\` is part of the value; it does not continue the value on the next line.
+- Booleans accept `t`, `true`, `y`, `yes`, `on`, `1` and `f`, `false`, `n`, `no`, `off`, `0` in any case. A boolean or integer value that cannot be parsed is logged as a warning and the default is used.
+
+Changes from the parser used before Shock switched to go-ini:
+
+- Lines starting with `rem` are no longer comments; earlier, such lines (including keys like `remote_...`) were ignored.
+- Multi-line values are not supported. A line without `=` or `:` used to be appended to the previous value; now the file fails to load.
+- Values starting with a backtick or `"""` are handled as described above; earlier they were taken literally.
+
 ### [Admin]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|

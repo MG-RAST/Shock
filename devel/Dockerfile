@@ -25,7 +25,6 @@ RUN mkdir -p /var/log/shock /usr/local/shock/data ${DIR}
 
 # compile
 RUN cd ${DIR} && \
-     go get github.com/MG-RAST/go-shock-client  &&\
      ./compile-server.sh
 
 

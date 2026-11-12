@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/stretchr/testify/assert"
@@ -22,6 +23,8 @@ type fakeFTP struct {
 	noEPSV   bool   // answer EPSV with 502 to force PASV
 	pasvIP   string // IP announced in PASV replies (comma separated)
 	truncate bool   // send half the file, then 426
+	stall    bool   // send half the file, then keep the data connection open
+	noShut   bool   // send the file, but never confirm the transfer
 }
 
 func newFakeFTP(t *testing.T, files map[string][]byte) *fakeFTP {
@@ -98,6 +101,17 @@ func (f *fakeFTP) serve(c net.Conn) {
 			if !binary {
 				content = bytes.ReplaceAll(content, []byte("\n"), []byte("\r\n"))
 			}
+			if f.stall {
+				dc.Write(content[:len(content)/2])
+				r.ReadString('\n') // until the client sends QUIT or hangs up
+				dc.Close()
+				return
+			}
+			if f.noShut {
+				dc.Write(content)
+				dc.Close()
+				continue
+			}
 			if f.truncate {
 				dc.Write(content[:len(content)/2])
 				dc.Close()
@@ -163,6 +177,46 @@ func TestFetchFTP(t *testing.T) {
 		}
 		_, err = readAllAndClose(body)
 		assert.Error(t, err)
+	})
+
+	t.Run("cancelling the context ends a stalled transfer", func(t *testing.T) {
+		srv := newFakeFTP(t, files)
+		srv.stall = true
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, body, err := fetchFileStream(ctx, srv.url("/data/file.bin"))
+		if !assert.NoError(t, err) {
+			return
+		}
+		time.AfterFunc(100*time.Millisecond, cancel)
+		done := make(chan error, 1)
+		go func() { _, err := readAllAndClose(body); done <- err }()
+		select {
+		case err := <-done:
+			assert.Error(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("read did not return after the context was cancelled")
+		}
+	})
+
+	t.Run("missing transfer confirmation times out on close", func(t *testing.T) {
+		origShut := ftpShutTimeout
+		ftpShutTimeout = 200 * time.Millisecond
+		defer func() { ftpShutTimeout = origShut }()
+		srv := newFakeFTP(t, files)
+		srv.noShut = true
+		_, body, err := fetchFileStream(context.Background(), srv.url("/data/file.bin"))
+		if !assert.NoError(t, err) {
+			return
+		}
+		done := make(chan error, 1)
+		go func() { _, err := readAllAndClose(body); done <- err }()
+		select {
+		case err := <-done:
+			assert.Error(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("close did not return without a transfer confirmation")
+		}
 	})
 
 	t.Run("PASV address is ignored", func(t *testing.T) {

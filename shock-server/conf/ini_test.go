@@ -26,7 +26,6 @@ func TestINIParsing(t *testing.T) {
 		"k9":    "spaced",
 		"pw":    "abc#def",
 		"url":   "mongodb://u:p@h:27017/db",
-		"multi": "first\nsecond",
 		"k10":   "v10",
 		"empty": "",
 	}
@@ -56,5 +55,37 @@ func TestINIParsing(t *testing.T) {
 	assert.Nil(t, c.Keys("Missing"))
 
 	_, err = conf.ReadINI("testdata/does-not-exist.conf")
+	assert.Error(t, err)
+}
+
+// Blank lines, indented comments and indented keys after a value do not
+// change it, and a trailing backslash does not join the next line.
+func TestINIIndentedAndContinuationLines(t *testing.T) {
+	c, err := conf.ReadINI("testdata/edge.conf")
+	if !assert.NoError(t, err) {
+		return
+	}
+	for k, want := range map[string]bool{"write": false, "delete": false, "indented": true} {
+		got, err := c.Bool("Anonymous", k)
+		assert.NoError(t, err, k)
+		assert.Equal(t, want, got, k)
+	}
+	for k, want := range map[string]string{
+		"password": `secret\`,
+		"hosts":    "shock-mongo",
+		"tick":     "x", // go-ini removes backticks
+	} {
+		got, err := c.String("Anonymous", k)
+		assert.NoError(t, err, k)
+		assert.Equal(t, want, got, k)
+	}
+	assert.Equal(t, []string{"write", "delete", "indented", "password", "hosts", "tick"}, c.Keys("Anonymous"))
+	i, err := c.Int("Address", "port")
+	assert.NoError(t, err)
+	assert.Equal(t, 7445, i)
+
+	// goconfig appended a line without "=" or ":" to the previous value;
+	// now the file is rejected.
+	_, err = conf.ReadINI("testdata/continuation.conf")
 	assert.Error(t, err)
 }
