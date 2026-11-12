@@ -1,7 +1,6 @@
 package request
 
 import (
-	"crypto/md5"
 	"errors"
 	"fmt"
 	"hash"
@@ -99,12 +98,12 @@ func DataUpload(r *http.Request) (params map[string]string, files file.FormFiles
 	files["upload"] = file.FormFile{Name: "filename", Path: tmpPath, Checksum: make(map[string]string)}
 	if tmpFile, err := os.Create(tmpPath); err == nil {
 		defer tmpFile.Close()
-		md5h := md5.New()
-		dst := io.MultiWriter(tmpFile, md5h)
+		hasher := file.NewHasher()
+		dst := io.MultiWriter(tmpFile, hasher)
 		if _, err = io.Copy(dst, r.Body); err != nil {
 			return nil, nil, err
 		}
-		files["upload"].Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+		hasher.SetChecksums(files["upload"].Checksum)
 	} else {
 		return nil, nil, err
 	}
@@ -187,8 +186,8 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 				// }
 
 				var tmpform = files[part.FormName()]
-				md5h := md5.New()
-				dst := io.MultiWriter(tmpFile, md5h)
+				hasher := file.NewHasher()
+				dst := io.MultiWriter(tmpFile, hasher)
 				var fileName string
 				var body io.ReadCloser
 				fileName, body, err = fetchFileStream(formValue)
@@ -201,7 +200,7 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 					return nil, files, err
 				}
 				tmpform.Name = fileName
-				tmpform.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+				hasher.SetChecksums(tmpform.Checksum)
 				files[part.FormName()] = tmpform
 
 			} else {
@@ -249,8 +248,8 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 			if util.IsValidUploadFile(part.FormName()) || isPartsFile || isSubsetFile {
 				// handle upload or parts files
 				var tmpform = files[part.FormName()]
-				md5h := md5.New()
-				dst := io.MultiWriter(tmpFile, md5h)
+				hasher := file.NewHasher()
+				dst := io.MultiWriter(tmpFile, hasher)
 				ucReader, ucErr := archive.UncompressReader(part.FormName(), part)
 				if ucErr != nil {
 					ucErr = fmt.Errorf("(ParseMultipartForm) archive.UncompressReader returned: %s", ucErr.Error())
@@ -263,7 +262,7 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 				if archive.IsValidUncompress(part.FormName()) {
 					tmpform.Name = util.StripSuffix(part.FileName())
 				}
-				tmpform.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+				hasher.SetChecksums(tmpform.Checksum)
 				files[part.FormName()] = tmpform
 			} else {
 				// handle file where md5 not needed
