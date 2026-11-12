@@ -85,12 +85,34 @@ func Database() *mongo.Database {
 	return database
 }
 
+// isURI reports whether hosts is a connection string rather than a host list.
+func isURI(hosts string) bool {
+	return strings.HasPrefix(hosts, "mongodb://") || strings.HasPrefix(hosts, "mongodb+srv://")
+}
+
+// clientOptions builds the client options from [Mongodb]. hosts is either a
+// comma-separated host:port list or a mongodb:// or mongodb+srv:// connection
+// string. user and the password (password_file, or password) replace the
+// credentials of a connection string; without user, a password still
+// replaces the password of a connection string that names a user.
 func clientOptions() (*options.ClientOptions, error) {
-	opts := options.Client().
-		SetHosts(strings.Split(conf.MONGODB_HOSTS, ",")).
-		SetConnectTimeout(connectTimeout).
-		SetServerSelectionTimeout(connectTimeout).
-		SetBSONOptions(BSONOptions)
+	opts := options.Client()
+	if isURI(conf.MONGODB_HOSTS) {
+		opts.ApplyURI(conf.MONGODB_HOSTS)
+		if err := opts.Validate(); err != nil {
+			return nil, fmt.Errorf("mongodb hosts connection string: %w", err)
+		}
+	} else {
+		opts.SetHosts(strings.Split(conf.MONGODB_HOSTS, ","))
+	}
+	// timeouts given in a connection string take precedence
+	if opts.ConnectTimeout == nil {
+		opts.SetConnectTimeout(connectTimeout)
+	}
+	if opts.ServerSelectionTimeout == nil {
+		opts.SetServerSelectionTimeout(connectTimeout)
+	}
+	opts.SetBSONOptions(BSONOptions)
 
 	password := conf.MONGODB_PASSWORD
 	if conf.MONGODB_PASSWORD_FILE != "" {
@@ -107,6 +129,9 @@ func clientOptions() (*options.ClientOptions, error) {
 			Password:   password,
 			AuthSource: conf.MONGODB_DATABASE,
 		})
+	} else if opts.Auth != nil && opts.Auth.Username != "" && password != "" {
+		opts.Auth.Password = password
+		opts.Auth.PasswordSet = true
 	}
 	return opts, nil
 }
@@ -142,9 +167,9 @@ func Initialize() error {
 		}
 		if isAuthError(err) {
 			c.Disconnect(context.Background())
-			return fmt.Errorf("mongodb authentication failed (host: %s, user: %s): %w", conf.MONGODB_HOSTS, conf.MONGODB_USER, err)
+			return fmt.Errorf("mongodb authentication failed (host: %s, user: %s): %w", conf.MongoHostsForDisplay(), conf.MONGODB_USER, err)
 		}
-		logger.Errorf("Could not connect to mongo (host: %s) (%s); retrying in %s", conf.MONGODB_HOSTS, err.Error(), wait)
+		logger.Errorf("Could not connect to mongo (host: %s) (%s); retrying in %s", conf.MongoHostsForDisplay(), err.Error(), wait)
 		time.Sleep(wait)
 		if wait < time.Minute {
 			wait *= 2

@@ -28,7 +28,10 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "db.Initialize:", err)
 			os.Exit(1)
 		}
-		node.Initialize()
+		if err := node.Initialize(); err != nil {
+			fmt.Fprintln(os.Stderr, "node.Initialize:", err)
+			os.Exit(1)
+		}
 		dbReady = true
 	}
 	code := m.Run()

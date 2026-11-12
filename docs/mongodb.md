@@ -7,7 +7,7 @@ MongoDB 5.0 and 9.0. New installations should use MongoDB 9.0 (Community Server)
 
 ```ini
 [Mongodb]
-hosts=127.0.0.1:27017        # comma-separated host:port list
+hosts=127.0.0.1:27017        # comma-separated host:port list, or a mongodb:// / mongodb+srv:// URL
 database=ShockDB
 user=shock                   # optional; authenticates against the Shock database
 password_file=/path/to/mongo.pw   # preferred over password=; file mode 0600
@@ -17,6 +17,20 @@ attribute_indexes=           # comma-separated attribute names to index
 - With `user` set, Shock authenticates against `database` (SCRAM-SHA-256). A wrong password stops the server at
   startup with an `authentication failed` error. An unreachable server is retried with backoff.
 - `password_file` is read once at startup; surrounding whitespace is ignored. Keep secrets out of `password=`.
+- `user` without a password (no `password`, no `password_file`) authenticates with an empty password, which
+  normally fails at startup. The older mgo-based Shock skipped authentication in that case; remove `user` to
+  connect without authentication.
+- `hosts` may be a connection URL, e.g. `mongodb://h1:27017,h2:27017/?replicaSet=rs0` or
+  `mongodb+srv://cluster.example.org/`. URL options (replica set, TLS, timeouts, ...) are applied. Shock still
+  uses `database` for its data; the database in the URL path only selects where URL credentials authenticate
+  (default `admin`).
+  - With `user` set, `user` and the password replace any credentials in the URL and authenticate against
+    `database`, as above.
+  - Without `user`, credentials in the URL are used (`mongodb://shock@h1/ShockDB`); a `password_file` or
+    `password` replaces the password of the URL, so the secret can stay out of the URL.
+  - The password of a URL is masked when the configuration is printed or logged.
+- Index creation at startup (and on `--reload`) fails the start if MongoDB rejects an index, e.g. an invalid
+  `attribute_indexes` name. Empty entries (`a,,b`, a trailing comma) are ignored.
 
 ## MongoDB 9.0 under Apptainer (no Docker daemon)
 

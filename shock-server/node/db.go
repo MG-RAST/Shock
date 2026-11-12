@@ -57,7 +57,11 @@ func (mongoStore) EnsureIndexes() error {
 	models = append(models, ascIndex("id", true))
 	if conf.MONGODB_ATTRIBUTE_INDEXES != "" {
 		for _, v := range strings.Split(conf.MONGODB_ATTRIBUTE_INDEXES, ",") {
-			models = append(models, ascIndex("attributes."+strings.TrimSpace(v), false))
+			// skip empty entries ("a,,b", a trailing comma): MongoDB rejects
+			// the key "attributes." and with it every index of this call
+			if v = strings.TrimSpace(v); v != "" {
+				models = append(models, ascIndex("attributes."+v, false))
+			}
 		}
 	}
 	c, err := nodesCollection()
@@ -163,9 +167,10 @@ func (mongoStore) Delete(q db.M) error {
 	return err
 }
 
-// Initialize creates the indexes of the Nodes collection.
-func Initialize() {
-	store.EnsureIndexes()
+// Initialize creates the indexes of the Nodes collection. The indexes are
+// created together, so an invalid attribute_indexes entry fails all of them.
+func Initialize() error {
+	return store.EnsureIndexes()
 }
 
 func HasAttributeField(a string) bool {

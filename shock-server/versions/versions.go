@@ -218,13 +218,19 @@ func RunVersionUpdates() (err error) {
 					if err = json.Unmarshal(pfile, &pl); err != nil {
 						return err
 					}
+					n.Parts = pl
+					if err = n.Save(); err != nil {
+						return fmt.Errorf("node %s: %w", n.Id, err)
+					}
+					// remove the parts file only once the node holds the list
 					if err = os.RemoveAll(n.Path() + "/parts/parts.json"); err != nil {
 						return err
 					}
-					n.Parts = pl
-					n.Save()
 					updated += 1
 				}
+			}
+			if err = cur.Err(); err != nil {
+				return err
 			}
 			fmt.Println(fmt.Sprintf("Node schema version 3 update complete, updated %d nodes.", updated))
 		} else {
@@ -294,8 +300,13 @@ func RunVersionUpdates() (err error) {
 					}
 					n.Indexes[idxtype] = idxinfo
 				}
-				n.Save()
+				if err = n.Save(); err != nil {
+					return fmt.Errorf("node %s: %w", n.Id, err)
+				}
 				updated += 1
+			}
+			if err = cur.Err(); err != nil {
+				return err
 			}
 			fmt.Println(fmt.Sprintf("Node schema version 4 update complete, updated %d nodes.", updated))
 		} else {

@@ -43,15 +43,6 @@ func reload(source string) (err error) {
 			return err
 		}
 		fmt.Printf("reloaded %d nodes (%d upgraded from a legacy schema), %d failed\n", r.loaded, r.upgraded, len(r.failed))
-		// Every stored node is now in the current schema: record the schema
-		// versions, or the next start would run the in-database upgrades of
-		// package versions again (the Versions collection was dropped above).
-		if err = versions.PushVersionsToDatabase(); err != nil {
-			return err
-		}
-		if err = versions.Initialize(); err != nil {
-			return err
-		}
 		if len(r.failed) > 0 {
 			return fmt.Errorf("%d node directories could not be reloaded, first: %s", len(r.failed), r.failed[0])
 		}
@@ -60,13 +51,22 @@ func reload(source string) (err error) {
 }
 
 // reloadDB drops the database and recreates the indexes (and configured admin
-// users) that the server set up at startup.
+// users) that the server set up at startup. It records the current schema
+// versions right away: every node the reload stores is in the current schema,
+// and a reload that stops partway must not leave nodes without versions, or
+// the next start would run the in-database upgrades of package versions on
+// them.
 func reloadDB() (err error) {
 	fmt.Printf("dropping & re-initializing database...")
 	if err = db.Drop(); err != nil {
 		return err
 	}
-	node.Initialize()
+	if err = versions.PushVersionsToDatabase(); err != nil {
+		return err
+	}
+	if err = node.Initialize(); err != nil {
+		return fmt.Errorf("creating node indexes (check [Mongodb] attribute_indexes): %w", err)
+	}
 	if err = user.Initialize(); err != nil {
 		return err
 	}
@@ -91,6 +91,13 @@ type dirReloader struct {
 }
 
 func (r *dirReloader) walk(path string, info os.FileInfo, err error) error {
+	if err != nil {
+		// path (or the listing of directory path) could not be read; its
+		// contents are skipped and the reload reports it as failed
+		fmt.Printf("%s: FAILED: %s\n", path, err.Error())
+		r.failed = append(r.failed, path+": "+err.Error())
+		return nil
+	}
 	if dirExp.MatchString(path) {
 		id := filepath.Base(path)
 		fmt.Print(id + "...")

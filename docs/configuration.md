@@ -84,7 +84,7 @@ The main configuration file uses INI format with sections and key-value pairs. B
 |--------|------|---------|-------------|
 | attribute_indexes | string | "" | Comma-separated list of attribute indexes |
 | database | string | "ShockDB" | MongoDB database name |
-| hosts | string | "mongo" | MongoDB host(s) |
+| hosts | string | "mongo" | MongoDB host(s): comma-separated host:port list or mongodb:// / mongodb+srv:// URL (see mongodb.md) |
 | password | string | "" | MongoDB password |
 | user | string | "" | MongoDB username |
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,5 +124,46 @@ func TestMigB4ReloadRecordsVersions(t *testing.T) {
 		if !found {
 			t.Errorf("%s: unique index %s missing after reload", coll, want)
 		}
+	}
+}
+
+// TestMigB4ReloadDBRecordsVersionsFirst checks that the schema versions are
+// recorded when the database is re-initialized, before any node is reloaded,
+// so that a reload that stops partway does not leave nodes without versions.
+func TestMigB4ReloadDBRecordsVersionsFirst(t *testing.T) {
+	host := os.Getenv("SHOCK_TEST_MONGO")
+	if host == "" {
+		t.Skip("needs MongoDB: set SHOCK_TEST_MONGO=host:port")
+	}
+	conf.MONGODB_HOSTS = host
+	conf.MONGODB_DATABASE = "shock_reload_unit_test"
+	if err := db.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Drop() })
+	if err := reloadDB(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	for k, v := range conf.VERSIONS {
+		var got struct {
+			Version int `bson:"version"`
+		}
+		if err := db.Collection("Versions").FindOne(ctx, db.M{"name": k}).Decode(&got); err != nil || got.Version != v {
+			t.Errorf("Versions[%s] = %d (%v), want %d", k, got.Version, err, v)
+		}
+	}
+}
+
+// TestReloadWalkReportsUnreadablePaths checks that a path the walk cannot
+// read is reported as failed instead of being skipped silently.
+func TestReloadWalkReportsUnreadablePaths(t *testing.T) {
+	r := &dirReloader{}
+	if err := r.walk("/data/ab", nil, errors.New("permission denied")); err != nil {
+		t.Fatalf("walk = %v, want nil (continue with the other directories)", err)
+	}
+	if len(r.failed) != 1 || !strings.Contains(r.failed[0], "/data/ab: permission denied") {
+		t.Errorf("failed = %v", r.failed)
 	}
 }
