@@ -1,6 +1,7 @@
 package request
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +22,7 @@ func TestFetchFileStream(t *testing.T) {
 	t.Run("http ok", func(t *testing.T) {
 		srv := httptest.NewServer(handler)
 		defer srv.Close()
-		name, body, err := fetchFileStream(srv.URL + "/dir/data.txt")
+		name, body, err := fetchFileStream(context.Background(), srv.URL+"/dir/data.txt")
 		if !assert.NoError(t, err) {
 			return
 		}
@@ -34,14 +35,14 @@ func TestFetchFileStream(t *testing.T) {
 	t.Run("http error status", func(t *testing.T) {
 		srv := httptest.NewServer(handler)
 		defer srv.Close()
-		_, _, err := fetchFileStream(srv.URL + "/missing.txt")
+		_, _, err := fetchFileStream(context.Background(), srv.URL+"/missing.txt")
 		assert.Error(t, err)
 	})
 
 	t.Run("https with untrusted certificate is refused", func(t *testing.T) {
 		srv := httptest.NewTLSServer(handler)
 		defer srv.Close()
-		_, body, err := fetchFileStream(srv.URL + "/data.txt")
+		_, body, err := fetchFileStream(context.Background(), srv.URL+"/data.txt")
 		if body != nil {
 			body.Close()
 		}
@@ -49,9 +50,9 @@ func TestFetchFileStream(t *testing.T) {
 	})
 
 	t.Run("invalid url", func(t *testing.T) {
-		_, _, err := fetchFileStream("not a url")
+		_, _, err := fetchFileStream(context.Background(), "not a url")
 		assert.Error(t, err)
-		_, _, err = fetchFileStream("http://%zz/x") // unparseable: must not panic
+		_, _, err = fetchFileStream(context.Background(), "http://%zz/x") // unparseable: must not panic
 		assert.Error(t, err)
 	})
 }

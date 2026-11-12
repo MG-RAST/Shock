@@ -1,6 +1,7 @@
 package request
 
 import (
+	"context"
 	"crypto/md5"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/auth"
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -26,7 +28,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"github.com/jum/tinyftp"
+	"github.com/jlaffaye/ftp"
 )
 
 type checkSumCom struct {
@@ -190,13 +192,16 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 				dst := io.MultiWriter(tmpFile, md5h)
 				var fileName string
 				var body io.ReadCloser
-				fileName, body, err = fetchFileStream(formValue)
+				fileName, body, err = fetchFileStream(r.Context(), formValue)
 				if err != nil {
 					return nil, files, errors.New("unable to stream url: " + err.Error())
 				}
-				defer body.Close()
-				if _, err = io.Copy(dst, body); err != nil {
-					err = fmt.Errorf("(ParseMultipartForm) io.Copy returned: %s", err.Error())
+				_, err = io.Copy(dst, body)
+				if cerr := body.Close(); err == nil && cerr != nil {
+					err = cerr // e.g. FTP transfer not confirmed complete
+				}
+				if err != nil {
+					err = fmt.Errorf("(ParseMultipartForm) url download failed: %s", err.Error())
 					return nil, files, err
 				}
 				tmpform.Name = fileName
@@ -282,7 +287,7 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 // overall timeout, since remote files can be large.
 var urlClient = &http.Client{}
 
-func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
+func fetchFileStream(ctx context.Context, urlStr string) (f string, r io.ReadCloser, err error) {
 	u, perr := url.Parse(urlStr)
 	if perr != nil || (u.Scheme == "") || (u.Host == "") || (u.Path == "") {
 		return "", nil, errors.New("Not a valid url: " + urlStr)
@@ -292,7 +297,11 @@ func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
 	cleanPath := strings.Join(pathParts, "/")
 
 	if (u.Scheme == "http") || (u.Scheme == "https") {
-		res, err := urlClient.Get(u.String())
+		req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+		if err != nil {
+			return "", nil, errors.New("http request: " + err.Error())
+		}
+		res, err := urlClient.Do(req)
 		if err != nil {
 			return "", nil, errors.New("http get returned: " + err.Error())
 		}
@@ -303,27 +312,54 @@ func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
 		}
 		return fileName, res.Body, err
 	} else if u.Scheme == "ftp" {
-		// set port if missing
-		ftpHost := u.Host
-		hostParts := strings.Split(u.Host, ":")
-		if len(hostParts) == 1 {
-			ftpHost = u.Host + ":21"
+		if !conf.UPLOAD_FTP {
+			return "", nil, errors.New("ftp:// sources are disabled on this server ([Uploads] ftp=false)")
 		}
-		c, _, _, err := tinyftp.Dial("tcp", ftpHost)
+		body, err := fetchFTP(ctx, u, cleanPath)
 		if err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
+			return "", nil, errors.New("ftp: " + err.Error())
 		}
-		defer c.Close()
-		if _, _, err = c.Login("", ""); err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
-		}
-		dconn, _, _, err := c.RetrieveFrom(cleanPath)
-		if err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
-		}
-		return fileName, dconn, err
+		return fileName, body, nil
 	}
 	return "", nil, errors.New("unsupported protocol scheme: " + u.Scheme)
+}
+
+// fetchFTP retrieves path anonymously in binary mode. The data connection
+// always goes to the control-connection host (the PASV address is ignored).
+func fetchFTP(ctx context.Context, u *url.URL, path string) (io.ReadCloser, error) {
+	addr := u.Host
+	if u.Port() == "" {
+		addr = net.JoinHostPort(u.Hostname(), "21")
+	}
+	c, err := ftp.Dial(addr, ftp.DialWithContext(ctx), ftp.DialWithTimeout(30*time.Second))
+	if err != nil {
+		return nil, err
+	}
+	if err = c.Login("anonymous", "anonymous"); err != nil { // also switches to binary (TYPE I)
+		c.Quit()
+		return nil, err
+	}
+	resp, err := c.Retr(path)
+	if err != nil {
+		c.Quit()
+		return nil, err
+	}
+	return &ftpBody{resp: resp, conn: c}, nil
+}
+
+// ftpBody is the data stream of an FTP retrieval. Close reports an error if
+// the server did not confirm a complete transfer.
+type ftpBody struct {
+	resp *ftp.Response
+	conn *ftp.ServerConn
+}
+
+func (b *ftpBody) Read(p []byte) (int, error) { return b.resp.Read(p) }
+
+func (b *ftpBody) Close() error {
+	err := b.resp.Close()
+	b.conn.Quit()
+	return err
 }
 
 func writeChecksum(f func() hash.Hash, c chan checkSumCom) {

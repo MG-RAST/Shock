@@ -193,6 +193,7 @@ var (
 
 	// Cache TTL and auto-upload settings
 	CACHE_TTL        string // TTL for cache items, e.g., "24H", "7D"
+	UPLOAD_FTP       bool   // allow upload_url with ftp:// sources
 	AUTO_UPLOAD      bool   // enable automatic upload to remote location
 	DEFAULT_LOCATION string // location ID for auto-upload target
 	UPLOAD_WORKERS   int    // number of concurrent upload workers
@@ -445,6 +446,7 @@ func GetConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	// cache
 	c_store.AddString(&PATH_CACHE, "", "Cache", "cache_path", "", "cache directory path, default is nil, if this is set the system will function as a cache")
 	c_store.AddString(&CACHE_TTL, "", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D")
+	c_store.AddBool(&UPLOAD_FTP, false, "Uploads", "ftp", "", "allow upload_url with ftp:// sources (anonymous, binary mode)")
 	c_store.AddBool(&AUTO_UPLOAD, false, "Cache", "auto_upload", "", "enable automatic upload to remote location after file upload")
 	c_store.AddString(&DEFAULT_LOCATION, "", "Cache", "default_location", "", "location ID for auto-upload target")
 	c_store.AddInt(&UPLOAD_WORKERS, 4, "Cache", "upload_workers", "", "number of concurrent upload workers")
