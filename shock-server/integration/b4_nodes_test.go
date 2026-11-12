@@ -1215,7 +1215,7 @@ func TestNodesB4TypeParts(t *testing.T) {
 		// the node still takes its parts
 		p = nodesB4Put(t, id, nil, []nodesB4File{{"1", "p1", []byte("aaa\n")}})
 		assert.Equal(t, http.StatusOK, p.Status)
-		assert.Equal(t, nodesB4J(t, `{"count":2,"length":1,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`"],[]],"compression":""}`), nodesB4Obj(t, p)["parts"])
+		assert.Equal(t, nodesB4J(t, `{"count":2,"length":1,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`","`+nodesB4SHA256([]byte("aaa\n"))+`"],[]],"compression":""}`), nodesB4Obj(t, p)["parts"])
 	})
 
 	t.Run("unknown_count_part_zero", func(t *testing.T) {
