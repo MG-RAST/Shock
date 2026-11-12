@@ -2,8 +2,11 @@
 package preauth
 
 import (
+	"github.com/MG-RAST/Shock/shock-server/db"
+	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
+	"github.com/MG-RAST/Shock/shock-server/node/archive"
 	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/file/index"
 	"github.com/MG-RAST/Shock/shock-server/node/filter"
@@ -16,17 +19,26 @@ import (
 	"strconv"
 )
 
+// preAuthNotFound is the error for unknown, already used and concurrently
+// claimed preauth ids.
+const preAuthNotFound = "preauth not found"
+
 func PreAuthRequest(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if p, err := preauth.Load(id); err != nil {
+		if db.IsNotFound(err) {
+			logger.Error("err:@preAuth load: " + preAuthNotFound)
+			responder.RespondWithError(w, r, http.StatusNotFound, preAuthNotFound)
+			return
+		}
 		err_msg := "err:@preAuth load: " + err.Error()
 		logger.Error(err_msg)
 		responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 	} else {
 		switch p.Type {
 		case "download":
+			// the preauth is consumed by streamDownload once streaming starts
 			streamDownload(w, r, id, p.Nodes, p.Options)
-			preauth.Delete(id)
 		default:
 			responder.RespondWithError(w, r, http.StatusNotFound, "Preauthorization type not supported: "+p.Type)
 		}
@@ -34,7 +46,36 @@ func PreAuthRequest(w http.ResponseWriter, r *http.Request) {
 	return
 }
 
+// fetchError reports a download that cannot be delivered; the preauth is not
+// consumed.
+func fetchError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	err_msg := "err:@preAuth: " + msg
+	logger.Error(err_msg)
+	responder.RespondWithError(w, r, status, err_msg)
+}
+
+// claimPreAuth deletes the preauth right before streaming. It returns false,
+// after responding, when the preauth could not be claimed (another request
+// used it first, or a db error).
+func claimPreAuth(w http.ResponseWriter, r *http.Request, pid string) bool {
+	claimed, err := preauth.Claim(pid)
+	if err != nil {
+		err_msg := "err:@preAuth claim: " + err.Error()
+		logger.Error(err_msg)
+		responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+		return false
+	}
+	if !claimed {
+		logger.Error("err:@preAuth claim: " + preAuthNotFound)
+		responder.RespondWithError(w, r, http.StatusNotFound, preAuthNotFound)
+		return false
+	}
+	return true
+}
+
 // handle download and its options
+// Everything that can fail is checked before the preauth is claimed, so a
+// failed fetch leaves the preauth usable.
 func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []string, options map[string]string) {
 	// get defaults
 	filename := pid
@@ -47,14 +88,24 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []
 		filename = fn
 	}
 	if fl, has := options["filter"]; has {
-		if filter.Has(fl) {
-			filterFunc = filter.Filter(fl)
+		if !filter.Has(fl) {
+			fetchError(w, r, http.StatusBadRequest, "unsupported filter: "+fl)
+			return
 		}
+		filterFunc = filter.Filter(fl)
 	}
 	if cp, has := options["compression"]; has {
+		if cp != "" && !archive.IsValidCompress(cp) {
+			fetchError(w, r, http.StatusBadRequest, "unsupported compression: "+cp)
+			return
+		}
 		compressionFormat = cp
 	}
 	if ar, has := options["archive"]; has {
+		if ar != "" && !archive.IsValidArchive(ar) {
+			fetchError(w, r, http.StatusBadRequest, "unsupported archive format: "+ar)
+			return
+		}
 		archiveFormat = ar
 	}
 	var files []*file.FileInfo
@@ -63,15 +114,29 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []
 	for _, nid := range nodes {
 		// get node
 		n, err := node.Load(nid)
-		if (err != nil) || !n.HasFile() || n.HasFileLock() {
-			continue
+		if err != nil {
+			if db.IsNotFound(err) {
+				fetchError(w, r, http.StatusNotFound, "node "+nid+": "+e.NodeNotFound)
+			} else {
+				fetchError(w, r, http.StatusInternalServerError, "(node.Load) node "+nid+": "+err.Error())
+			}
+			return
+		}
+		if !n.HasFile() {
+			fetchError(w, r, http.StatusNotFound, "node "+nid+": "+e.NodeNoFile)
+			return
+		}
+		if n.HasFileLock() {
+			fetchError(w, r, http.StatusLocked, "node "+nid+": "+e.NodeFileLock)
+			return
 		}
 		// get filereader
 		nf, err := n.FileReader()
 		if err != nil {
-			nf.Close()
-			continue
+			fetchError(w, r, http.StatusInternalServerError, "(node.FileReader) node "+nid+": "+err.Error())
+			return
 		}
+		defer nf.Close()
 		// add to file array
 		var fileInfo file.FileInfo
 		if n.Type == "subset" {
@@ -83,8 +148,8 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []
 				fullRange := "1-" + strconv.FormatInt(n.Subset.Index.TotalUnits, 10)
 				recSlice, err := idx.Range(fullRange, n.Path()+"/"+n.Id+".subset.idx", n.Subset.Index.TotalUnits)
 				if err != nil {
-					nf.Close()
-					continue
+					fetchError(w, r, http.StatusInternalServerError, "(index.Range) node "+nid+": "+err.Error())
+					return
 				}
 				for _, rec := range recSlice {
 					fileInfo.R = append(fileInfo.R, io.NewSectionReader(nf, rec[0], rec[1]))
@@ -93,7 +158,6 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []
 		} else {
 			fileInfo.R = append(fileInfo.R, nf)
 		}
-		defer nf.Close()
 		// add to file info
 		fileInfo.Name = n.File.Name
 		fileInfo.Size = n.File.Size
@@ -105,6 +169,9 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []
 	}
 
 	if (len(nodes) == 1) && (len(files) == 1) {
+		if !claimPreAuth(w, r, pid) {
+			return
+		}
 		// create single node / file streamer
 		s := &request.Streamer{
 			R:           files[0].R,
@@ -121,6 +188,9 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []
 			return
 		}
 	} else if (len(files) > 1) && (archiveFormat != "") {
+		if !claimPreAuth(w, r, pid) {
+			return
+		}
 		// create multi node / file streamer, must have archive format
 		m := &request.MultiStreamer{
 			Files:       files,
