@@ -7,7 +7,7 @@
 # This allows the shock-server to bind to port 80 if desired.
 #setcap 'cap_net_bind_service=+ep' bin/shock-server
 
-FROM golang:alpine
+FROM golang:1.27-alpine
 
 RUN apk update && apk add git curl
 

@@ -276,7 +276,6 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 		}
 
 	}
-	return
 }
 
 func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {

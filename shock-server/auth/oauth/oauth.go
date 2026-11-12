@@ -19,10 +19,6 @@ var (
 	MockAuth func(header string) (*user.User, error)
 )
 
-type resErr struct {
-	error string `json:"error"`
-}
-
 type credentials struct {
 	Uname string `json:"login"`
 	Name  string `json:"name"`

@@ -4,7 +4,7 @@ Shock is actively being developed at [github.com/MG-RAST/Shock](https://github.c
 
 ## Requirements
 
-- **Go 1.22+**
+- **Go 1.27+**
 - **MongoDB 3.6+**
 
 ## Building from Source

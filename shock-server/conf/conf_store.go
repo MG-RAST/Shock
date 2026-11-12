@@ -138,7 +138,7 @@ func (this Config_store) Parse() {
 	err := this.Fs.Parse(os.Args[1:])
 	if err != nil {
 		this.PrintHelp()
-		fmt.Fprintf(os.Stderr, "error parsing command line args: "+err.Error()+"\n")
+		fmt.Fprint(os.Stderr, "error parsing command line args: "+err.Error()+"\n")
 		os.Exit(1)
 	}
 }

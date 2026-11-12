@@ -426,7 +426,7 @@ func main() {
 	if conf.GOMAXPROCS != "" {
 		if setting, err := strconv.Atoi(conf.GOMAXPROCS); err != nil {
 			err_msg := "ERROR: could not interpret configured GOMAXPROCS value as integer.\n"
-			fmt.Fprintf(os.Stderr, err_msg)
+			fmt.Fprint(os.Stderr, err_msg)
 			logger.Error("ERROR: " + err_msg)
 			os.Exit(1)
 		} else {
@@ -447,7 +447,7 @@ func main() {
 		f, err := os.Create(conf.PATH_PIDFILE)
 		if err != nil {
 			err_msg := "Could not create pid file: " + conf.PATH_PIDFILE + "\n"
-			fmt.Fprintf(os.Stderr, err_msg)
+			fmt.Fprint(os.Stderr, err_msg)
 			logger.Error("ERROR: " + err_msg)
 			os.Exit(1)
 		}
@@ -476,7 +476,7 @@ func main() {
 
 	if listenErr != nil {
 		err_msg := "Could not listen - " + listenErr.Error() + "\n"
-		fmt.Fprintf(os.Stderr, err_msg)
+		fmt.Fprint(os.Stderr, err_msg)
 		logger.Error("ERROR: " + err_msg)
 		os.Exit(1)
 	}
