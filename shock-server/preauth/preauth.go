@@ -60,6 +60,19 @@ func Load(id string) (p *PreAuth, err error) {
 	return p, nil
 }
 
+// Claim deletes the preauth with the given id and reports whether this call
+// removed it. Of several concurrent callers for the same id only one gets
+// true; the others (and callers for unknown ids) get false.
+func Claim(id string) (claimed bool, err error) {
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	res, err := collection().DeleteOne(ctx, db.M{"id": id})
+	if err != nil {
+		return false, err
+	}
+	return res.DeletedCount == 1, nil
+}
+
 // Delete preauth by id
 func Delete(id string) (err error) {
 	ctx, cancel := db.Ctx()
