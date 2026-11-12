@@ -34,7 +34,7 @@ services:
 
     # mongoDB for the SHOCK service, provides metadata storage
     shock-mongo:
-        image: mongo:3.6
+        image: mongo:9.0
         ports:
           - 27017
         #volumes:
@@ -71,20 +71,20 @@ services:
       
     # create admin account
     shock-mongo-seed:
-        image: mongo:3.6
+        image: mongo:9.0
         depends_on:
           - shock-mongo
         entrypoint: >
           /bin/bash -c "
             set -x
-            until mongo mongodb://shock-mongo:27017/ShockDB  --eval version 
+            until mongosh mongodb://shock-mongo:27017/ShockDB  --eval version 
             do
               echo sleeping;
               sleep 1;
             done;
             echo Connected!;
-            mongo mongodb://shock-mongo:27017/ShockDB --eval 'db.Users.updateOne({username: \"admin\"}, {$$setOnInsert: { uuid: UUID(), password: \"secret\" , shock_admin: true } } , {upsert : true})';
-            mongo mongodb://shock-mongo:27017/ShockDB --eval 'db.Users.updateOne({username: \"user1\"}, {$$setOnInsert: { uuid: UUID(), password: \"secret\" , shock_admin: false } } , {upsert : true})';
+            mongosh mongodb://shock-mongo:27017/ShockDB --eval 'db.Users.updateOne({username: \"admin\"}, {$$setOnInsert: { uuid: UUID(), password: \"secret\" , shock_admin: true } } , {upsert : true})';
+            mongosh mongodb://shock-mongo:27017/ShockDB --eval 'db.Users.updateOne({username: \"user1\"}, {$$setOnInsert: { uuid: UUID(), password: \"secret\" , shock_admin: false } } , {upsert : true})';
           "
 
 volumes:
