@@ -1117,12 +1117,12 @@ func TestNodesB4TypeParts(t *testing.T) {
 
 		p1 := nodesB4Put(t, id, nil, []nodesB4File{{"1", "p1", []byte("aaa\n")}})
 		assert.Equal(t, http.StatusOK, p1.Status)
-		assert.Equal(t, nodesB4J(t, `{"count":3,"length":1,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`"],[],[]],"compression":""}`), nodesB4Obj(t, p1)["parts"])
+		assert.Equal(t, nodesB4J(t, `{"count":3,"length":1,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`","`+nodesB4SHA256([]byte("aaa\n"))+`"],[],[]],"compression":""}`), nodesB4Obj(t, p1)["parts"])
 		// parts can arrive out of order
 		p3 := nodesB4Put(t, id, nil, []nodesB4File{{"3", "p3", []byte("ccc\n")}})
 		assert.Equal(t, http.StatusOK, p3.Status)
 		mid := nodesB4Get(t, id)
-		assert.Equal(t, nodesB4J(t, `{"count":3,"length":2,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`"],[],["p3","`+nodesB4MD5([]byte("ccc\n"))+`"]],"compression":""}`), mid["parts"])
+		assert.Equal(t, nodesB4J(t, `{"count":3,"length":2,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`","`+nodesB4SHA256([]byte("aaa\n"))+`"],[],["p3","`+nodesB4MD5([]byte("ccc\n"))+`","`+nodesB4SHA256([]byte("ccc\n"))+`"]],"compression":""}`), mid["parts"])
 		assert.Equal(t, "", nodesB4Sub(t, mid, "file")["name"])
 
 		// a part that is already there cannot be replaced
@@ -1141,7 +1141,7 @@ func TestNodesB4TypeParts(t *testing.T) {
 		assert.Equal(t, map[string]interface{}{"md5": nodesB4MD5(all), "sha256": nodesB4SHA256(all)}, f["checksum"])
 		assert.Nil(t, f["locked"])
 		assert.Equal(t, "parts", done["type"])
-		assert.Equal(t, nodesB4J(t, `{"count":3,"length":3,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`"],["p2","`+nodesB4MD5([]byte("bbb\n"))+`"],["p3","`+nodesB4MD5([]byte("ccc\n"))+`"]],"compression":""}`), done["parts"])
+		assert.Equal(t, nodesB4J(t, `{"count":3,"length":3,"varlen":false,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`","`+nodesB4SHA256([]byte("aaa\n"))+`"],["p2","`+nodesB4MD5([]byte("bbb\n"))+`","`+nodesB4SHA256([]byte("bbb\n"))+`"],["p3","`+nodesB4MD5([]byte("ccc\n"))+`","`+nodesB4SHA256([]byte("ccc\n"))+`"]],"compression":""}`), done["parts"])
 		assert.Equal(t, []string{"size"}, nodesB4Keys(nodesB4Sub(t, done, "indexes")))
 		code, body := nodesB4Download(t, id)
 		assert.Equal(t, http.StatusOK, code)
@@ -1163,10 +1163,10 @@ func TestNodesB4TypeParts(t *testing.T) {
 		id := nodesB4ID(t, rep)
 		assert.Equal(t, nodesB4J(t, `{"count":0,"length":0,"varlen":true,"parts":[],"compression":""}`), nodesB4Obj(t, rep)["parts"])
 		p := nodesB4Put(t, id, nil, []nodesB4File{{"1", "p1", []byte("aaa\n")}})
-		assert.Equal(t, nodesB4J(t, `{"count":1,"length":1,"varlen":true,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`"]],"compression":""}`), nodesB4Obj(t, p)["parts"])
+		assert.Equal(t, nodesB4J(t, `{"count":1,"length":1,"varlen":true,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`","`+nodesB4SHA256([]byte("aaa\n"))+`"]],"compression":""}`), nodesB4Obj(t, p)["parts"])
 		p = nodesB4Put(t, id, nil, []nodesB4File{{"3", "p3", []byte("ccc\n")}})
 		assert.Equal(t, http.StatusOK, p.Status)
-		assert.Equal(t, nodesB4J(t, `{"count":3,"length":2,"varlen":true,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`"],[],["p3","`+nodesB4MD5([]byte("ccc\n"))+`"]],"compression":""}`), nodesB4Obj(t, p)["parts"])
+		assert.Equal(t, nodesB4J(t, `{"count":3,"length":2,"varlen":true,"parts":[["p1","`+nodesB4MD5([]byte("aaa\n"))+`","`+nodesB4SHA256([]byte("aaa\n"))+`"],[],["p3","`+nodesB4MD5([]byte("ccc\n"))+`","`+nodesB4SHA256([]byte("ccc\n"))+`"]],"compression":""}`), nodesB4Obj(t, p)["parts"])
 		cl := nodesB4Put(t, id, [][2]string{{"parts", "close"}}, nil)
 		assert.Equal(t, http.StatusOK, cl.Status)
 		done := nodesB4Poll(t, id, nodesB4Settled)
