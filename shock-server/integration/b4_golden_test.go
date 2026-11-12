@@ -408,10 +408,8 @@ func TestB4GoldenGenerate(t *testing.T) {
 		wide["long_text"] = strings.Repeat("0123456789abcdef", 1024)
 		wide["b4tag"], wide["b4seq"], wide["label"] = g.tag, 8999, "attrs_wide"
 		b, _ := json.Marshal(wide)
-		// CURRENT BEHAVIOUR (possible bug): request/request.go:154 reads a text form parameter with a single
-		// part.Read, so a large attributes_str is cut off (SetAttributesFromString: unexpected end of JSON input).
-		// Sent as a file here.
-		g.create("attrs_wide", "user1", nil, []goldB4File{{"attributes", "attributes.json", b}})
+		// sent as attributes_str (about 20 KB, more than one read of the multipart part)
+		g.create("attrs_wide", "user1", []goldB4Field{{"attributes_str", string(b)}}, nil)
 	}
 	{
 		attrFile, _ := json.Marshal(map[string]interface{}{"b4tag": g.tag, "b4seq": 9000, "label": "attrs_from_file", "via": "file"})
