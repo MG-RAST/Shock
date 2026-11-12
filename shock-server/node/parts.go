@@ -1,7 +1,6 @@
 package node
 
 import (
-	"crypto/md5"
 	"errors"
 	"fmt"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
@@ -69,12 +68,12 @@ func (node *Node) addVirtualParts(ids []string) (err error) {
 	}
 	if reader, err := node.FileReader(); err == nil {
 		defer reader.Close()
-		md5h := md5.New()
-		n, err := io.Copy(md5h, reader)
+		hasher := file.NewHasher()
+		n, err := io.Copy(hasher, reader)
 		if err != nil {
 			return err
 		}
-		node.File.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+		hasher.SetChecksums(node.File.Checksum)
 		node.File.Size = n
 	} else {
 		return err
@@ -92,7 +91,7 @@ func (node *Node) addPart(n int, file *file.FormFile) (err error) {
 	}
 
 	// create part
-	part := partsFile{file.Name, file.Checksum["md5"]}
+	part := partsFile{file.Name, file.Checksum["md5"], file.Checksum["sha256"]}
 
 	// add part to node
 	if node.Parts.VarLen == true && n >= node.Parts.Count {

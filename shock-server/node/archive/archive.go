@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
-	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
@@ -132,8 +131,8 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 				return
 			}
 			// get md5
-			md5h := md5.New()
-			dst := io.MultiWriter(writer, md5h)
+			hasher := file.NewHasher()
+			dst := io.MultiWriter(writer, hasher)
 			// write it
 			_, err = io.Copy(dst, tarBallReader)
 			writer.Close()
@@ -142,7 +141,7 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 			}
 			// add to filelist
 			ffile := file.FormFile{Name: baseName, Path: path, Checksum: make(map[string]string)}
-			ffile.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+			hasher.SetChecksums(ffile.Checksum)
 			fileList = append(fileList, ffile)
 		case tar.TypeDir:
 			// handle directory
@@ -192,8 +191,8 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 				return nil, zerr
 			}
 			// get md5
-			md5h := md5.New()
-			dst := io.MultiWriter(writer, md5h)
+			hasher := file.NewHasher()
+			dst := io.MultiWriter(writer, hasher)
 			// write it
 			_, err = io.Copy(dst, zfh)
 			writer.Close()
@@ -203,7 +202,7 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 			}
 			// add to filelist
 			ffile := file.FormFile{Name: baseName, Path: path, Checksum: make(map[string]string)}
-			ffile.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+			hasher.SetChecksums(ffile.Checksum)
 			fileList = append(fileList, ffile)
 		}
 	}
