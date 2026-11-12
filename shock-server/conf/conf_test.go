@@ -319,3 +319,16 @@ func TestGetConfiguration(t *testing.T) {
 	assert.NoError(t, err, "GetConfiguration should not error")
 	assert.NotNil(t, c_store, "Config store should not be nil")
 }
+
+// TestAnonymousDefaults verifies that anonymous write and delete are off unless configured.
+func TestAnonymousDefaults(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+
+	conf.ANON_WRITE, conf.ANON_DELETE = true, true
+	_, err := conf.GetConfiguration(config.NewDefault())
+	assert.NoError(t, err)
+	assert.False(t, conf.ANON_WRITE, "anonymous write must default to false")
+	assert.False(t, conf.ANON_DELETE, "anonymous delete must default to false")
+}
