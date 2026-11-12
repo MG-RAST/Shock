@@ -61,10 +61,15 @@ paths:
         curl -X GET http://<host>[:<port>]/node?query&<key>=<value>&limit=10&offset=10
         ```
         
+        **Attribute names** (the `<key>` of `query`, and `order` in query mode) must start with a Unicode
+        letter, digit or `_`, followed by letters, combining marks (accents, vowel signs), digits, `_`, `.` or `-`;
+        `.` separates nested keys and path segments must not be empty. Names containing anything else (for example
+        a space, `$`, `:`, `/` or `@`) are rejected with 400, also when url encoded (`?query&my%20key=v`).
+        
         **Search nodes by node native fields**
         ```
-        # by any key value (this allows querying of fields outside of attributes section)
-        curl -X GET http://<host>[:<port>]/node?querynode&<key>=<value>
+        # by node field (only the fields listed below can be queried)
+        curl -X GET http://<host>[:<port>]/node?querynode&<field>=<value>
         
         # by ACL's (enter users-ids or uuids as comma-separated list, this works for query or querynode)
         curl -X GET http://<host>[:<port>]/node?querynode&[ owner | read | write | delete ]=<user-ids_or_uuids>
@@ -73,6 +78,20 @@ paths:
         # by public ACL's (returns nodes that have a public setting for the given ACL)
         curl -X GET http://<host>[:<port>]/node?querynode&[ public_owner | public_read | public_write | public_delete ]=1
         ```
+        
+        Queryable node fields (`querynode` keys and `order` in querynode mode): `id`, `version`, `type`, `tags`,
+        `priority`, `created_on`, `last_modified`, `expiration`, `file.name`, `file.size`, `file.format`,
+        `file.virtual`, `file.created_on`, and any sub-field of `attributes.`, `file.checksum.`, `linkage.` and
+        `locations.` (for example `attributes.project`, `file.checksum.md5`). Sub-field names follow the attribute
+        name rules above. Any other key (for example `acl.read`, `file.path`, `revisions.*`, `_id` or a key
+        starting with `$`) is answered with 400 instead of being ignored or matching nothing.
+        
+        **Values:** `*` at the start and/or end of a value matches any text there (`abc*`, `*abc`, `*abc*`); the
+        rest of the value is matched literally. Such wildcard values are limited to 256 bytes.
+        
+        **Archives (`download_url`):** the archive is built from one page of results. If more nodes match the
+        query than the page holds (see `limit` and `offset`), the request is answered with 400 naming the number
+        of matching nodes and the limit; narrow the query or raise `limit` (at most 1000).
         
       parameters:
       - in: query
@@ -83,14 +102,55 @@ paths:
         required: false
         
       - in: query
+        name: querynode
+        description: filter on node fields instead of attributes (see the field list above)
+        schema:
+          type: boolean
+          example: true
+        required: false
+      - in: query
         name: limit
+        description: |
+          page size, default 25, at most 1000. Larger values and 0 mean 1000 (0 no longer means "no limit").
+          A value that is not an integer >= 0 is answered with 400.
         schema:
           type: integer
+          minimum: 0
+          maximum: 1000
+          default: 25
         required: false
       - in: query
         name: offset
+        description: number of matching nodes to skip; must be an integer >= 0, else 400
         schema:
           type: integer
+          minimum: 0
+          default: 0
+        required: false
+      - in: query
+        name: order
+        description: |
+          field to sort by, default `created_on`. In query mode an attribute name, otherwise a queryable node
+          field (see above); any other value is answered with 400.
+        schema:
+          type: string
+          default: created_on
+        required: false
+      - in: query
+        name: direction
+        description: sort direction, exactly `asc` or `desc`; any other value is answered with 400
+        schema:
+          type: string
+          enum: [asc, desc]
+          default: desc
+        required: false
+      - in: query
+        name: download_url
+        description: |
+          return a preauth URL for an archive of the matching nodes' files instead of the node list. Answered with
+          400 when more nodes match than the requested page holds.
+        schema:
+          type: boolean
         required: false
       responses:
         '201':

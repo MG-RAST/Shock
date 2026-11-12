@@ -1,6 +1,7 @@
 package node
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -129,6 +130,15 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 
 	// process preauth url request, requires archive option
 	if _, ok := params["download_url"]; ok {
+		// the archive is built from this page only: refuse instead of leaving
+		// out matching nodes that are not on it
+		if count > len(nodes) {
+			err_msg := fmt.Sprintf("err@node_ReadMany: (download_url) %d nodes match the query but the requested page (limit=%d, offset=%d) holds %d; narrow the query or raise limit (max %d)",
+				count, limit, offset, len(nodes), query.MaxLimit)
+			logger.Error(err_msg)
+			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+			return
+		}
 		// add options - set defaults first
 		options := map[string]string{}
 		options["archive"] = "zip" // default is zip

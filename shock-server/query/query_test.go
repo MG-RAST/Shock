@@ -286,8 +286,9 @@ func TestReservedParams(t *testing.T) {
 }
 
 func TestFieldAllowlist(t *testing.T) {
-	queryOK := []string{"a", "a-b", "0a", "_x", "a.b.c", "A_9", "querynode", "file.path", "é", "名前", "größe.ü"}
-	queryBad := []string{"", "$where", "a..b", ".a", "a.", "a b", "a$b", "-a", "a/b", "a\x00", "\xff", "a\u200bb", "＄where"}
+	queryOK := []string{"a", "a-b", "0a", "_x", "a.b.c", "A_9", "querynode", "file.path", "é", "名前", "größe.ü",
+		"नाम", "gro\u0308ße", "ชื่อ", "বাংলা"} // combining marks after the first character
+	queryBad := []string{"", "\u0308a", "\u093eनाम", "$where", "a..b", ".a", "a.", "a b", "a$b", "-a", "a/b", "a\x00", "\xff", "a\u200bb", "＄where"}
 	for _, k := range queryOK {
 		if _, err := Compile(ModeQuery, url.Values{"query": {""}, k: {"v"}}); err != nil {
 			t.Errorf("query mode key %q rejected: %v", k, err)
@@ -303,7 +304,7 @@ func TestFieldAllowlist(t *testing.T) {
 	nodeOK := []string{"id", "version", "type", "tags", "priority", "created_on", "last_modified",
 		"expiration", "file.name", "file.size", "file.format", "file.virtual", "file.created_on",
 		"file.checksum.md5", "file.checksum.sha256", "attributes.x", "attributes.x.y-z",
-		"linkage.ids", "linkage.relation", "locations.id", "locations.stored"}
+		"linkage.ids", "linkage.relation", "locations.id", "locations.stored", "attributes.नाम"}
 	nodeBad := []string{"", "$where", "$or", "file.path", "file", "file.checksum", "file.virtual_parts",
 		"revisions.x", "revisions", "acl", "acl.read", "acl.owner", "subset.parent.id", "indexes.x",
 		"version_parts.x", "parts", "restore", "id.x", "attributes", "attributes.", "attributes..x",
