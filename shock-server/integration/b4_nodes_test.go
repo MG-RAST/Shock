@@ -159,6 +159,16 @@ func nodesB4Tag(t *testing.T) string {
 // more helpers
 // ---------------------------------------------------------------------------
 
+// nodesB4QueryCount returns total_count of user1's nodes whose attribute b4q equals tag.
+func nodesB4QueryCount(t *testing.T, tag string) string {
+	t.Helper()
+	rep := nodesB4Do(t, "GET", "/node?query&b4q="+url.QueryEscape(tag), user1Auth, nil, nil)
+	assert.Equal(t, http.StatusOK, rep.Status)
+	var env map[string]json.RawMessage
+	assert.NoError(t, json.Unmarshal(rep.Body, &env))
+	return string(env["total_count"])
+}
+
 // nodesB4J decodes a JSON literal the same way API replies are decoded.
 func nodesB4J(t *testing.T, lit string) interface{} {
 	t.Helper()
@@ -625,11 +635,15 @@ func TestNodesB4CopyData(t *testing.T) {
 	}{
 		{"copy_data_only", [][2]string{{"copy_data", srcID}}, nil, []string{"size"}, "", ""},
 		{"copy_attributes", [][2]string{{"copy_data", srcID}, {"copy_attributes", "1"}}, nodesB4J(t, `{"src":1,"x":{"y":[1,2]}}`), []string{"size"}, "", ""},
-		// CURRENT BEHAVIOUR (possible bug): copy_attributes is tested for presence, so "0" still copies attributes.
-		{"copy_attributes_zero", [][2]string{{"copy_data", srcID}, {"copy_attributes", "0"}}, nodesB4J(t, `{"src":1,"x":{"y":[1,2]}}`), []string{"size"}, "", ""},
+		{"copy_attributes_true", [][2]string{{"copy_data", srcID}, {"copy_attributes", "true"}}, nodesB4J(t, `{"src":1,"x":{"y":[1,2]}}`), []string{"size"}, "", ""},
+		// copy_attributes is parsed as a boolean: "0" / "false" do not copy
+		{"copy_attributes_zero", [][2]string{{"copy_data", srcID}, {"copy_attributes", "0"}}, nil, []string{"size"}, "", ""},
+		{"copy_attributes_false", [][2]string{{"copy_data", srcID}, {"copy_attributes", "false"}}, nil, []string{"size"}, "", ""},
 		{"copy_indexes", [][2]string{{"copy_data", srcID}, {"copy_indexes", "1"}}, nil, []string{"line", "size"}, "", ""},
-		// CURRENT BEHAVIOUR (possible bug): same for copy_indexes="0".
-		{"copy_indexes_zero", [][2]string{{"copy_data", srcID}, {"copy_indexes", "0"}}, nil, []string{"line", "size"}, "", ""},
+		{"copy_indexes_true", [][2]string{{"copy_data", srcID}, {"copy_indexes", "true"}}, nil, []string{"line", "size"}, "", ""},
+		// same for copy_indexes: "0" / "false" copy only the size index
+		{"copy_indexes_zero", [][2]string{{"copy_data", srcID}, {"copy_indexes", "0"}}, nil, []string{"size"}, "", ""},
+		{"copy_indexes_false", [][2]string{{"copy_data", srcID}, {"copy_indexes", "false"}}, nil, []string{"size"}, "", ""},
 		{"copy_both", [][2]string{{"copy_data", srcID}, {"copy_attributes", "1"}, {"copy_indexes", "1"}}, nodesB4J(t, `{"src":1,"x":{"y":[1,2]}}`), []string{"line", "size"}, "", ""},
 		{"attributes_str_wins_over_copy_attributes", [][2]string{{"copy_data", srcID}, {"copy_attributes", "1"}, {"attributes_str", `{"own":1}`}}, nodesB4J(t, `{"own":1}`), []string{"size"}, "", ""},
 	}
@@ -658,6 +672,19 @@ func TestNodesB4CopyData(t *testing.T) {
 			assert.Equal(t, nodesB4Sub(t, srcIdx, "size")["total_units"], nodesB4Sub(t, nodesB4Sub(t, got, "indexes"), "size")["total_units"])
 		})
 	}
+
+	t.Run("invalid_copy_flag", func(t *testing.T) {
+		for _, flag := range []string{"copy_attributes", "copy_indexes"} {
+			for _, bad := range []string{"yes", "2"} {
+				tag := nodesB4Tag(t)
+				rep := nodesB4Create(t, [][2]string{{"copy_data", srcID}, {flag, bad}, {"attributes_str", fmt.Sprintf(`{"b4q":%q}`, tag)}}, nil)
+				assert.Equal(t, http.StatusBadRequest, rep.HTTP)
+				assert.Equal(t, []string{fmt.Sprintf("err@node_Create: (node.CreateNodeUpload) (node.Update) invalid %s value %q: must be a boolean (1, true, 0 or false)", flag, bad)}, rep.Errors)
+				// no node is left behind
+				assert.Equal(t, "0", nodesB4QueryCount(t, tag))
+			}
+		}
+	})
 
 	t.Run("copy_attributes_without_copy_data_is_ignored", func(t *testing.T) {
 		rep := nodesB4Create(t, [][2]string{{"copy_attributes", "1"}}, nil)
@@ -1224,33 +1251,53 @@ func TestNodesB4TypeVirtual(t *testing.T) {
 	})
 
 	t.Run("unknown_source", func(t *testing.T) {
-		// CURRENT BEHAVIOUR (possible bug): update.go ignores the error from addVirtualParts, so an unknown
-		// source id gives 200 and a node of type "virtual" whose file is not virtual and is empty.
-		rep := nodesB4Create(t, [][2]string{{"type", "virtual"}, {"source", "nonexistent"}}, nil)
-		assert.Equal(t, http.StatusOK, rep.Status)
-		for _, n := range []map[string]interface{}{nodesB4Obj(t, rep), nodesB4Get(t, nodesB4ID(t, rep))} {
-			assert.Equal(t, "virtual", n["type"])
-			f := nodesB4Sub(t, n, "file")
-			assert.Equal(t, false, f["virtual"])
-			assert.Equal(t, json.Number("0"), f["size"])
-			assert.Equal(t, map[string]interface{}{}, f["checksum"])
+		for _, src := range []string{"nonexistent", s1 + ",nonexistent"} {
+			tag := nodesB4Tag(t)
+			rep := nodesB4Create(t, [][2]string{{"type", "virtual"}, {"source", src}, {"attributes_str", fmt.Sprintf(`{"b4q":%q}`, tag)}}, nil)
+			assert.Equal(t, http.StatusBadRequest, rep.HTTP, src)
+			assert.Equal(t, []string{"err@node_Create: (node.CreateNodeUpload) (node.Update) (node.addVirtualParts) unable to load all node ids."}, rep.Errors, src)
+			// no node is left behind
+			assert.Equal(t, "0", nodesB4QueryCount(t, tag), src)
 		}
 	})
 
 	t.Run("source_without_file", func(t *testing.T) {
 		empty := nodesB4ID(t, nodesB4Create(t, nil, nil))
-		// CURRENT BEHAVIOUR (possible bug): the error from addVirtualParts is ignored (update.go:189), so a
-		// source without a file gives 200 and a node flagged virtual that has no parts and no data.
-		rep := nodesB4Create(t, [][2]string{{"type", "virtual"}, {"source", empty}}, nil)
-		assert.Equal(t, http.StatusOK, rep.Status)
-		for _, n := range []map[string]interface{}{nodesB4Obj(t, rep), nodesB4Get(t, nodesB4ID(t, rep))} {
-			assert.Equal(t, "virtual", n["type"])
-			f := nodesB4Sub(t, n, "file")
-			assert.Equal(t, true, f["virtual"])
-			assert.Empty(t, f["virtual_parts"])
-			assert.Equal(t, json.Number("0"), f["size"])
-			assert.Equal(t, map[string]interface{}{}, f["checksum"])
-		}
+		tag := nodesB4Tag(t)
+		rep := nodesB4Create(t, [][2]string{{"type", "virtual"}, {"source", empty}, {"attributes_str", fmt.Sprintf(`{"b4q":%q}`, tag)}}, nil)
+		assert.Equal(t, http.StatusBadRequest, rep.HTTP)
+		assert.Equal(t, []string{"err@node_Create: (node.CreateNodeUpload) (node.Update) (node.addVirtualParts) node " + empty + ": has no file or file is locked. All nodes in source must have available files."}, rep.Errors)
+		assert.Equal(t, "0", nodesB4QueryCount(t, tag))
+	})
+
+	t.Run("put_unknown_source_leaves_node_unchanged", func(t *testing.T) {
+		id := nodesB4ID(t, nodesB4Create(t, nil, nil))
+		before := nodesB4Get(t, id)
+		p := nodesB4Put(t, id, [][2]string{{"type", "virtual"}, {"source", "nonexistent"}}, nil)
+		assert.Equal(t, http.StatusBadRequest, p.HTTP)
+		assert.Equal(t, []string{"err@node_Update: (node.Update) id=" + id + ": (node.addVirtualParts) unable to load all node ids."}, p.Errors)
+		assert.Equal(t, before, nodesB4Get(t, id))
+	})
+
+	t.Run("delete_referenced_source", func(t *testing.T) {
+		src := nodesB4Upload(t, "ref.txt", []byte("referenced\n"))
+		vrep := nodesB4Create(t, [][2]string{{"type", "virtual"}, {"source", src}}, nil)
+		assert.Equal(t, http.StatusOK, vrep.Status)
+		vid := nodesB4ID(t, vrep)
+
+		d := nodesB4Do(t, "DELETE", "/node/"+src, user1Auth, nil, nil)
+		assert.Equal(t, http.StatusConflict, d.HTTP)
+		assert.Equal(t, http.StatusConflict, d.Status)
+		assert.Equal(t, []string{"Node referenced by virtual node"}, d.Errors)
+		// both nodes are intact
+		assert.Equal(t, "ref.txt", nodesB4Sub(t, nodesB4Get(t, src), "file")["name"])
+		code, body := nodesB4Download(t, vid)
+		assert.Equal(t, http.StatusOK, code)
+		assert.Equal(t, []byte("referenced\n"), body)
+
+		// once the virtual node is gone the source can be deleted
+		assert.Equal(t, http.StatusOK, nodesB4Do(t, "DELETE", "/node/"+vid, user1Auth, nil, nil).Status)
+		assert.Equal(t, http.StatusOK, nodesB4Do(t, "DELETE", "/node/"+src, user1Auth, nil, nil).Status)
 	})
 }
 

@@ -185,7 +185,10 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		node.Type = "virtual"
 		if source, hasSource := params["source"]; hasSource {
 			ids := strings.Split(source, ",")
-			node.addVirtualParts(ids)
+			if err = node.addVirtualParts(ids); err != nil {
+				err = fmt.Errorf("(node.addVirtualParts) %s", err.Error())
+				return
+			}
 		} else {
 			err = errors.New("type virtual requires source parameter")
 			return
@@ -218,6 +221,14 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 			return
 		}
 
+		var copyAttributes, copyIndexes bool
+		if copyAttributes, err = parseCopyFlag(params, "copy_attributes"); err != nil {
+			return
+		}
+		if copyIndexes, err = parseCopyFlag(params, "copy_indexes"); err != nil {
+			return
+		}
+
 		// Copy node file information
 		node.File.Name = n.File.Name
 		node.File.Size = n.File.Size
@@ -243,12 +254,12 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		}
 
 		// Copy node attributes
-		if _, copyAttributes := params["copy_attributes"]; copyAttributes {
+		if copyAttributes {
 			node.Attributes = n.Attributes
 		}
 
 		// Copy node indexes
-		if _, copyIndex := params["copy_indexes"]; copyIndex && (len(n.Indexes) > 0) {
+		if copyIndexes && (len(n.Indexes) > 0) {
 			// loop through parent indexes
 			for idxType, idxInfo := range n.Indexes {
 				if idxInfo == nil {
@@ -572,4 +583,18 @@ func (node *Node) UpdateVersion() (err error) {
 	node.Version = fmt.Sprintf("%x", h.Sum(nil))
 	node.VersionParts = versionParts
 	return
+}
+
+// parseCopyFlag reads a copy_data option flag (copy_attributes, copy_indexes) as a boolean.
+// A missing flag is false; "1"/"true" and "0"/"false" (any strconv.ParseBool form) are accepted.
+func parseCopyFlag(params map[string]string, name string) (bool, error) {
+	v, ok := params[name]
+	if !ok {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s value %q: must be a boolean (1, true, 0 or false)", name, v)
+	}
+	return b, nil
 }
