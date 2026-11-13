@@ -22,11 +22,15 @@ import (
 
 // delStore is a guardStore that also deletes nodes, answers the virtual node
 // query of Delete with no nodes, fails the reference query with findErr and
-// the save of the nodes in failSave.
+// the save of the nodes in failSave. saveScript gives the outcome of the next
+// saves of a node, one entry per save (nil: success), and deleteErr fails
+// the delete of a node.
 type delStore struct {
 	*guardStore
-	findErr  error
-	failSave map[string]error
+	findErr    error
+	failSave   map[string]error
+	saveScript map[string][]error
+	deleteErr  error
 }
 
 func (s *delStore) Find(q db.M, results *Nodes, order string, page *Page) (int, error) {
@@ -46,12 +50,24 @@ func (s *delStore) Upsert(n *Node) error {
 	if err := s.failSave[n.Id]; err != nil {
 		return err
 	}
+	s.mu.Lock()
+	var scripted error
+	if script := s.saveScript[n.Id]; len(script) > 0 {
+		scripted, s.saveScript[n.Id] = script[0], script[1:]
+	}
+	s.mu.Unlock()
+	if scripted != nil {
+		return scripted
+	}
 	return s.memStore.Upsert(n)
 }
 
 func (s *delStore) Delete(q db.M) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
 	delete(s.nodes, q["id"].(string))
 	return nil
 }
@@ -81,7 +97,7 @@ func useDelStore(t *testing.T, status int, body string) *delStore {
 	useEvictionConf(t)
 	mustOK(t, os.MkdirAll(conf.PATH_CACHE, 0700))
 	ms := &memStore{nodes: map[string]*Node{}}
-	s := &delStore{guardStore: &guardStore{memStore: ms}, failSave: map[string]error{}}
+	s := &delStore{guardStore: &guardStore{memStore: ms}, failSave: map[string]error{}, saveScript: map[string][]error{}}
 	prev := store
 	store = s
 	t.Cleanup(func() { store = prev })
@@ -351,7 +367,8 @@ func TestDeleteSaveFailureUndoesHandOver(t *testing.T) {
 			if failFirst {
 				failing = b
 			}
-			s.failSave[failing] = errors.New("write conflict")
+			// a transient failure: the save fails, its restore works
+			s.saveScript[failing] = []error{errors.New("write conflict")}
 
 			deleted, err := deleteNode(t, a)
 			assert.False(t, deleted)
@@ -363,9 +380,7 @@ func TestDeleteSaveFailureUndoesHandOver(t *testing.T) {
 			assert.Equal(t, delContent, readData(t, dataPath(a)))
 			for _, id := range []string{b, c} {
 				assert.NoFileExists(t, dataPath(id), id)
-				if s.failSave[id] == nil {
-					assert.Equal(t, dataPath(a), s.path(id), "path restored: "+id)
-				}
+				assert.Equal(t, dataPath(a), s.path(id), "path restored: "+id)
 			}
 			assert.False(t, cache.Pinned(a), "pin removed")
 			assert.True(t, lockFree(b) && lockFree(c))
@@ -430,6 +445,146 @@ func TestHandOverKeepsExistingPin(t *testing.T) {
 	_, err := deleteNode(t, a)
 	assert.Error(t, err)
 	assert.True(t, cache.Pinned(a))
+}
+
+// assertLeftWithCopy checks the state after a hand-over of a's cached data
+// file to b that could not be undone: a is kept without a data file, b holds
+// the link, a's cache dir is pinned and FMOpen does not download into it.
+func assertLeftWithCopy(t *testing.T, s *delStore, a, b string) {
+	t.Helper()
+	assert.True(t, s.has(a), "node kept")
+	_, lerr := os.Lstat(dataPath(a))
+	assert.True(t, os.IsNotExist(lerr), "data file stays with the copy node")
+	assert.True(t, cache.LinksInto(dataPath(b), a))
+	assert.Equal(t, delContent, readData(t, dataPath(b)))
+	assert.True(t, cache.Pinned(a), "pin kept")
+
+	f, err := FMOpen(dataPath(a))
+	assert.Nil(t, f)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "pinned")
+	}
+	assert.Equal(t, delContent, readData(t, cachePath(a)), "cache file untouched")
+	assert.Empty(t, conf.TransitMap)
+}
+
+// Review item 2: if a restore save fails after a failed hand-over, the data
+// file is not moved back (copies[0] may be at file.path "") and the pin stays.
+// A retried Delete finds the copy restored to a's path, cannot restore the
+// data file (pinned) and aborts.
+func TestDeleteRestoreFailureLeavesFileWithCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		b, c []error
+	}{
+		{"copy0 restore fails", []error{nil, errors.New("restore b")}, []error{errors.New("save c")}},
+		{"copy0 save and restore fail", []error{errors.New("save b"), errors.New("restore b")}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// a node returned in an "applied" state must keep its data
+			s := useDelStore(t, http.StatusOK, "other data")
+			a := "d1e2f3-restfail-src"
+			b, c := "d1e2f3-restfail-cp1", "d1e2f3-restfail-cp2"
+			s.addNode(t, a, "")
+			s.addCopy(t, b, a)
+			s.addCopy(t, c, a)
+			cachedCopyOf(t, a)
+			t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
+			s.saveScript[b], s.saveScript[c] = tc.b, tc.c
+
+			deleted, err := deleteNode(t, a)
+			assert.False(t, deleted)
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "could not be fully undone")
+			}
+			assertLeftWithCopy(t, s, a, b)
+			assert.True(t, lockFree(b) && lockFree(c))
+
+			// retry with a working database: aborts, nothing is lost
+			deleted, err = deleteNode(t, a)
+			assert.False(t, deleted)
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "could not be restored")
+			}
+			assertLeftWithCopy(t, s, a, b)
+		})
+	}
+}
+
+// Review item 1: the database delete fails after a completed hand-over. The
+// node stays without a data file and FMOpen does not download into the pinned
+// cache dir that the copy node's link points into; a retried Delete keeps it.
+func TestDeleteDBFailureAfterHandOverKeepsPin(t *testing.T) {
+	s := useDelStore(t, http.StatusOK, "other data")
+	a, b := "d1e2f3-dbfail-src", "d1e2f3-dbfail-cpy"
+	s.addNode(t, a, "")
+	s.addCopy(t, b, a)
+	cachedCopyOf(t, a)
+	t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
+	s.deleteErr = errors.New("mongo down")
+
+	deleted, err := deleteNode(t, a)
+	assert.False(t, deleted)
+	assert.Error(t, err)
+	assert.Equal(t, "", s.path(b))
+	assertLeftWithCopy(t, s, a, b)
+
+	s.deleteErr = nil
+	deleted, err = deleteNode(t, a)
+	mustOK(t, err)
+	assert.True(t, deleted)
+	assert.True(t, cache.Pinned(a))
+	assert.Equal(t, delContent, readData(t, dataPath(b)))
+}
+
+// Review item 1: an existing pin is reported as not new and never removed.
+func TestPinIsExclusive(t *testing.T) {
+	useDelStore(t, http.StatusOK, delContent)
+	a := "d1e2f3-pin-excl"
+	mustOK(t, os.MkdirAll(uuid2CachePath(a), 0700))
+	t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
+
+	newly, err := cache.Pin(a)
+	mustOK(t, err)
+	assert.True(t, newly)
+	newly, err = cache.Pin(a)
+	mustOK(t, err)
+	assert.False(t, newly, "second pin is not new")
+	assert.True(t, cache.Pinned(a))
+}
+
+// Review item 3: ExpireNodeFiles holds the node lock while deleteFiles runs;
+// deleteFiles must not take it again (that waited for the 30 min timeout).
+func TestExpireNodeFilesDoesNotRelock(t *testing.T) {
+	s := useDelStore(t, http.StatusOK, delContent)
+	prevRemoval, prevMin := conf.NODE_DATA_REMOVAL, conf.MIN_REPLICA_COUNT
+	t.Cleanup(func() { conf.NODE_DATA_REMOVAL, conf.MIN_REPLICA_COUNT = prevRemoval, prevMin })
+	conf.NODE_DATA_REMOVAL, conf.MIN_REPLICA_COUNT = true, 1
+	a, b := "d1e2f3-expire-src", "d1e2f3-expire-cpy"
+	s.addNode(t, a, "")
+	s.addCopy(t, b, a)
+	writeRegular(t, a)
+
+	n, err := Load(a)
+	mustOK(t, err)
+	type result struct {
+		deleted bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		d, e := n.ExpireNodeFiles()
+		done <- result{d, e}
+	}()
+	select {
+	case r := <-done:
+		mustOK(t, r.err)
+		assert.True(t, r.deleted)
+	case <-time.After(10 * time.Second):
+		t.Fatal("ExpireNodeFiles is stuck on the node lock")
+	}
+	assert.Equal(t, delContent, readData(t, dataPath(b)), "copy node took the data file over")
+	assert.True(t, lockFree(a) && lockFree(b))
 }
 
 // Finding 6: FMOpen returns the load error instead of crashing on a nil node.

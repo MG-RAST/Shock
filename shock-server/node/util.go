@@ -98,6 +98,15 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	filename := strings.TrimSuffix(filepath, ext) // find filename
 	uuid := path.Base(filename)                   // implement basename cmd
 
+	// A pinned cache dir holds the data file of a copy node that took over
+	// this node's data (Node.Delete). The node may still exist if the hand-over
+	// could not be completed or undone; a download would put its data where the
+	// copy node's link points (handleDataFile refuses as well, this saves the
+	// transfer), so refuse here.
+	if cache.Pinned(uuid) {
+		return nil, fmt.Errorf("(FMOpen) data file of node %s is missing and its cache directory is pinned for a copy node, not downloading", uuid)
+	}
+
 	nodeInstance, err := Load(uuid)
 	if err != nil {
 		return nil, fmt.Errorf("(FMOpen) loading node %s: %w", uuid, err)

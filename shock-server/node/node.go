@@ -12,6 +12,7 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/acl"
@@ -21,7 +22,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 type Node struct {
@@ -418,14 +418,10 @@ func (node *Node) DynamicIndex(name string) (idx index.Index, err error) {
 // cache file that the next download of this node replaces. Nor if the data
 // file is missing: FMOpen downloads it on the next access through this node,
 // and restoring it here would only produce such a symlink.
+//
+// The caller (ExpireNodeFiles) holds the node lock; taking it again here
+// would wait for the 30 minute lock timeout.
 func (node *Node) deleteFiles() (err error) {
-	// lock node
-	err = locker.NodeLockMgr.LockNode(node.Id)
-	if err != nil {
-		return
-	}
-	defer locker.NodeLockMgr.Remove(node.Id)
-
 	dataFilePath := fmt.Sprintf("%s/%s.data", getPath(node.Id), node.Id)
 	if cache.LinksInto(dataFilePath, node.Id) {
 		logger.Debug(2, "(Node->DeleteFiles) %s: the data file is a cached copy, nothing to free", node.Id)
@@ -479,9 +475,12 @@ func (node *Node) dataReferences(fn string) (refs Nodes, err error) {
 // copies and points the other copies at that file. All copy nodes are locked
 // first; if the data file is a symlink into the node's cache dir, that dir is
 // pinned just before the move, since the first copy node will depend on it.
-// On error everything done so far is undone (saves reverted, file moved
-// back, a pin written here removed), so the caller can abort with the node
-// intact. pinned reports whether the cache dir is pinned for the copy node.
+// On error everything done so far is undone (saves reverted, then the file
+// moved back and a pin written here removed), so the caller can abort with
+// the node intact. If a revert fails, the file stays with copies[0] and the
+// pin stays too; the node's data file is then missing and FMOpen refuses to
+// download into the pinned cache dir. pinned reports whether the cache dir is
+// pinned for the copy node.
 func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes) (pinned bool, err error) {
 	for _, c := range copies {
 		if err = locker.NodeLockMgr.LockNode(c.Id); err != nil {
@@ -490,14 +489,12 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 		defer locker.NodeLockMgr.UnlockNode(c.Id)
 	}
 
-	// pin just before the move; a pin that was there already stays
+	// pin just before the move; a pin that was there already stays, and is
+	// never removed by the undo below (Pin reports it as not new)
 	pinnedHere := false
 	if cache.LinksInto(dataFilePath, node.Id) {
-		if !cache.Pinned(node.Id) {
-			if err = cache.Keep(node.Id); err != nil {
-				return false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", fn, node.Id, copies[0].Id, err.Error())
-			}
-			pinnedHere = true
+		if pinnedHere, err = cache.Pin(node.Id); err != nil {
+			return false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", fn, node.Id, copies[0].Id, err.Error())
 		}
 		pinned = true
 	}
@@ -547,12 +544,25 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 			copiedNode.File.Path = newDataFilePath
 		}
 		if serr := copiedNode.Save(); serr != nil {
-			copiedNode.File.Path = orig
-			for _, d := range done {
+			// Restore the database first. The failed save may have been
+			// applied anyway (e.g. a timeout after the write), so it is
+			// restored as well. Only if every restore worked is the data file
+			// moved back: a copy node left at its new path (copies[0] at "")
+			// needs the file at newDataFilePath, and one restored to the
+			// path of node is still found by the reference query, so the
+			// next Delete restores the data file or aborts for it.
+			restored := true
+			for _, d := range append(done, savedPath{copiedNode, orig}) {
 				d.n.File.Path = d.path
 				if rerr := d.n.Save(); rerr != nil {
+					restored = false
 					logger.Errorf("(Node->%s) cannot restore file.path %s of node %s: %s", fn, d.path, d.n.Id, rerr.Error())
 				}
+			}
+			if !restored {
+				// keep the file where it is now, and the pin with it
+				logger.Errorf("(Node->%s) leaving the data file of %s at %s (pinned: %v): the copy nodes could not all be restored", fn, node.Id, newDataFilePath, pinned)
+				return pinned, fmt.Errorf("(Node->%s) node %s not deleted: saving node %s after handing over the data file failed (%s) and the hand-over could not be fully undone; the data file stays at %s", fn, node.Id, copiedNode.Id, serr.Error(), newDataFilePath)
 			}
 			undoMove()
 			return false, fmt.Errorf("(Node->%s) node %s left unchanged: saving node %s after handing over the data file failed, hand-over undone: %s", fn, node.Id, copiedNode.Id, serr.Error())
@@ -636,6 +646,11 @@ func (node *Node) Delete() (deleted bool, err error) {
 	err = dbDelete(db.M{"id": node.Id})
 	if err != nil {
 		logger.Debug(2, "(Node->Delete) we failed to delete %s from Mongo database: %s", node.Id, err.Error())
+		if pinned {
+			// the copy node owns the data file now; the node stays without
+			// one, and FMOpen will not download into the pinned cache dir
+			logger.Errorf("(Node->Delete) node %s kept after its data file was handed over to node %s; its cache directory stays pinned", node.Id, copiedNodes[0].Id)
+		}
 		return
 	}
 	err = node.Rmdir()

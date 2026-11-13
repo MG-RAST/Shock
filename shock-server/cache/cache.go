@@ -267,19 +267,40 @@ func Remove(ID string) (err error) {
 	return nil
 }
 
-// Keep pins the cache node directory of ID with KeepMarker so that neither
-// Remove nor Evict deletes it, and drops the CacheMap entry.
-func Keep(ID string) (err error) {
+// Pin pins the cache node directory of ID with KeepMarker so that neither
+// Remove nor Evict deletes it and no download replaces its data file, and
+// drops the CacheMap entry. The marker is created exclusively: an existing
+// marker is left as it is and newly is false, so that a caller undoing its
+// own work unpins only a pin it wrote (Unpin only if newly).
+func Pin(ID string) (newly bool, err error) {
 	Forget(ID)
 	cacheDir, ok := CachePath(ID)
 	if !ok {
-		return fmt.Errorf("(Cache-->Keep) invalid node id %q", ID)
+		return false, fmt.Errorf("(Cache-->Pin) invalid node id %q", ID)
 	}
-	return os.WriteFile(filepath.Join(cacheDir, KeepMarker), nil, 0600)
+	f, err := os.OpenFile(filepath.Join(cacheDir, KeepMarker), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		if os.IsExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("(Cache-->Pin) %s", err.Error())
+	}
+	if err = f.Close(); err != nil {
+		// the marker exists, which is all that matters
+		logger.Errorf("(Cache-->Pin) closing marker of %s: %s", ID, err.Error())
+	}
+	return true, nil
 }
 
-// Unpin removes the KeepMarker of ID written by Keep (Node.Delete undoing an
-// aborted takeover). A missing marker is not an error.
+// Keep is Pin without the report whether the pin is new.
+func Keep(ID string) error {
+	_, err := Pin(ID)
+	return err
+}
+
+// Unpin removes the KeepMarker of ID; only for a pin the caller wrote itself
+// (Pin reported newly), e.g. Node.Delete undoing an aborted takeover. A
+// missing marker is not an error.
 func Unpin(ID string) error {
 	cacheDir, ok := CachePath(ID)
 	if !ok {
