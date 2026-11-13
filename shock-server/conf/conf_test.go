@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -448,13 +449,20 @@ func TestParseConfigurationDelegates(t *testing.T) {
 }
 
 // TestDelegatesDefault verifies that [Admin] delegates defaults to empty.
+// GetConfiguration resets every configuration global, so the check runs in a
+// child test process and leaves this process's configuration untouched.
 func TestDelegatesDefault(t *testing.T) {
-	originalArgs := os.Args
-	defer func() { os.Args = originalArgs }()
-	os.Args = []string{"shock-server"}
-
-	conf.DELEGATES = "x"
-	_, err := conf.GetConfiguration(conf.NewINI())
-	assert.NoError(t, err)
-	assert.Equal(t, "", conf.DELEGATES)
+	if os.Getenv("SHOCK_CONF_TEST_CHILD") == "1" {
+		os.Args = []string{"shock-server"}
+		conf.DELEGATES = "x"
+		_, err := conf.GetConfiguration(conf.NewINI())
+		assert.NoError(t, err)
+		assert.Equal(t, "", conf.DELEGATES)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDelegatesDefault$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), "SHOCK_CONF_TEST_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	assert.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "--- PASS: TestDelegatesDefault")
 }

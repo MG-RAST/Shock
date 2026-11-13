@@ -84,7 +84,13 @@ func FindByUuid(uuid string) (u *User, err error) {
 	return
 }
 
+// FindByUsernamePassword returns the user with this username and password. An
+// empty password never matches (users created by token login or by a delegate
+// have none) and yields db.ErrNotFound.
 func FindByUsernamePassword(username string, password string) (u *User, err error) {
+	if password == "" {
+		return nil, db.ErrNotFound
+	}
 	ctx, cancel := db.Ctx()
 	defer cancel()
 	c := db.Collection("Users")
@@ -120,7 +126,8 @@ func LookupUuid(username string) (uuid string, err error) {
 
 // SetMongoInfo loads the uuid and admin flag of u.Username, creating the user
 // record when the username is unknown. Use LookupUuid where a user must not be
-// created.
+// created. When a concurrent request creates the same username first, the
+// record it created is used.
 func (u *User) SetMongoInfo() (err error) {
 	// Use mock if provided
 	if MockSetMongoInfo != nil {
@@ -142,7 +149,15 @@ func (u *User) SetMongoInfo() (err error) {
 			}
 		}
 		if err := u.Save(); err != nil {
-			return err
+			if !mongo.IsDuplicateKeyError(err) {
+				return err
+			}
+			uu, admin, gerr := dbGetInfo(u.Username)
+			if gerr != nil {
+				return err
+			}
+			u.Uuid = uu
+			u.Admin = admin
 		}
 	}
 	return nil

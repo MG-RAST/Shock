@@ -182,8 +182,15 @@ func TestMain(m *testing.M) {
 	}
 	user2UUID = u2.Uuid
 
+	// The server creates the admin user without a password; basic auth needs one.
+	admin, err := seedAdminPassword("test_admin", "password-admin")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: setting test_admin password: %s\n", err.Error())
+		os.Exit(1)
+	}
+
 	// Build auth headers
-	adminAuth = basicAuth("test_admin", "")
+	adminAuth = basicAuth(admin.Username, admin.Password)
 	user1Auth = basicAuth(u1.Username, u1.Password)
 	user2Auth = basicAuth(u2.Username, u2.Password)
 
@@ -209,6 +216,23 @@ func seedTestUser(username, password string) (*user.User, error) {
 		return nil, err
 	}
 	return user.New(username, password, false)
+}
+
+// seedAdminPassword sets password on the admin user if it has none (creating
+// the user if the server has not) and returns the user.
+func seedAdminPassword(username, password string) (*user.User, error) {
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	c := db.Collection("Users")
+	if _, err := c.UpdateOne(ctx, db.M{"username": username, "password": ""}, db.M{"$set": db.M{"password": password}}); err != nil {
+		return nil, err
+	}
+	u := &user.User{}
+	err := c.FindOne(ctx, db.M{"username": username}).Decode(u)
+	if db.IsNotFound(err) {
+		return user.New(username, password, true)
+	}
+	return u, err
 }
 
 // waitForServer polls the server root endpoint until it responds or timeout

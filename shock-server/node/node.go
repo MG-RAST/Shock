@@ -271,12 +271,17 @@ func CreateNodesFromArchive(u *user.User, params map[string]string, files file.F
 }
 
 // CreateNodesFromArchiveFor is CreateNodesFromArchive with an optional owner
-// of the new nodes (see setCreatorAcl).
+// of the new nodes (see setCreatorAcl). u must be able to read the archive
+// node, otherwise an error wrapping ErrSourceUnauthorized is returned.
 func CreateNodesFromArchiveFor(u *user.User, owner *user.User, params map[string]string, files file.FormFiles, archiveId string) (nodes []*Node, err error) {
 	// get parent node
 	archiveNode, err := Load(archiveId)
 	if err != nil {
 		return nil, err
+	}
+	if !archiveNode.CanRead(u) {
+		logger.Error("err@CreateNodesFromArchive: (Authenticate) id=" + archiveNode.Id + ": " + e.UnAuth)
+		return nil, fmt.Errorf("%w: archive node %s", ErrSourceUnauthorized, archiveNode.Id)
 	}
 	if archiveNode.File.Size == 0 {
 		return nil, errors.New("parent archive node has no file")

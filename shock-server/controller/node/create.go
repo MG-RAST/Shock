@@ -59,7 +59,7 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 		ownerName, hasOwner, oerr := ownerParam(u, r, nil)
 		if oerr != nil {
 			logger.Error("err@node_Create: " + oerr.Error())
-			responder.RespondWithError(w, r, http.StatusBadRequest, oerr.Error())
+			responder.RespondWithError(w, r, ownerErrorStatus(oerr), oerr.Error())
 			return
 		}
 
@@ -111,7 +111,7 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 	ownerName, hasOwner, err := ownerParam(u, r, params)
 	if err != nil {
 		logger.Error("err@node_Create: " + err.Error())
-		responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+		responder.RespondWithError(w, r, ownerErrorStatus(err), err.Error())
 		return
 	}
 
@@ -218,6 +218,11 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 	// special case, creates multiple nodes
 	if archiveId, hasArchiveNode := params["unpack_node"]; hasArchiveNode {
 		ns, err := node.CreateNodesFromArchiveFor(u, owner, params, files, archiveId)
+		if errors.Is(err, node.ErrSourceUnauthorized) {
+			logger.Error("err@node_Create: (node.CreateNodesFromArchive) " + err.Error())
+			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+			return
+		}
 		if err != nil {
 			err_msg := "err@node_Create: (node.CreateNodesFromArchive) " + err.Error()
 			logger.Error(err_msg)
@@ -246,9 +251,18 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 // ownerUsername matches the usernames accepted by the owner parameter.
 var ownerUsername = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$`)
 
+// errOwnerRole and errInvalidOwner are the owner parameter errors answered
+// with 400; other ownerParam errors are database errors.
+var (
+	errOwnerRole    = errors.New("owner requires the delegate role")
+	errInvalidOwner = errors.New("invalid owner")
+)
+
 // ownerParam returns the optional owner parameter of POST /node, read from the
 // form or, when the form has none, from the query string. Only delegates may
-// set it, and it must be a username (not "public" or a uuid).
+// set it. It must be a username (not "public" or a uuid) that is neither a
+// delegate nor an admin. A username without a realm ('@') must belong to an
+// existing user, as such names are reserved for service accounts.
 func ownerParam(u *user.User, r *http.Request, params map[string]string) (name string, has bool, err error) {
 	if name, has = params["owner"]; !has {
 		if _, has = r.URL.Query()["owner"]; has {
@@ -259,12 +273,41 @@ func ownerParam(u *user.User, r *http.Request, params map[string]string) (name s
 		return
 	}
 	if !conf.IsDelegate(u.Username) {
-		return "", false, errors.New("owner requires the delegate role")
+		return "", false, errOwnerRole
 	}
 	if !ownerUsername.MatchString(name) || name == "public" || util.IsUUID(name) {
-		return "", false, fmt.Errorf("invalid owner %q: must be a username", name)
+		return "", false, fmt.Errorf("%w %q: must be a username", errInvalidOwner, name)
+	}
+	if conf.IsDelegate(name) || isAdminUser(name) {
+		return "", false, fmt.Errorf("%w %q: must not be a delegate or admin", errInvalidOwner, name)
+	}
+	if !strings.Contains(name, "@") {
+		if _, err = user.LookupUuid(name); err != nil {
+			if db.IsNotFound(err) {
+				return "", false, fmt.Errorf("%w %q: unknown user without realm", errInvalidOwner, name)
+			}
+			return "", false, err
+		}
 	}
 	return
+}
+
+// ownerErrorStatus returns the HTTP status for an ownerParam error.
+func ownerErrorStatus(err error) int {
+	if errors.Is(err, errOwnerRole) || errors.Is(err, errInvalidOwner) {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+// isAdminUser reports whether username is listed in [Admin] users.
+func isAdminUser(username string) bool {
+	for _, a := range conf.AdminUsers {
+		if a == username {
+			return true
+		}
+	}
+	return false
 }
 
 // lookupOwner returns the user named by the owner parameter, creating the user

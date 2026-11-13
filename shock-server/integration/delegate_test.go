@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/MG-RAST/Shock/shock-server/db"
@@ -257,4 +258,117 @@ func TestDelegateOwnerInvalid(t *testing.T) {
 	assert.Equal(t, before, delegateCountOwned(t, delUUID))
 	assertNoUser(t, "test user1")
 	assertNoUser(t, "public")
+}
+
+func TestDelegateOwnerReserved(t *testing.T) {
+	delUUID, delAuth := delegateUser(t)
+	before := delegateCountOwned(t, delUUID)
+	serviceName := "delegsvc" + qaclB4Rand(t, 6)
+
+	cases := map[string]string{
+		"delegate itself":            delegateName,
+		"admin":                      "test_admin",
+		"unknown name without realm": serviceName,
+	}
+	for name, owner := range cases {
+		attr, tag := delegateTag(t)
+		rep := delegateCreate(t, delAuth, [][2]string{{"owner", owner}, attr},
+			[]nodesB4File{{Field: "upload", Filename: "r.txt", Content: []byte("r\n")}})
+		assert.Equal(t, http.StatusBadRequest, rep.Status, name)
+		if assert.Len(t, rep.Errors, 1, name) {
+			assert.True(t, strings.HasPrefix(rep.Errors[0], "invalid owner "), "%s: %v", name, rep.Errors)
+		}
+		assert.Equal(t, int64(0), delegateCountTagged(t, tag), name)
+
+		// data-body upload with owner in the query string
+		sr := parseStandardResponse(t, doRequest(t, "POST", "/node?owner="+owner, delAuth, strings.NewReader("r\n"), "application/octet-stream"))
+		assert.Equal(t, http.StatusBadRequest, sr.Status, name)
+	}
+	assertNoUser(t, serviceName)
+	assert.Equal(t, before, delegateCountOwned(t, delUUID))
+
+	// existing users without a realm (here basic-auth users) are allowed
+	rep := delegateCreate(t, delAuth, [][2]string{{"owner", "test_user2"}}, nil)
+	qaclB4R.Equal(t, http.StatusOK, rep.Status, rep.Errors)
+	assert.Equal(t, user2UUID, delegateAcl(t, nodesB4ID(t, rep), user2Auth).Owner)
+}
+
+// TestDelegateConcurrentNewOwner creates nodes in parallel for one new owner:
+// every request succeeds and all nodes get the same owner.
+func TestDelegateConcurrentNewOwner(t *testing.T) {
+	_, delAuth := delegateUser(t)
+	ghost := "delegrace" + qaclB4Rand(t, 6) + "@bvbrc"
+	assertNoUser(t, ghost)
+
+	const workers = 12
+	statuses := make([]int, workers)
+	ids := make([]string, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			req, err := http.NewRequest("POST", serverURL+"/node?owner="+ghost, nil)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			req.Header.Set("Authorization", delAuth)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			defer resp.Body.Close()
+			var body struct {
+				Status int `json:"status"`
+				Data   struct {
+					Id string `json:"id"`
+				} `json:"data"`
+			}
+			errs[i] = json.NewDecoder(resp.Body).Decode(&body)
+			statuses[i], ids[i] = body.Status, body.Data.Id
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	uuid, err := user.LookupUuid(ghost)
+	qaclB4R.NoError(t, err)
+	for i := 0; i < workers; i++ {
+		if !assert.NoError(t, errs[i], i) || !assert.Equal(t, http.StatusOK, statuses[i], i) {
+			continue
+		}
+		cleanupNode(t, adminAuth, ids[i])
+		assert.Equal(t, uuid, delegateAcl(t, ids[i], delAuth).Owner, i)
+	}
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	n, err := db.Collection("Users").CountDocuments(ctx, db.M{"username": ghost})
+	qaclB4R.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+}
+
+// TestDelegateOwnerNoPasswordLogin checks that a user created by a delegate
+// (no password) cannot log in with basic auth and an empty password.
+func TestDelegateOwnerNoPasswordLogin(t *testing.T) {
+	_, delAuth := delegateUser(t)
+	ghost := "delegnopw" + qaclB4Rand(t, 6) + "@bvbrc"
+	rep := delegateCreate(t, delAuth, [][2]string{{"owner", ghost}}, nil)
+	qaclB4R.Equal(t, http.StatusOK, rep.Status, rep.Errors)
+	id := nodesB4ID(t, rep)
+
+	for _, path := range []string{"/node", "/node/" + id} {
+		sr := parseStandardResponse(t, doRequest(t, "GET", path, basicAuth(ghost, ""), nil, ""))
+		assert.Equal(t, http.StatusUnauthorized, sr.Status, path)
+	}
+	// nor can any other user record without a password (e.g. an admin created
+	// from [Admin] users)
+	noPw, err := user.New("delegnopwadmin"+qaclB4Rand(t, 6), "", true)
+	qaclB4R.NoError(t, err)
+	sr := parseStandardResponse(t, doRequest(t, "GET", "/node", basicAuth(noPw.Username, ""), nil, ""))
+	assert.Equal(t, http.StatusUnauthorized, sr.Status)
 }
