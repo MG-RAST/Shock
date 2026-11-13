@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -281,19 +282,11 @@ func TestUploadedIndexWriteOnce(t *testing.T) {
 	// a custom subset index cannot take the name of an uploaded index either
 	rep = nodesB4Do(t, "PUT", "/node/"+id+"/index/subset", user1Auth,
 		[][2]string{{"parent_index", "chunks"}, {"index_name", "chunks"}}, []nodesB4File{{"subset_indices", "s.txt", []byte("1\n")}})
-	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors) // the subset index is built asynchronously
-	n := nodesB4Poll(t, id, func(n map[string]interface{}) bool {
-		s, _ := nodesB4Sub2(n, "indexes")["subset"].(map[string]interface{})
-		l, _ := s["locked"].(map[string]interface{})
-		return l != nil && l["error"] != ""
-	})
-	// the asynchronous indexer usually cannot read the form any more because the request has already
-	// been answered; either way the uploaded index stays unchanged
-	assert.Contains(t, []interface{}{
-		"chunks is an uploaded index and cannot be replaced by a subset index.",
-		"(ParseMultipartForm) reader.NextPart returned: multipart: NextPart: http: invalid Read on closed Body",
-	}, nodesB4Sub(t, nodesB4Sub(t, nodesB4Sub(t, n, "indexes"), "subset"), "locked")["error"])
-	got = nodesB4Sub(t, nodesB4Sub(t, nodesB4Get(t, id), "indexes"), "chunks")
+	assert.Equal(t, http.StatusUnauthorized, rep.Status)
+	assert.Equal(t, []string{"chunks is an uploaded index and cannot be replaced by a subset index."}, rep.Errors)
+	n := nodesB4Get(t, id)
+	assert.Equal(t, []string{"chunks", "size"}, nodesB4Keys(nodesB4Sub(t, n, "indexes")), "no subset build was started")
+	got = nodesB4Sub(t, nodesB4Sub(t, n, "indexes"), "chunks")
 	assert.Equal(t, nodesB4SHA256(first), got["sha256"])
 	assert.Equal(t, json.Number("2"), got["total_units"])
 	code, body := dataIdxGet(t, "/node/"+id+"?download&index=chunks&part=2")
@@ -370,4 +363,175 @@ func TestUploadedIndexRead(t *testing.T) {
 	code, body = dataIdxGet(t, "/node/"+sid+"?download&index=chunks&part=3&part=1")
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, part(5)+part(2), string(body))
+}
+
+// dataIdxPutSubset PUTs /node/{id}/index/subset with the form fields and, unless nil, a subset_indices file.
+func dataIdxPutSubset(t *testing.T, id, auth string, fields [][2]string, indices []byte) nodesB4Reply {
+	t.Helper()
+	var files []nodesB4File
+	if indices != nil {
+		files = []nodesB4File{{"subset_indices", "s.txt", indices}}
+	}
+	return nodesB4Do(t, "PUT", "/node/"+id+"/index/subset", auth, fields, files)
+}
+
+// dataIdxSubsetDone reports whether index name has units entries and no subset build is pending.
+func dataIdxSubsetDone(name, units string) func(n map[string]interface{}) bool {
+	return func(n map[string]interface{}) bool {
+		idx := nodesB4Sub2(n, "indexes")
+		i, ok := idx[name].(map[string]interface{})
+		_, pending := idx["subset"]
+		return ok && !pending && i["total_units"] == json.Number(units)
+	}
+}
+
+// TestSubsetIndexPut builds custom subset indexes with PUT /node/{id}/index/subset and reads through them.
+func TestSubsetIndexPut(t *testing.T) {
+	lines := dataIdxLines()
+	content := dataIdxPick(lines, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+	id := nodesB4Upload(t, "lines.jsonl", content)
+	rep := nodesB4Do(t, "PUT", "/node/"+id+"/index/line", user1Auth, nil, nil)
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	nodesB4Poll(t, id, nodesB4HasIndex("line"))
+
+	// the form is checked before the request is answered
+	one := dataIdxSubsetList(1)
+	for _, c := range []struct {
+		fields  [][2]string
+		indices []byte
+		msg     string
+	}{
+		{[][2]string{{"index_name", "picked"}}, one, "Index type subset requires parent_index param."},
+		{[][2]string{{"parent_index", "record"}, {"index_name", "picked"}}, one, "Node " + id + " does not have index of type record."},
+		{[][2]string{{"parent_index", "line"}}, one, "Index type subset requires index_name param."},
+		{[][2]string{{"parent_index", "line"}, {"index_name", "line"}}, one, "line is a reserved index name and cannot be used to create a custom subset index."},
+		{[][2]string{{"parent_index", "line"}, {"index_name", "column2"}}, one, "column2 is a reserved index name"},
+		{[][2]string{{"parent_index", "line"}, {"index_name", "a/b"}}, one, `invalid index name "a/b", it must match ^[A-Za-z0-9_.-]{1,64}$ and must not be . or ..`},
+		{[][2]string{{"parent_index", "line"}, {"index_name", "picked"}}, nil, "Index type subset requires subset_indices file."},
+	} {
+		rep = dataIdxPutSubset(t, id, user1Auth, c.fields, c.indices)
+		assert.Equal(t, http.StatusBadRequest, rep.Status, c.msg)
+		assert.Equal(t, []string{c.msg}, rep.Errors)
+	}
+	assert.Equal(t, []string{"line", "size"}, nodesB4Keys(nodesB4Sub(t, nodesB4Get(t, id), "indexes")))
+
+	// lines 2,5,8,20 as index "picked"
+	sel := []int{2, 5, 8, 20}
+	rep = dataIdxPutSubset(t, id, user1Auth, [][2]string{{"parent_index", "line"}, {"index_name", "picked"}}, dataIdxSubsetList(sel...))
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	idx := nodesB4Sub(t, nodesB4Poll(t, id, dataIdxSubsetDone("picked", "4")), "indexes")
+	assert.Equal(t, []string{"line", "picked", "size"}, nodesB4Keys(idx))
+	picked := nodesB4Sub(t, idx, "picked")
+	assert.Equal(t, json.Number(fmt.Sprint(len(dataIdxPick(lines, sel...))/len(sel))), picked["average_unit_size"])
+	assert.Nil(t, picked["uploaded"])
+	for k, p := range sel {
+		code, body := dataIdxGet(t, fmt.Sprintf("/node/%s?download&index=picked&part=%d", id, k+1))
+		assert.Equal(t, http.StatusOK, code)
+		assert.Equal(t, lines[p-1], string(body), "part %d", k+1)
+	}
+	code, body := dataIdxGet(t, "/node/"+id+"?download&index=picked&part=4&part=1-2")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, string(dataIdxPick(lines, 20, 2, 5)), string(body))
+
+	// a built subset index is replaced by a new build of the same name, and can be a parent itself
+	rep = dataIdxPutSubset(t, id, user1Auth, [][2]string{{"parent_index", "line"}, {"index_name", "picked"}}, dataIdxSubsetList(1, 3))
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	nodesB4Poll(t, id, dataIdxSubsetDone("picked", "2"))
+	rep = dataIdxPutSubset(t, id, user1Auth, [][2]string{{"parent_index", "picked"}, {"index_name", "picked.2"}}, dataIdxSubsetList(2))
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	nodesB4Poll(t, id, dataIdxSubsetDone("picked.2", "1"))
+	code, body = dataIdxGet(t, "/node/"+id+"?download&index=picked&part=1&part=2")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, string(dataIdxPick(lines, 1, 3)), string(body))
+	code, body = dataIdxGet(t, "/node/"+id+"?download&index=picked.2&part=1")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, lines[2], string(body))
+
+	// an admin may replace an uploaded index by a subset index; the result is a built index
+	rep = dataIdxUpload(t, id, "up", "", user1Auth, dataIdxEntries(0, 1, 1, 1))
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	rep = dataIdxPutSubset(t, id, user1Auth, [][2]string{{"parent_index", "line"}, {"index_name", "up"}}, dataIdxSubsetList(4))
+	assert.Equal(t, http.StatusUnauthorized, rep.Status)
+	assert.Equal(t, []string{"up is an uploaded index and cannot be replaced by a subset index."}, rep.Errors)
+	rep = dataIdxPutSubset(t, id, adminAuth, [][2]string{{"parent_index", "line"}, {"index_name", "up"}}, dataIdxSubsetList(4))
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	up := nodesB4Sub(t, nodesB4Sub(t, nodesB4Poll(t, id, dataIdxSubsetDone("up", "1")), "indexes"), "up")
+	assert.Nil(t, up["uploaded"])
+	assert.Nil(t, up["sha256"])
+	code, body = dataIdxGet(t, "/node/"+id+"?download&index=up&part=1")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, lines[3], string(body))
+
+	// errors found while building are reported on the pending subset entry; the index stays as it was
+	rep = dataIdxPutSubset(t, id, user1Auth, [][2]string{{"parent_index", "line"}, {"index_name", "picked"}}, dataIdxSubsetList(99))
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	n := nodesB4Poll(t, id, func(n map[string]interface{}) bool {
+		s, _ := nodesB4Sub2(n, "indexes")["subset"].(map[string]interface{})
+		l, _ := s["locked"].(map[string]interface{})
+		return l != nil && l["error"] != ""
+	})
+	idx = nodesB4Sub(t, n, "indexes")
+	assert.Equal(t, "Subset index: 99 does not exist in parent index file.", nodesB4Sub(t, nodesB4Sub(t, idx, "subset"), "locked")["error"])
+	assert.Equal(t, json.Number("2"), nodesB4Sub(t, idx, "picked")["total_units"])
+	code, body = dataIdxGet(t, "/node/"+id+"?download&index=picked&part=2")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, lines[2], string(body))
+}
+
+// TestUploadedIndexConcurrent sends index uploads to one node at the same time. Each request checks
+// and saves the node as stored while it holds the node lock: no upload drops the entry of another,
+// and of several uploads of one name exactly one succeeds.
+func TestUploadedIndexConcurrent(t *testing.T) {
+	content := []byte("0123456789abcdefghij\n")
+	id := nodesB4Upload(t, "c.txt", content)
+	const k = 8
+	run := func(name func(i int) string) []nodesB4Reply {
+		reps := make([]nodesB4Reply, k)
+		var wg sync.WaitGroup
+		for i := 0; i < k; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				reps[i] = dataIdxUpload(t, id, name(i), "", user1Auth, dataIdxEntries(0, int64(i+1)))
+			}(i)
+		}
+		wg.Wait()
+		return reps
+	}
+
+	reps := run(func(i int) string { return fmt.Sprintf("c%d", i) })
+	want := []string{}
+	for i, rep := range reps {
+		assert.Equal(t, http.StatusOK, rep.Status, "c%d: %v", i, rep.Errors)
+		want = append(want, fmt.Sprintf("c%d", i))
+	}
+	idx := nodesB4Sub(t, nodesB4Get(t, id), "indexes")
+	assert.Equal(t, append(want, "size"), nodesB4Keys(idx))
+	for i := 0; i < k; i++ {
+		name := fmt.Sprintf("c%d", i)
+		assert.Equal(t, nodesB4SHA256(dataIdxEntries(0, int64(i+1))), nodesB4Sub2(idx, name)["sha256"], name)
+		code, body := dataIdxGet(t, "/node/"+id+"?download&index="+name+"&part=1")
+		assert.Equal(t, http.StatusOK, code)
+		assert.Equal(t, string(content[:i+1]), string(body), name)
+	}
+
+	reps = run(func(int) string { return "same" })
+	winner := -1
+	for i, rep := range reps {
+		if rep.Status == http.StatusOK {
+			assert.Equal(t, -1, winner, "more than one upload of the same name succeeded")
+			winner = i
+			continue
+		}
+		assert.Equal(t, http.StatusUnauthorized, rep.Status)
+		assert.Equal(t, []string{"This index was uploaded and can only be replaced or deleted by an admin."}, rep.Errors)
+	}
+	if !assert.NotEqual(t, -1, winner, "no upload succeeded") {
+		return
+	}
+	same := nodesB4Sub(t, nodesB4Sub(t, nodesB4Get(t, id), "indexes"), "same")
+	assert.Equal(t, nodesB4SHA256(dataIdxEntries(0, int64(winner+1))), same["sha256"])
+	code, body := dataIdxGet(t, "/node/"+id+"?download&index=same&part=1")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, string(content[:winner+1]), string(body))
 }

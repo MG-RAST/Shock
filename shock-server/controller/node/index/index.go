@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -58,8 +59,16 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Load node by id
-	n, err := node.Load(nid)
+	// Load node by id; PUT and DELETE hold the node lock from here on and check the state loaded under it
+	var n *node.Node
+	if rmeth == "PUT" || rmeth == "DELETE" {
+		n, err = node.LockAndLoad(nid)
+		if err == nil {
+			defer locker.NodeLockMgr.UnlockNode(nid)
+		}
+	} else {
+		n, err = node.Load(nid)
+	}
 	if err != nil {
 		if db.IsNotFound(err) {
 			logger.Error("err@node_Index: (node.Load) id=" + nid + ": " + e.NodeNotFound)
@@ -124,16 +133,6 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return
 		}
-
-		// lock node
-		err = locker.NodeLockMgr.LockNode(nid)
-		if err != nil {
-			err_msg := "err@node_Index: (LockNode) id=" + nid + ": " + err.Error()
-			logger.Error(err_msg)
-			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
-			return
-		}
-		defer locker.NodeLockMgr.UnlockNode(nid)
 
 		// check for locks and file
 		if n.HasFileLock() {
@@ -311,10 +310,15 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			}
 			totalUnits = count
 
-			// move index file
-			newIndexFilePath := n.IndexPath() + "/" + idxType + ".idx"
-			err = os.Rename(indexUpload.Path, newIndexFilePath)
+			// move the index file into the index directory; it gets its final name once the node is saved
+			tmpPath, terr := n.IndexTempPath(idxType)
+			if terr != nil {
+				responder.RespondWithError(w, r, http.StatusInternalServerError, terr.Error())
+				return
+			}
+			err = os.Rename(indexUpload.Path, tmpPath)
 			if err != nil {
+				os.Remove(tmpPath)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
 				return
 			}
@@ -330,9 +334,8 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				Uploaded:    true,
 			}
 
-			n.SetIndexInfo(idxType, idxInfo)
-			if err = n.Save(); err != nil {
-				err_msg := "err@node_Index (node.Save): id=" + nid + ": " + err.Error()
+			if err = n.InstallIndex(idxType, tmpPath, idxInfo); err != nil {
+				err_msg := "err@node_Index (node.InstallIndex): id=" + nid + ": " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 				return
@@ -340,6 +343,40 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			responder.RespondWithData(w, r, idxInfo)
 			return
 		}
+		// a subset index needs its form read before the response is sent
+		var subset *node.SubsetIndexParams
+		if idxType == "subset" {
+			params, files, perr := request.ParseMultipartForm(r)
+			indices, hasIndices := files["subset_indices"]
+			delete(files, "subset_indices")
+			file.RemoveAllFormFiles(files)
+			if perr == nil && !hasIndices {
+				perr = errors.New("Index type subset requires subset_indices file.")
+			}
+			if perr != nil {
+				indices.Remove()
+				logger.Error("err@node_Index: (index/subset) id=" + nid + ": " + perr.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, perr.Error())
+				return
+			}
+			subset = &node.SubsetIndexParams{
+				ParentIndex: params["parent_index"],
+				IndexName:   params["index_name"],
+				IndicesPath: indices.Path,
+				Admin:       u.Admin,
+			}
+			if err = node.CheckSubsetIndex(n, subset); err != nil {
+				indices.Remove()
+				status := http.StatusBadRequest
+				if errors.Is(err, node.ErrSubsetOverUploaded) {
+					status = http.StatusUnauthorized
+				}
+				logger.Error("err@node_Index: (index/subset) id=" + nid + ": " + err.Error())
+				responder.RespondWithError(w, r, status, err.Error())
+				return
+			}
+		}
+
 		// lock this index, trigger async indexing, save state
 		idxInfo := &node.IdxInfo{
 			Type:   idxType,
@@ -347,13 +384,16 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		n.SetIndexInfo(idxType, idxInfo)
 		if err = n.Save(); err != nil {
+			if subset != nil {
+				os.Remove(subset.IndicesPath)
+			}
 			err_msg := "err@node_Index (node.Save): id=" + nid + ": " + err.Error()
 			logger.Error(err_msg)
 			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 			return
 		}
 
-		go node.AsyncIndexer(idxType, nid, colNum, r)
+		go node.AsyncIndexer(idxType, nid, colNum, subset)
 		responder.RespondOK(w, r)
 
 	default:

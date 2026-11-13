@@ -556,15 +556,66 @@ LocationsLoop:
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
-// DeleteIndex for node
-func (node *Node) DeleteIndex(indextype string) (err error) {
-	// lock node
-	err = locker.NodeLockMgr.LockNode(node.Id)
-	if err != nil {
-		return
+// LockAndLoad takes the node lock and then loads the node, so the returned
+// node is the current state while the lock is held. On success the caller
+// must release the lock with locker.NodeLockMgr.UnlockNode(id).
+func LockAndLoad(id string) (n *Node, err error) {
+	if err = locker.NodeLockMgr.LockNode(id); err != nil {
+		return nil, err
 	}
-	defer locker.NodeLockMgr.UnlockNode(node.Id)
+	if n, err = Load(id); err != nil {
+		locker.NodeLockMgr.UnlockNode(id)
+		return nil, err
+	}
+	return n, nil
+}
 
+// IndexTempPath creates an empty temporary file in the index directory of the
+// node for building or receiving index name and returns its path. The name
+// does not end in .idx, so it is never read as an index.
+func (node *Node) IndexTempPath(name string) (string, error) {
+	f, err := os.CreateTemp(node.IndexPath(), name+".*.tmp")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	f.Close()
+	return path, nil
+}
+
+// InstallIndex records info as index name, saves the node and then renames
+// tmpPath (a file in the index directory) to <name>.idx. If the save or the
+// rename fails, tmpPath is removed, any existing <name>.idx is left as it was
+// and the previous entry of the index is restored (and saved again after a
+// failed rename). The caller holds the node lock.
+func (node *Node) InstallIndex(name string, tmpPath string, info *IdxInfo) (err error) {
+	prev, had := node.Indexes[name]
+	restore := func() {
+		os.Remove(tmpPath)
+		if had {
+			node.Indexes[name] = prev
+		} else {
+			delete(node.Indexes, name)
+		}
+	}
+	node.SetIndexInfo(name, info)
+	if err = node.Save(); err != nil {
+		restore()
+		return err
+	}
+	if err = os.Rename(tmpPath, node.IndexPath()+"/"+name+".idx"); err != nil {
+		restore()
+		if serr := node.Save(); serr != nil {
+			err = fmt.Errorf("%s; restoring the index entry failed: %s", err.Error(), serr.Error())
+		}
+		return err
+	}
+	return nil
+}
+
+// DeleteIndex removes index indextype and its file and saves the node. The
+// caller holds the node lock and works on a node loaded under it (LockAndLoad).
+func (node *Node) DeleteIndex(indextype string) (err error) {
 	delete(node.Indexes, indextype)
 	IndexFilePath := fmt.Sprintf("%s/%s.idx", node.IndexPath(), indextype)
 	if err = os.Remove(IndexFilePath); err != nil {
