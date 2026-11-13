@@ -90,4 +90,4 @@ REST API → Controllers → Node Package → MongoDB (metadata) + Filesystem/Cl
 
 ## Profiling
 
-Built-in pprof available on port 6060 when running.
+Built-in pprof on port 6060 (api-ip) when `[Debug] pprof=true` is set; off by default.

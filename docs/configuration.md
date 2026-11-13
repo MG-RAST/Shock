@@ -36,6 +36,7 @@ The main configuration file uses INI format with sections and key-value pairs. B
 - Quotes around values are kept as written (`key="x"` gives `"x"`), with two exceptions: a value starting with a backtick or with `"""` is quoted. The quotes are removed, and the value can span several lines up to the closing quote. If there is no closing quote, the file fails to load.
 - A trailing `\` is part of the value; it does not continue the value on the next line.
 - Booleans accept `t`, `true`, `y`, `yes`, `on`, `1` and `f`, `false`, `n`, `no`, `off`, `0` in any case. A boolean or integer value that cannot be parsed is logged as a warning and the default is used.
+- Section and key names are case-sensitive. A section or key that is not listed below stops the server at startup with an error naming it. Exceptions: keys in `[DEFAULT]` (substitution variables) and in `[Node-Indices]`.
 
 Changes from the parser used before Shock switched to go-ini:
 
@@ -61,6 +62,7 @@ Changes from the parser used before Shock switched to go-ini:
 |--------|------|---------|-------------|
 | api-ip | string | "0.0.0.0" | IP address to bind the API server |
 | api-port | int | 7445 | Port for the API server |
+| cors_origins | string | "" | Comma-separated list of browser origins (e.g. `https://app.example.org`) allowed for CORS. A request whose `Origin` matches an entry exactly gets `Access-Control-Allow-Origin: <origin>` and `Vary: Origin`. Empty sends no CORS headers |
 
 ### [External]
 | Option | Type | Default | Description |
@@ -123,6 +125,18 @@ name=unique:true,dropDups:true,sparse:false
 | logs | string | "/var/log/shock" | Path to log files |
 | local_paths | string | "/var/tmp" | Comma-separated allow-list of absolute directories from which files can be imported with server-side path uploads (`path=` with `action=copy_file`, `move_file` or `keep_file`). Symlinks are resolved and the resolved file must lie inside an allowed directory. Relative entries are ignored. Empty means path import is disabled |
 | pidfile | string | "" | Path to PID file |
+
+### [Uploads]
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| url | bool | false | Allow `upload_url`: the server fetches the file from a remote URL. If false, requests with `upload_url` get 400 |
+| ftp | bool | false | Also allow `ftp://` sources for `upload_url` (anonymous, binary mode) |
+| download_post | bool | false | Allow `download_post`: the server posts node files to a remote Shock URL, without credentials. If false, such requests get 400 |
+
+### [Debug]
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| pprof | bool | false | Serve `net/http/pprof` under `/debug/pprof/` on a separate listener at `api-ip:6060`. It is never served on the API port |
 
 ### [Cache]
 | Option | Type | Default | Description |

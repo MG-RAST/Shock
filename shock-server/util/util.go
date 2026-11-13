@@ -118,7 +118,7 @@ func CopyFile(src string, dst string) (int64, error) {
 		return 0, err
 	}
 	defer sf.Close()
-	df, err := os.Create(dst)
+	df, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return 0, err
 	}

@@ -506,7 +506,7 @@ func TestMigB4UpgradeIdempotentAndCurrentFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi, _ := os.Stat(sidecar); fi.Mode().Perm() != 0644 {
+	if fi, _ := os.Stat(sidecar); fi.Mode().Perm() != 0600 {
 		t.Errorf("sidecar mode %v", fi.Mode().Perm())
 	}
 	if entries, _ := filepath.Glob(sidecar + ".tmp*"); len(entries) != 0 {

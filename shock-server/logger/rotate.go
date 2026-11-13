@@ -27,7 +27,7 @@ func openLogFile(path string, daily bool) (*logFile, error) {
 }
 
 func (lf *logFile) open() error {
-	f, err := os.OpenFile(lf.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0660)
+	f, err := os.OpenFile(lf.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
 	if err != nil {
 		return err
 	}

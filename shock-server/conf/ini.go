@@ -114,3 +114,9 @@ func (c *INI) Keys(section string) []string {
 	}
 	return nil
 }
+
+// Sections returns the section names in file order. The implicit [DEFAULT]
+// section is included.
+func (c *INI) Sections() []string {
+	return c.f.SectionStrings()
+}

@@ -1,10 +1,12 @@
 package conf
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 )
 
 // writes to target only if has been defined in config
@@ -217,4 +219,50 @@ func get_my_config_bool(c *INI, f *flag.FlagSet, val *Config_value_bool) {
 	}
 	//overwrite variable if defined on command line (default values are overwritten by config file)
 	f.BoolVar(val.Target, val.Key, *val.Target, val.Descr_short)
+}
+
+// CheckKeys returns an error naming every section and key of the config file
+// that is not a registered option. Keys in [DEFAULT] (%(name)s substitution
+// variables) and [Node-Indices] (node field names) are not checked.
+func (this Config_store) CheckKeys() error {
+	c := this.Con
+	if c == nil {
+		return nil
+	}
+	known := map[string]map[string]bool{}
+	for _, val := range this.Store {
+		var section, key string
+		switch val.Conf_type {
+		case "string":
+			section, key = val.Conf_str.Section, val.Conf_str.Key
+		case "int":
+			section, key = val.Conf_int.Section, val.Conf_int.Key
+		case "bool":
+			section, key = val.Conf_bool.Section, val.Conf_bool.Key
+		}
+		if known[section] == nil {
+			known[section] = map[string]bool{}
+		}
+		known[section][key] = true
+	}
+	var unknown []string
+	for _, section := range c.Sections() {
+		if section == "DEFAULT" || section == "Node-Indices" {
+			continue
+		}
+		keys, ok := known[section]
+		if !ok {
+			unknown = append(unknown, "unknown config section ["+section+"]")
+			continue
+		}
+		for _, key := range c.Keys(section) {
+			if !keys[key] {
+				unknown = append(unknown, "unknown config key ["+section+"] "+key)
+			}
+		}
+	}
+	if len(unknown) > 0 {
+		return errors.New(strings.Join(unknown, "; "))
+	}
+	return nil
 }

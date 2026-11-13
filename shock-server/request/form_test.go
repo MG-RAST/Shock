@@ -3,11 +3,19 @@ package request
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -99,4 +107,66 @@ func TestParseMultipartFormValuesTotalLimit(t *testing.T) {
 			assert.Equal(t, tooLarge, err.Error(), name)
 		}
 	}
+}
+
+// TestParseMultipartFormUploadURL checks that upload_url is refused without
+// any network access when [Uploads] url=false, and that the fetch does not
+// carry the caller's headers when it is allowed.
+func TestParseMultipartFormUploadURL(t *testing.T) {
+	origURL, origFTP, origData := conf.UPLOAD_URL, conf.UPLOAD_FTP, conf.PATH_DATA
+	t.Cleanup(func() { conf.UPLOAD_URL, conf.UPLOAD_FTP, conf.PATH_DATA = origURL, origFTP, origData })
+	conf.PATH_DATA = t.TempDir()
+	if err := os.Mkdir(filepath.Join(conf.PATH_DATA, "temp"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var hits int
+	var gotAuth, gotCookie string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		gotAuth, gotCookie = r.Header.Get("Authorization"), r.Header.Get("Cookie")
+		io.WriteString(w, "payload")
+	}))
+	defer srv.Close()
+	ftpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ftpLn.Close()
+	ftpConns := make(chan struct{}, 1)
+	go func() {
+		if c, err := ftpLn.Accept(); err == nil {
+			ftpConns <- struct{}{}
+			c.Close()
+		}
+	}()
+
+	conf.UPLOAD_URL, conf.UPLOAD_FTP = false, true
+	for _, u := range []string{srv.URL + "/data.txt", "ftp://" + ftpLn.Addr().String() + "/data.txt"} {
+		params, files, err := ParseMultipartForm(formRequest(t, [][2]string{{"upload_url", u}}))
+		assert.Nil(t, params)
+		assert.Empty(t, files)
+		if assert.Error(t, err, u) {
+			assert.Equal(t, ErrUploadURLDisabled, err.Error())
+		}
+	}
+	assert.Equal(t, 0, hits, "no http request with [Uploads] url=false")
+	select {
+	case <-ftpConns:
+		t.Error("ftp connection made with [Uploads] url=false")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	conf.UPLOAD_URL = true
+	r := formRequest(t, [][2]string{{"upload_url", srv.URL + "/data.txt"}})
+	r.Header.Set("Authorization", "bearer secret-token")
+	r.Header.Set("Cookie", "session=abc")
+	_, files, err := ParseMultipartForm(r)
+	defer file.RemoveAllFormFiles(files)
+	if assert.NoError(t, err) {
+		assert.Equal(t, "data.txt", files["upload_url"].Name)
+	}
+	assert.Equal(t, 1, hits)
+	assert.Empty(t, gotAuth, "Authorization must not be forwarded")
+	assert.Empty(t, gotCookie, "Cookie must not be forwarded")
 }

@@ -182,3 +182,22 @@ func TestIsUUID(t *testing.T) {
 		})
 	}
 }
+
+// TestCopyFileMode checks that CopyFile creates the copy with mode 0600.
+func TestCopyFileMode(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := util.CopyFile(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0600 {
+		t.Errorf("copy: mode %o, want 0600", got)
+	}
+}

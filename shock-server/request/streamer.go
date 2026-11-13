@@ -64,12 +64,9 @@ func (s *Streamer) Stream(streamRaw bool) (err error) {
 		}
 		s.W.Header().Set("Content-Disposition", fileName)
 	}
-	// set headers
+	// set headers (CORS headers are set for every request by SetCORSHeaders)
 	s.W.Header().Set("Content-Type", s.ContentType)
 	s.W.Header().Set("Connection", "close")
-	s.W.Header().Set("Access-Control-Allow-Headers", "Authorization")
-	s.W.Header().Set("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
-	s.W.Header().Set("Access-Control-Allow-Origin", "*")
 	if (s.Size > 0) && (s.Filter == nil) && (s.Compression == "") {
 		s.W.Header().Set("Content-Length", fmt.Sprint(s.Size))
 	}
@@ -116,13 +113,10 @@ func (s *Streamer) Stream(streamRaw bool) (err error) {
 }
 
 func (m *MultiStreamer) MultiStream() (err error) {
-	// set headers
+	// set headers (CORS headers are set for every request by SetCORSHeaders)
 	fileName := fmt.Sprintf(" attachment; filename=%s", m.Filename)
 	m.W.Header().Set("Content-Type", m.ContentType)
 	m.W.Header().Set("Connection", "close")
-	m.W.Header().Set("Access-Control-Allow-Headers", "Authorization")
-	m.W.Header().Set("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
-	m.W.Header().Set("Access-Control-Allow-Origin", "*")
 	m.W.Header().Set("Content-Disposition", fileName)
 
 	// pipe each SectionReader into one stream

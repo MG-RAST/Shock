@@ -542,13 +542,13 @@ func (node *Node) Save() (err error) {
 	}
 	bsonPath := fmt.Sprintf("%s/%s.bson", node.Path(), node.Id)
 	os.Remove(bsonPath)
-	if err = ioutil.WriteFile(bsonPath, nbson, 0644); err != nil {
+	if err = ioutil.WriteFile(bsonPath, nbson, 0600); err != nil {
 		// dir path may be missing, recreate and try again
 		if err = node.Mkdir(); err != nil {
 			err = fmt.Errorf("(node.Mkdir) %s", err.Error())
 			return
 		}
-		if err = ioutil.WriteFile(bsonPath, nbson, 0644); err != nil {
+		if err = ioutil.WriteFile(bsonPath, nbson, 0600); err != nil {
 			err = fmt.Errorf("(ioutil.WriteFile) %s", err.Error())
 			return
 		}

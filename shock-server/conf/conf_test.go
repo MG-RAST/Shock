@@ -415,3 +415,121 @@ func TestMongoHostsForDisplay(t *testing.T) {
 		assert.Equal(t, want, conf.MongoHostsForDisplay(), in)
 	}
 }
+
+// resetConfig restores the registered defaults after a test loaded a config file.
+func resetConfig(t *testing.T) {
+	t.Cleanup(func() {
+		originalArgs := os.Args
+		os.Args = []string{"shock-server"}
+		conf.GetConfiguration(conf.NewINI())
+		os.Args = originalArgs
+		conf.AdminUsers = nil
+	})
+}
+
+// TestDeployExampleConfig loads test/shock-server-deploy-example.conf and
+// checks the effective values.
+func TestDeployExampleConfig(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	resetConfig(t)
+
+	c, err := conf.ReadINI("../../test/shock-server-deploy-example.conf")
+	if !assert.NoError(t, err) {
+		return
+	}
+	_, err = conf.GetConfiguration(c)
+	if !assert.NoError(t, err) {
+		return
+	}
+	conf.AdminUsers = nil
+	if !assert.NoError(t, conf.ParseConfiguration()) {
+		return
+	}
+
+	assert.Equal(t, "127.0.0.1", conf.API_IP)
+	assert.Equal(t, 7445, conf.API_PORT)
+	assert.Equal(t, "", conf.CORS_ORIGINS)
+	assert.False(t, conf.ANON_READ)
+	assert.False(t, conf.ANON_WRITE)
+	assert.False(t, conf.ANON_DELETE)
+	assert.False(t, conf.AUTH_BASIC)
+	assert.True(t, conf.AUTH_BVBRC)
+	assert.Equal(t, "/qdrant/shock/conf/service-tokens", conf.AUTH_SERVICE_TOKENS_FILE)
+	assert.Equal(t, []string{"awilke@bvbrc"}, conf.AdminUsers)
+	assert.Equal(t, "/qdrant/shock/site", conf.PATH_SITE)
+	assert.Equal(t, "/qdrant/shock/data", conf.PATH_DATA)
+	assert.Equal(t, "/qdrant/shock/logs", conf.PATH_LOGS)
+	assert.Equal(t, "/proc/shock-no-import", conf.PATH_LOCAL)
+	assert.Equal(t, "/qdrant/shock/shock-server.pid", conf.PATH_PIDFILE)
+	assert.Equal(t, "", conf.PATH_CACHE)
+	assert.Equal(t, "32", conf.GOMAXPROCS)
+	assert.Equal(t, "file", conf.LOG_OUTPUT)
+	assert.Equal(t, "127.0.0.1:27017", conf.MONGODB_HOSTS)
+	assert.False(t, conf.UPLOAD_URL)
+	assert.False(t, conf.UPLOAD_FTP)
+	assert.False(t, conf.DOWNLOAD_POST)
+	assert.False(t, conf.DEBUG_PPROF)
+	assert.False(t, conf.SSL)
+}
+
+// TestHardeningDefaults checks the defaults of options that enable optional
+// network features.
+func TestHardeningDefaults(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	resetConfig(t)
+
+	conf.UPLOAD_URL, conf.DOWNLOAD_POST, conf.DEBUG_PPROF, conf.CORS_ORIGINS = true, true, true, "x"
+	_, err := conf.GetConfiguration(conf.NewINI())
+	assert.NoError(t, err)
+	assert.False(t, conf.UPLOAD_URL)
+	assert.False(t, conf.DOWNLOAD_POST)
+	assert.False(t, conf.DEBUG_PPROF)
+	assert.Equal(t, "", conf.CORS_ORIGINS)
+}
+
+// TestUnknownConfigKeys checks that unknown sections and keys are rejected
+// with an error naming them, and that [DEFAULT] and [Node-Indices] keys are
+// accepted.
+func TestUnknownConfigKeys(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	resetConfig(t)
+
+	load := func(content string) error {
+		path := filepath.Join(t.TempDir(), "shock-server.conf")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := conf.ReadINI(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conf.GetConfiguration(c)
+		return err
+	}
+
+	err := load("[Anonymous]\nread=false\nwirte=true\n")
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "unknown config key [Anonymous] wirte")
+	}
+
+	err = load("[Adress]\napi-port=1\n[Address]\napi-ip=127.0.0.1\n")
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "unknown config section [Adress]")
+	}
+
+	err = load("[Uploads]\nURL=true\n[Debug]\npprof=false\n[Auth]\nbvbrc_=true\n")
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "unknown config key [Uploads] URL")
+		assert.Contains(t, err.Error(), "unknown config key [Auth] bvbrc_")
+		assert.NotContains(t, err.Error(), "pprof")
+	}
+
+	// a key before the first section header belongs to [DEFAULT]
+	assert.NoError(t, load("dir=/x\n[DEFAULT]\nhost=h\n[Node-Indices]\nname=unique:true\n[Paths]\ndata=%(dir)s/data\n"))
+}

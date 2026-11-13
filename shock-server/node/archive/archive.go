@@ -9,12 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/file"
 )
@@ -62,15 +62,10 @@ func IsValidCompress(a string) bool {
 }
 
 func FilesFromArchive(format string, filePath string) (fileList []file.FormFile, unpackDir string, err error) {
-	// Create a temporary directory for unpacking
-	// Use os.TempDir() which is more reliable in test environments
-	tempDir := os.TempDir()
-	unpackDir = filepath.Join(tempDir, fmt.Sprintf("shock-temp-%d%d", rand.Int(), rand.Int()))
-
-	if merr := os.MkdirAll(unpackDir, 0777); merr != nil {
-		// Return the error instead of logging it to avoid nil pointer dereference
-		// when logger is not initialized in test environment
-		return nil, unpackDir, fmt.Errorf("failed to create unpack directory: %w", merr)
+	// unpack into a fresh 0700 directory under PATH_DATA/temp; the caller removes it
+	unpackDir, err = os.MkdirTemp(filepath.Join(conf.PATH_DATA, "temp"), "unpack-")
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to create unpack directory: %w", err)
 	}
 
 	// magic to unpack archive
@@ -86,6 +81,22 @@ func FilesFromArchive(format string, filePath string) (fileList []file.FormFile,
 		return nil, unpackDir, errors.New("invalid archive format. must be one of: " + ArchiveList)
 	}
 	return
+}
+
+// entryPath returns the extraction path of the archive entry name inside
+// unpackDir. Names that are absolute or escape unpackDir are an error.
+// Only regular files and directories are ever created under unpackDir, so no
+// path component below it can be a link.
+func entryPath(unpackDir string, name string) (string, error) {
+	osName := filepath.FromSlash(name)
+	if !filepath.IsLocal(osName) {
+		return "", fmt.Errorf("invalid archive entry name: %q", name)
+	}
+	path := filepath.Join(unpackDir, osName)
+	if path != unpackDir && !strings.HasPrefix(path, unpackDir+string(os.PathSeparator)) {
+		return "", fmt.Errorf("invalid archive entry name: %q", name)
+	}
+	return path, nil
 }
 
 func unTar(filePath string, unpackDir string, compression string) (fileList []file.FormFile, err error) {
@@ -114,7 +125,10 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 		}
 
 		// set names
-		path := filepath.Join(unpackDir, header.Name)
+		path, perr := entryPath(unpackDir, header.Name)
+		if perr != nil {
+			return nil, perr
+		}
 		baseName := filepath.Base(header.Name)
 		// skip hidden
 		if strings.HasPrefix(baseName, ".") {
@@ -127,7 +141,7 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 		case tar.TypeReg:
 			// open output file
 			var writer *os.File
-			if writer, err = os.Create(path); err != nil {
+			if writer, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600); err != nil {
 				return
 			}
 			// get md5
@@ -145,7 +159,7 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 			fileList = append(fileList, ffile)
 		case tar.TypeDir:
 			// handle directory
-			if merr := os.MkdirAll(path, 0777); merr != nil {
+			if merr := os.MkdirAll(path, 0700); merr != nil {
 				// Just continue if directory creation fails, don't use logger
 				// to avoid nil pointer dereference in test environment
 			}
@@ -161,11 +175,22 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 	if err != nil {
 		return
 	}
+	defer zipReader.Close()
+
+	// reject the archive before extracting anything if any entry name is invalid
+	for _, zf := range zipReader.File {
+		if _, perr := entryPath(unpackDir, zf.Name); perr != nil {
+			return nil, perr
+		}
+	}
 
 	// extract archive
 	for _, zf := range zipReader.File {
 		// set names
-		path := filepath.Join(unpackDir, zf.Name)
+		path, perr := entryPath(unpackDir, zf.Name)
+		if perr != nil {
+			return nil, perr
+		}
 		baseName := filepath.Base(zf.Name)
 		// skip hidden
 		if strings.HasPrefix(baseName, ".") {
@@ -174,13 +199,13 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 
 		if zf.FileInfo().IsDir() {
 			// handle directory
-			if merr := os.MkdirAll(path, 0777); merr != nil {
+			if merr := os.MkdirAll(path, 0700); merr != nil {
 				// Just continue if directory creation fails, don't use logger
 				// to avoid nil pointer dereference in test environment
 			}
 		} else {
 			// open output file
-			writer, werr := os.Create(path)
+			writer, werr := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 			if werr != nil {
 				return nil, werr
 			}

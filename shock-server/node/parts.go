@@ -28,7 +28,7 @@ func (node *Node) initParts(partsCount string, compressionFormat string) (err er
 	if partsCount != "unknown" && cerr != nil {
 		return cerr
 	}
-	if err = os.MkdirAll(fmt.Sprintf("%s/parts", node.Path()), 0777); err != nil {
+	if err = os.MkdirAll(fmt.Sprintf("%s/parts", node.Path()), 0700); err != nil {
 		return err
 	}
 
