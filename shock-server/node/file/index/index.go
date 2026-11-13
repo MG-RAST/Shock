@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	// u "github.com/MG-RAST/Shock/shock-server/node"
+
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 )
 
@@ -67,7 +69,10 @@ func (i *Idx) GetLength() int64 {
 func (i *Idx) Part(part string, idxFilePath string, idxLength int64) (pos int64, length int64, err error) {
 	// this function is for returning a single pos and length for a given range
 	// used for non-subset indices where the records are contiguous for the data file
+
 	f, err := os.Open(idxFilePath)
+	// f, err := a.GetFileHandle(idxFilePath)
+
 	if err != nil {
 		err = errors.New(e.IndexNoFile)
 		return
@@ -119,7 +124,9 @@ func (i *Idx) Part(part string, idxFilePath string, idxLength int64) (pos int64,
 func (i *Idx) Range(part string, idxFilePath string, idxLength int64) (recs [][]int64, err error) {
 	// this function is for returning an array of [pos, length] for a given range
 	// used for subset indices where the records are not contiguous for the data file
+
 	f, err := os.Open(idxFilePath)
+	// f, err := a.GetFileHandle(idxFilePath)
 	if err != nil {
 		err = errors.New(e.IndexNoFile)
 		return

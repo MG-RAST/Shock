@@ -1,12 +1,16 @@
 package node
 
 import (
+	"archive/zip"
 	"errors"
 	"fmt"
 	"io"
+	"io/ioutil"
+	"log"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"time"
@@ -105,6 +109,59 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 		data = n.GetRestore()
 		// this shoudl return true/false
 		return responder.RespondWithData(ctx, data)
+	}
+
+	if _, ok := query["export"]; ok {
+
+		w := ctx.HttpResponseWriter()
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s.zip\"", n.Id))
+
+		nodeFilePath := n.FilePath()
+		absNodeDir := path.Dir(nodeFilePath)
+
+		zipWriter := zip.NewWriter(w)
+
+		err = filepath.Walk(absNodeDir, func(pathToFile string, info os.FileInfo, err error) error {
+			if info.IsDir() {
+				log.Printf("Skipping directory %s", pathToFile)
+			} else {
+
+				relativePath, _ := filepath.Rel(absNodeDir, pathToFile)
+				log.Printf("Adding file: %s\t%s\n", path.Base(relativePath), relativePath)
+
+				// Read file and write to response
+				dat, err := ioutil.ReadFile(pathToFile)
+				if err != nil {
+					fmt.Println(err)
+				}
+
+				// Add file to the archive.
+				f, err := zipWriter.Create(relativePath)
+				if err != nil {
+					fmt.Println(err)
+				}
+				_, err = f.Write(dat)
+				if err != nil {
+					log.Println(err)
+				}
+
+				// copy the file contents to the zip Writer
+				// _, err = io.Copy(cf, f)
+				// if err != nil {
+				// 	log.Fatal(err)
+				// }
+
+			}
+			return nil
+		})
+
+		// close the zip Writer to flush the contents to the ResponseWriter
+		err = zipWriter.Close()
+		if err != nil {
+			log.Fatal(err)
+		}
+		return nil
 	}
 
 	if _, ok := query["download_idx"]; ok {
@@ -505,6 +562,10 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 				} else {
 					idx := index.New()
 					fullRange := "1-" + strconv.FormatInt(n.Subset.Index.TotalUnits, 10)
+					f, err := node.GetFileHandle(n.Path() + "/" + n.Id + ".subset.idx")
+					if err == nil {
+						f.Close()
+					}
 					recSlice, err := idx.Range(fullRange, n.Path()+"/"+n.Id+".subset.idx", n.Subset.Index.TotalUnits)
 					if err != nil {
 						err_msg := "err@node_Read: (idx.Range) id=" + id + ": " + err.Error()

@@ -4,11 +4,13 @@ import (
 	"errors"
 	"io/ioutil"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
-	mgo "gopkg.in/mgo.v2"
+	"github.com/MG-RAST/Shock/shock-server/logger"
+	"gopkg.in/mgo.v2"
 	"gopkg.in/mgo.v2/bson"
 )
 
@@ -152,6 +154,24 @@ func Load(id string) (n *Node, err error) {
 		return
 	}
 	n.DBInit()
+
+	// Causing errors downstream when path is absolute and not relative to DATA directory as defined in config
+	if n.File.Path != "" {
+		logger.Errorf("(Node.Load) filepath already set %s", n.File.Path)
+
+		// get first six characters to create path elements aa/bb/cc/nodeID
+		re := regexp.MustCompile(`(\w{2}\/\w{2}\/\w{2}\/[\w-]{36}\/.{36}\.data)$`)
+		match := re.FindAllString(n.File.Path, 1)
+		if match == nil {
+			logger.Errorf("(Node.Load) Error matching file path %s", n.File.Path)
+		} else {
+			n.File.Path = filepath.Join(conf.PATH_DATA, match[0])
+			logger.Errorf("(Node.Load) Set path to %s ", n.File.Path)
+
+		}
+
+	}
+
 	return
 }
 

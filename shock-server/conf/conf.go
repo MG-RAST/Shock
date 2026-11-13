@@ -78,7 +78,7 @@ var LocationsMap map[string]*LocationConfig
 var TypesMap map[string]*TypeConfig
 
 // TransitMap Map of UUIDs that are currently handled by FMOpen download
-var TransitMap map[string]struct{} //bool
+var TransitMap map[string]bool //bool
 
 // Config contains an array of Location objects
 type Config struct {
@@ -186,6 +186,7 @@ var (
 
 	// change behavior of system from cache to backend store
 	//IS_CACHE   bool   //
+	HOST_MODE         string // master or cache -> if cache import data from shock locations into cache dir; default cache
 	PATH_CACHE        string //   path to cache directory, default is PATH_DATA
 	MIN_REPLICA_COUNT int    // minimum number of Locations required before enabling delete of local file in DATA_PATH
 	CACHE_TTL         int    // time in hours for cache items to be retained
@@ -291,7 +292,7 @@ func Initialize() (err error) {
 	}
 	fmt.Printf("read %s\n", typesPath)
 
-	TransitMap = make(map[string]struct{}) //bool)
+	TransitMap = make(map[string]bool) //bool)
 
 	err = nil
 
@@ -433,6 +434,7 @@ func getConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	c_store.AddString(&PATH_PIDFILE, "", "Paths", "pidfile", "", "")
 
 	// cache
+	c_store.AddString(&HOST_MODE, "master", "Cache", "host_mode", "", "Run shock as master or cache, default is master, if this is set to cache the system will function as a cache and imports remote data into the specified cache directory")
 	c_store.AddString(&PATH_CACHE, "", "Cache", "cache_path", "", "cache directory path, default is nil, if this is set the system will function as a cache")
 	c_store.AddInt(&CACHE_TTL, 24.0, "Cache", "cache_ttl", "", "ttl in hours for cache items")
 

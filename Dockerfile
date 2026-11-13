@@ -17,6 +17,7 @@ WORKDIR /go/bin
 COPY . /go/src/github.com/MG-RAST/Shock
 
 RUN mkdir -p /var/log/shock /usr/local/shock/data ${DIR}
+RUN mkdir -p  /etc/shock.d/ && touch /etc/shock.d/shock-server.conf
 
 # set version
 #RUN cd ${DIR} && \

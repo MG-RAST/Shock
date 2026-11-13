@@ -84,49 +84,120 @@ func SortByteArray(b []byte) []byte {
 //  Open file on list of remote stores
 
 // FMOpen drop in replacement for os.Open that attempts to download files from locations stored in MongoDB
-func FMOpen(filepath string) (f *os.File, err error) {
+
+func GetFileHandle(filepath string) (f *os.File, err error) {
 
 	// Function name - shorthand
-	fn := "FMOpen"
+	fn := "GetFileHandle"
 
-	// try to read file from disk
-	f, err = os.Open(filepath) // this will also open a sym link from the cache location
+	// Check if node is in transit
+	// if in transit wait until not in transit and open and return file handle
+	// else check if file is there
+	// if file is there return file handle
+	// else set in transit and retrieve file
+	// remove transit lock and open and return file handle
 
-	if err == nil {
+	// extract UUID from path(should be path2UUID function really)
+	// extended functionally compared to FMOpen, open indices as well
+	// determine node ID based on path
+	// ${node_dir}/${subset_or_data_file}/idx/${index_file}
+
+	// get node id from path: 6090b071-424a-465b-8443-fc1d881a8082
+	re := regexp.MustCompile(`(\w{8}-\w{4}-\w{4}-\w{4}-\w{12})`)
+	match := re.FindAllString(filepath, -1)
+
+	if match == nil {
+		log.Fatalln("(%s) Can not devine node id from path: %s", fn, filepath)
+	}
+
+	uuid := match[0]
+	nodeInstance, lerr := Load(uuid)
+
+	if lerr != nil {
+		logger.Errorf("(%s) Error initializing node for %s : %v", fn, uuid, lerr)
 		return
 	}
+
+	logger.Errorf("(%s) Trying to open file for %s (%s) [logger]", fn, uuid, filepath)
+	// 1. Check if node is in transit , if not return
+
+	// try to read file from disk
+
+	f, err = os.Open(filepath) // this will also open a sym link from the cache location
+
+	// if file is present check if in transit - wait till transit done and return
+	// else set in transit and retrieve file from location
+	if err == nil {
+		logger.Errorf("(%s) No error opening file %s [logger]", fn, uuid)
+		if !nodeInstance.CheckTransit() {
+
+			logger.Errorf("(%s) File for %s present and not in transit [logger]", fn, uuid)
+			return f, err
+		} else {
+			logger.Errorf("(%s) File in transit - check in transit loop  %s  [logger]", fn, uuid)
+			for true {
+
+				if !nodeInstance.CheckTransit() {
+					logger.Errorf("(%s) Checking transit [1]: %s not in transit any more [logger]", fn, uuid)
+					f, err = os.Open(filepath)
+
+					// check if we encounter an error
+					if err != nil {
+						err = fmt.Errorf("(FMOpen) error opening file %s, after transit done: %s [logger]", filepath, err.Error())
+						return
+					} else {
+						return
+					}
+				}
+
+				logger.Errorf("(%s) Checking transit [1]: sleep for 10s (%s) [logger]", fn, uuid)
+				time.Sleep(10 * time.Second)
+			}
+		}
+	} else {
+		// file not found or not in transit
+		logger.Errorf("(%s) Error opening file %s: %v [logger]", fn, uuid, err)
+
+		if nodeInstance.SetInTransit() {
+			logger.Errorf("(%s) File for  %s  not found and not in transit - setting in transit [logger]", fn, uuid)
+			defer nodeInstance.UnSetInTransitLocked() // this is locked internally
+
+		} else {
+
+			logger.Errorf("(%s) File for  %s  already in transit - someone was faster [logger]", fn, uuid)
+
+			for true {
+
+				if !nodeInstance.CheckTransit() {
+					logger.Errorf("(%s) Checking transit [2]: %s not in transit any more [logger]", fn, uuid)
+					f, err = os.Open(filepath)
+
+					// check if we encounter an error
+					if err != nil {
+						err = fmt.Errorf("(FMOpen) error opening file %s, after transit done: %s [logger]", filepath, err.Error())
+						return
+					} else {
+						return
+					}
+				}
+
+				logger.Errorf("(%s) Checking transit [2]: sleep for 10s (%s) [logger]", fn, uuid)
+				time.Sleep(10 * time.Second)
+			}
+
+		}
+
+	}
+
+	// get file from location
+	logger.Errorf("(%s) Retrieve %s from external source [logger]", fn, uuid)
 
 	log.Printf("(%s) No file in %s [log]", fn, filepath)
 	logger.Errorf("(%s) No file in %s [logger]", fn, filepath)
 
-	// extract UUID from path(should be path2UUID function really)
-	ext := path.Ext(filepath)                     // identify extension
-	filename := strings.TrimSuffix(filepath, ext) // find filename
-	uuid := path.Base(filename)                   // implement basename cmd
-
 	// update cache LRU info
 	logger.Errorf("(%s) Updating cache for %s [logger]", fn, uuid)
 	cache.Touch(uuid)
-
-	var nodeInstance, _ = Load(uuid)
-
-	// lock access to map
-	logger.Errorf("(%s) Locking access map %s [logger]", fn, uuid)
-	for true {
-		TransitMapMutex.Lock()
-		if !nodeInstance.CheckTransit() {
-			logger.Errorf("(%s) Checking transit: %s not in transit", fn, uuid)
-			break
-		}
-		TransitMapMutex.Unlock()
-		logger.Errorf("(%s) Checking transit: sleep for 1s (%s)", fn, uuid)
-		time.Sleep(1 * time.Second)
-	}
-	nodeInstance.SetInTransit()
-	TransitMapMutex.Unlock()
-	logger.Errorf("(%s) Unlocking access map for %s [logger]", fn, uuid)
-	logger.Errorf("(%s) Checking transit [%s]: %v [logger]", fn, uuid, nodeInstance.CheckTransit)
-	defer nodeInstance.UnSetInTransitLocked() // this is locked internally
 
 	// create the directory infrastructure for node and index
 	err = nodeInstance.Mkdir()
@@ -160,7 +231,7 @@ LocationLoop:
 			switch locationConfig.Type {
 			case "S3":
 				// err, md5sum = S3Download(uuid, nodeInstance, locationConfig)
-				logger.Errorf("(%) Starting S3Import for %s [%v]", fn, uuid, begin)
+				logger.Errorf("(%s) Starting S3Import for %s [%v] [logger]", fn, uuid, begin)
 				err, md5sum = S3Import(uuid, nodeInstance, locationConfig, filepath)
 
 			case "Azure":
@@ -168,8 +239,236 @@ LocationLoop:
 
 			case "Shock":
 				// this should be expanded to handle Shock servers sharing the same Mongo instance
-				logger.Errorf("(%s) Starting ShockDownload for %s [%v]", fn, uuid, begin)
-				err, md5sum = ShockDownload(uuid, nodeInstance, locationConfig)
+				logger.Errorf("(%s) Starting ShockDownload for %s [%v] [logger]", fn, uuid, begin)
+				// err, md5sum = ShockDownload(uuid, nodeInstance, locationConfig)
+				err, md5sum = ShockImport(uuid, nodeInstance, locationConfig)
+
+			// case "IRods"
+			// 	err, md5sum = IRodsDownload(uuid, nodeInstance, locationConfig)
+
+			case "Daos":
+				// this should call a DAOS downloader
+				err, md5sum = DaosDownload(uuid, nodeInstance)
+
+			default:
+				err = fmt.Errorf("(FMOpen) Location type %s not supported", locationConfig.Type)
+				logger.Errorf("(FMOpen) Location type %s not supported", locationConfig.Type)
+				err = nil
+				continue
+			}
+
+			// catch broken download
+			if err != nil {
+				err = fmt.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
+				logger.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
+				err = nil
+				continue
+			}
+
+			nodeMd5, ok := nodeInstance.File.Checksum["md5"]
+			if !ok { // if the node has no MD5 we cannot compare and no download will work, needs to be fixed
+				err = fmt.Errorf("(FMOpen) node %s has no MD5", nodeInstance.Id)
+				logger.Errorf("%s", err.Error())
+				return
+			}
+
+			if md5sum != "" {
+				if md5sum != nodeMd5 {
+					logger.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
+					continue LocationLoop
+				}
+			} else {
+				log.Printf("Missing md5sum, continue without verification\n")
+			}
+
+			success = true
+			duration := time.Now().Sub(begin)
+			logger.Infof("(FMOpen) %s downloaded, UUID: %s, duration: %d, size:%d", locationConfig.Type, uuid, int(duration.Seconds()), int(nodeInstance.File.Size))
+			// exit the loop
+			break LocationLoop
+		}
+
+	} // of for location loop
+
+	// error report in case of failure
+	if !success {
+
+		loclist := ""
+		for _, loc := range nodeInstance.Locations {
+			loclist += loc.ID + ","
+		}
+
+		err = fmt.Errorf("(FMOpen) Object (%s) not found in any location [%s]", uuid, loclist)
+
+		if err != nil {
+			// debug output
+			err = fmt.Errorf("(FMOpen) returned: %s", err.Error())
+			return
+		}
+	}
+
+	// notify the Cache of the new local file
+	cache.Add(uuid, nodeInstance.File.Size)
+
+	// create file handle for newly downloaded file on local disk
+	// we use the symlink we have created here
+	f, err = os.Open(filepath)
+
+	// check if we encounter an error
+	if err != nil {
+		err = fmt.Errorf("(FMOpen) error opening file %s, after download d: %s", filepath, err.Error())
+		return
+	}
+
+	return
+}
+
+func FMOpen(filepath string) (f *os.File, err error) {
+
+	// Function name - shorthand
+	fn := "FMOpen"
+
+	// Check if node is in transit
+	// if in transit wait until not in transit and open and return file handle
+	// else check if file is there
+	// if file is there return file handle
+	// else set in transit and retrieve file
+	// remove transit lock and open and return file handle
+
+	// extract UUID from path(should be path2UUID function really)
+	ext := path.Ext(filepath)                     // identify extension
+	filename := strings.TrimSuffix(filepath, ext) // find filename
+	uuid := path.Base(filename)                   // implement basename cmd
+	nodeInstance, lerr := Load(uuid)
+
+	if lerr != nil {
+		logger.Errorf("(%s) Error initializing node for %s : %v", fn, uuid, lerr)
+	}
+
+	logger.Errorf("(%s) Trying to open file for %s (%s) [logger]", fn, uuid, filepath)
+	// 1. Check if node is in transit , if not return
+
+	// try to read file from disk
+
+	f, err = os.Open(filepath) // this will also open a sym link from the cache location
+
+	// if file is present check if in transit - wait till transit done and return
+	// else set in transit and retrieve file from location
+	if err == nil {
+		logger.Errorf("(%s) No error opening file %s [logger]", fn, uuid)
+		if !nodeInstance.CheckTransit() {
+
+			logger.Errorf("(%s) File for %s present and not in transit [logger]", fn, uuid)
+			return f, err
+		} else {
+			logger.Errorf("(%s) File in transit - check in transit loop  %s  [logger]", fn, uuid)
+			for true {
+
+				if !nodeInstance.CheckTransit() {
+					logger.Errorf("(%s) Checking transit [1]: %s not in transit any more [logger]", fn, uuid)
+					f, err = os.Open(filepath)
+
+					// check if we encounter an error
+					if err != nil {
+						err = fmt.Errorf("(FMOpen) error opening file %s, after transit done: %s [logger]", filepath, err.Error())
+						return
+					} else {
+						return
+					}
+				}
+
+				logger.Errorf("(%s) Checking transit [1]: sleep for 10s (%s) [logger]", fn, uuid)
+				time.Sleep(10 * time.Second)
+			}
+		}
+	} else {
+		// file not found or not in transit
+		logger.Errorf("(%s) Error opening file %s: %v [logger]", fn, uuid, err)
+
+		if nodeInstance.SetInTransit() {
+			logger.Errorf("(%s) File for  %s  not found and not in transit - setting in transit [logger]", fn, uuid)
+			defer nodeInstance.UnSetInTransitLocked() // this is locked internally
+
+		} else {
+
+			logger.Errorf("(%s) File for  %s  already in transit - someone was faster [logger]", fn, uuid)
+
+			for true {
+
+				if !nodeInstance.CheckTransit() {
+					logger.Errorf("(%s) Checking transit [2]: %s not in transit any more [logger]", fn, uuid)
+					f, err = os.Open(filepath)
+
+					// check if we encounter an error
+					if err != nil {
+						err = fmt.Errorf("(FMOpen) error opening file %s, after transit done: %s [logger]", filepath, err.Error())
+						return
+					} else {
+						return
+					}
+				}
+
+				logger.Errorf("(%s) Checking transit [2]: sleep for 10s (%s) [logger]", fn, uuid)
+				time.Sleep(10 * time.Second)
+			}
+
+		}
+
+	}
+
+	// get file from location
+	logger.Errorf("(%s) Retrieve %s from external source [logger]", fn, uuid)
+
+	log.Printf("(%s) No file in %s [log]", fn, filepath)
+	logger.Errorf("(%s) No file in %s [logger]", fn, filepath)
+
+	// update cache LRU info
+	logger.Errorf("(%s) Updating cache for %s [logger]", fn, uuid)
+	cache.Touch(uuid)
+
+	// create the directory infrastructure for node and index
+	err = nodeInstance.Mkdir()
+	if err != nil {
+		logger.Errorf("(%s) Can not create directory for %s", fn, uuid)
+		return
+	}
+
+	success := false
+
+	log.Printf("(FMOpen) No file for %s , checking locations [log]", uuid)
+	logger.Errorf("(FMOpen) No file for %s , checking locations [logger]", uuid)
+
+LocationLoop:
+	for _, location := range nodeInstance.Locations {
+
+		log.Printf("(FMOpen) [%s] Checking for location %s [log]\n", uuid, location.ID)
+		logger.Errorf("(%s) [%s] Checking for location %s [logger]\n", fn, uuid, location.ID)
+		locationConfig, ok := conf.LocationsMap[location.ID]
+		if !ok {
+			err = fmt.Errorf("(%s) [%s] location unknown %s", fn, uuid, location.ID)
+			logger.Errorf("(%s) %v [logger]", fn, err)
+			// return
+		} else {
+
+			var md5sum string
+			begin := time.Now()
+
+			// below are the location types that will allow streaming download, there are also batch
+			// download location types that are handled by external scripts
+			switch locationConfig.Type {
+			case "S3":
+				// err, md5sum = S3Download(uuid, nodeInstance, locationConfig)
+				logger.Errorf("(%s) Starting S3Import for %s [%v] [logger]", fn, uuid, begin)
+				err, md5sum = S3Import(uuid, nodeInstance, locationConfig, filepath)
+
+			case "Azure":
+				err, md5sum = AzureDownload(uuid, nodeInstance, locationConfig)
+
+			case "Shock":
+				// this should be expanded to handle Shock servers sharing the same Mongo instance
+				logger.Errorf("(%s) Starting ShockDownload for %s [%v] [logger]", fn, uuid, begin)
+				// err, md5sum = ShockDownload(uuid, nodeInstance, locationConfig)
+				err, md5sum = ShockImport(uuid, nodeInstance, locationConfig)
 
 			// case "IRods"
 			// 	err, md5sum = IRodsDownload(uuid, nodeInstance, locationConfig)
@@ -851,7 +1150,7 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(ShockDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		log.Fatalf("(%s)  cannot create temporary file: %s [Err: %s]", fn, uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -911,7 +1210,7 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	// Writer the body to file
 	_, err = io.Copy(dst, resp.Body)
 	if err != nil {
-		log.Fatalf("(ShockDownload) Unable to download item %q for %s, %v", itemkey, uuid, err)
+		log.Fatalf("(%s) Unable to download item %q for %s, %v", fn, itemkey, uuid, err)
 		return
 	}
 
@@ -920,7 +1219,7 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	log.Printf("(%s) moving file in place [%s]", fn, tmpfile.Name)
 	err = handleDataFile(tmpfile.Name(), uuid, "ShockDownload")
 	if err != nil {
-		logger.Debug(3, "(ShockDownload) error moving directory structure and symkink into place for : %s [Err: %s]", uuid, err.Error())
+		logger.Debug(3, "(%s) error moving directory structure and symkink into place for : %s [Err: %s]", fn, uuid, err.Error())
 		return
 	}
 	// end of SHOCK specific part
@@ -933,7 +1232,7 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(ShockDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		log.Fatalf("(%s) cannot create temporary file: %s [Err: %s]", fn, uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -957,17 +1256,161 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	// Writer the body to file
 	_, err = io.Copy(tmpfile, resp.Body)
 	if err != nil {
-		logger.Debug(1, "(ShockDownload) Unable to download item %q for %s, %v", indexfile, indexfile, err)
+		logger.Debug(1, "(%s) Unable to download item %q for %s, %v", fn, indexfile, indexfile, err)
 		return
 	}
 	// unzip the index file
 	err = handleIdxZipFile(tmpfile, uuid, "ShockDownload")
 	if err != nil {
-		logger.Debug(3, "(ShockDownload) error moving index directory structures and symkink into place for : %s [Err: %s]", uuid, err.Error())
+		logger.Debug(3, "(%s) error moving index directory structures and symkink into place for : %s [Err: %s]", fn, uuid, err.Error())
 		return
 	}
 
 	return
+}
+
+// ShockDownload download a file from a Shock server
+func ShockImport(uuid string, nodeInstance *Node, location *conf.LocationConfig) (err error, md5sum string) {
+
+	// Shorthand for print statements
+	fn := "ShockImport"
+
+	if uuid == "" || nodeInstance == nil {
+		logger.Errorf("(%s) FATAL: Missing uuid or node refenerence", fn)
+		log.Fatalf("(%s) Missing uuid or node refenerence", fn)
+	}
+
+	// temporary dest for zip file
+	tmpNodeFile, err := ioutil.TempFile(conf.PATH_CACHE, "")
+	if err != nil {
+		log.Fatalf("(%s) cannot create temporary file: %s [Err: %s]", fn, uuid, err.Error())
+		return
+	}
+	defer tmpNodeFile.Close()
+	defer os.Remove(tmpNodeFile.Name())
+
+	// a transport helps with proxies, TLS configuration, keep-alives, compression, and other settings
+	transport := &http.Transport{
+		MaxIdleConns:       10,
+		IdleConnTimeout:    30 * time.Second,
+		DisableCompression: false,
+	}
+	client := &http.Client{Transport: transport}
+
+	// we expect the form "authorization: mgrast 12345678A123456789012345" the auth has to make sense for the remote Shock instance
+	authkey := fmt.Sprintf("%s", location.AuthKey)
+
+	url := fmt.Sprintf("%s/%s?export", location.URL, uuid)
+
+	// create a request to enable adding auth to header
+	request, err := http.NewRequest("GET", url, nil)
+	request.Header.Add("authorization", authkey)
+
+	log.Printf("(%s) Request %s", fn, url)
+	resp, err := client.Do(request)
+
+	if err != nil {
+		logger.Errorf("(%s) Request error for %s: %v", fn, uuid, err)
+		return
+	}
+	defer resp.Body.Close()
+
+	// Check server response
+	if resp.StatusCode != http.StatusOK {
+		err = fmt.Errorf("(%s) bad status for %s: %s", fn, uuid, resp.Status)
+		return
+	} else {
+		// log.Printf("(%s) Request status (%s): %v", fn, uuid, resp.Status)
+		// logger.Errorf("(%s) Request status (%s): %v", fn, uuid, resp.Status)
+	}
+
+	// Writer the body to temp file
+	_, err = io.Copy(tmpNodeFile, resp.Body)
+	if err != nil {
+		logger.Errorf("(%s) Unable to download archive for %s, %v", fn, uuid, err)
+		log.Fatalf("(%s) Unable to download archive for %s, %v", fn, uuid, err)
+		return
+	}
+
+	// Open a zip archive for reading.
+	zipReader, err := zip.OpenReader(tmpNodeFile.Name())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer zipReader.Close()
+
+	// Create dir path
+	re := regexp.MustCompile(`^(?P<1>\w{2})(?P<2>\w{2})(\w{2})\w{2}`)
+	match := re.FindAll([]byte(uuid), -1)
+	relNodeDir := filepath.Join(string(match[0][0:2]), string(match[0][2:4]), string(match[0][4:6]), uuid)
+	dataNodeDir := filepath.Join(conf.PATH_DATA, relNodeDir)
+	cacheNodeDir := filepath.Join(conf.PATH_CACHE, relNodeDir)
+
+	err = os.MkdirAll(filepath.Join(dataNodeDir, "idx"), 0775)
+	err = os.MkdirAll(filepath.Join(cacheNodeDir, "idx"), 0775)
+
+	// Iterate through the files in the archive,
+	// printing some of their contents.
+	md5 := ""
+	log.Printf("(%s) Host mode: %v", fn, conf.HOST_MODE)
+	logger.Errorf("(%s) Host mode: %v", fn, conf.HOST_MODE)
+
+	for _, f := range zipReader.File {
+
+		if conf.HOST_MODE == "master" {
+
+			dest, derr := os.Create(filepath.Join(dataNodeDir, f.Name))
+
+			if derr != nil {
+				log.Fatal(derr)
+			}
+
+			log.Printf("(%s) %s : extracting %s\n", fn, uuid, f.Name)
+			zipFileContent, err := f.Open()
+			if err != nil {
+				log.Fatal(err)
+			}
+
+			_, err = io.Copy(dest, zipFileContent)
+			if err != nil {
+				log.Fatal(err)
+			}
+			zipFileContent.Close()
+			dest.Close()
+		} else {
+
+			// import data into cache and link
+			dest, derr := os.Create(filepath.Join(cacheNodeDir, f.Name))
+			os.Symlink(filepath.Join(cacheNodeDir, f.Name), filepath.Join(dataNodeDir, f.Name))
+
+			if derr != nil {
+				log.Fatal(derr)
+			}
+
+			log.Printf("(%s) %s : extracting  %s \n", fn, uuid, f.Name)
+			zipFileContent, err := f.Open()
+			if err != nil {
+				log.Fatal(err)
+			}
+
+			_, err = io.Copy(dest, zipFileContent)
+			if err != nil {
+				log.Fatal(err)
+			}
+			zipFileContent.Close()
+			dest.Close()
+		}
+	}
+
+	if err == nil && conf.HOST_MODE == "master" {
+		localLoc := Location{}
+		localLoc.ID, _ = os.Hostname()
+		localLoc.Stored = true
+		nodeInstance.AddLocation(localLoc)
+		nodeInstance.Save()
+	}
+
+	return err, md5
 }
 
 // Unzip will decompress a zip archive, moving all files and folders q
@@ -1174,24 +1617,35 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 
 // CheckTransit - return true if Node is currently being uploaded to an external Location
 func (node *Node) CheckTransit() (locked bool) {
-	_, locked = conf.TransitMap[node.Id]
-	logger.Errorf("CheckTransit) %s = %v", node.Id, locked)
-	return
+	logger.Errorf("(CheckTransit) %s ", node.Id)
+	if val, ok := conf.TransitMap[node.Id]; ok {
+		locked = val
+	} else {
+		logger.Errorf("(CheckTransit) ERROR: %s not in TransitMap", node.Id)
+		locked = false
+	}
+
+	logger.Errorf("(CheckTransit) %s = %v", node.Id, locked)
+	return locked
 }
 
 // SetInTransit - return true if Node is currently being uploaded to an external Location
-func (node *Node) SetInTransit() {
+func (node *Node) SetInTransit() (success bool) {
+	TransitMapMutex.Lock()
+	defer TransitMapMutex.Unlock()
+	if node.CheckTransit() == true {
+		success = false
 
-	conf.TransitMap[node.Id] = struct{}{}
+	} else {
+		conf.TransitMap[node.Id] = true
+		success = true
+	}
 
-	return
+	return success
 }
 
 // UnSetInTransitLocked - return true if Node is currently being uploaded to an external Location
 func (node *Node) UnSetInTransitLocked() {
-	TransitMapMutex.Lock()
-	defer TransitMapMutex.Unlock()
-
 	delete(conf.TransitMap, node.Id)
 	return
 }
