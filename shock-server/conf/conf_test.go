@@ -537,6 +537,7 @@ func TestUnknownConfigKeys(t *testing.T) {
 
 	// a key before the first section header belongs to [DEFAULT]
 	assert.NoError(t, load("dir=/x\n[DEFAULT]\nhost=h\n[Node-Indices]\nname=unique:true\n[Paths]\ndata=%(dir)s/data\n"))
+}
 
 // TestParseConfigurationDelegates verifies [Admin] delegates parsing and IsDelegate.
 func TestParseConfigurationDelegates(t *testing.T) {

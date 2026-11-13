@@ -144,6 +144,10 @@ cmd_restore() {
 cmd_compare() {
 	setup
 	[ -f "$GOLDEN_DIR/api/manifest.json" ] || die "$GOLDEN_DIR/api/manifest.json missing"
+	# Basic auth rejects empty passwords; give the admin of the old dataset the
+	# password the test harness uses (TestMain seeds only its decoy database).
+	mongo_tool mongosh --quiet --host "$MONGO_HOSTS" "${MONGO_ARGS[@]}" "$MONGO_DB" --eval \
+		'db.Users.updateOne({username: "test_admin", password: ""}, {$set: {password: "password-admin"}})' >/dev/null
 	local decoy
 	decoy=$(mktemp "${TMPDIR:-/tmp}/golden-decoy-XXXXXX.conf")
 	trap "rm -f '$decoy'" EXIT

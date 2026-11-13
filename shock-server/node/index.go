@@ -117,7 +117,11 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 			return
 		}
 	} else if n.File.Size > 0 {
-		newIndexer := index.Indexers[idxType] // newIndexer is only a constructor function
+		newIndexer, ok := index.Indexers[idxType] // newIndexer is only a constructor function
+		if !ok {
+			err = fmt.Errorf("no indexer for index type %q", idxType)
+			return
+		}
 		f, err = os.Open(n.FilePath())
 		if err != nil {
 			return

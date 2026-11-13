@@ -535,3 +535,16 @@ func TestUploadedIndexConcurrent(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, string(content[:winner+1]), string(body))
 }
+
+// A column index is built in the background; the server must stay up and the
+// index must appear as "column<N>".
+func TestColumnIndexPut(t *testing.T) {
+	id := nodesB4Upload(t, "table.tsv", []byte("a\t1\nb\t2\na\t3\n"))
+	rep := nodesB4Do(t, "PUT", "/node/"+id+"/index/column?number=1", user1Auth, nil, nil)
+	if !assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors) {
+		return
+	}
+	nodesB4Poll(t, id, nodesB4HasIndex("column1"))
+	status, _ := dataIdxGet(t, "/node/"+id)
+	assert.Equal(t, http.StatusOK, status, "server must still answer")
+}

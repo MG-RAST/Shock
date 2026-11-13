@@ -393,7 +393,12 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		go node.AsyncIndexer(idxType, nid, colNum, subset)
+		// AsyncIndexer derives the column<N> name itself from colNum
+		asyncType := idxType
+		if colNum > 0 {
+			asyncType = "column"
+		}
+		go node.AsyncIndexer(asyncType, nid, colNum, subset)
 		responder.RespondOK(w, r)
 
 	default:
