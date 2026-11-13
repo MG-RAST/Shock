@@ -2,6 +2,7 @@ package node
 
 import (
 	"fmt"
+	"regexp"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -14,30 +15,44 @@ import (
 
 func init() {
 	cache.LookupNode = cacheLookupNode
+	cache.Referenced = cacheReferenced
 	cache.LockNode = cacheLockNode
 	cache.LockTransit = cacheLockTransit
 }
 
-// cacheLookupNode loads the node and counts the other nodes whose file.path is its data file
-func cacheLookupNode(id string) (found bool, locations []string, referenced bool, err error) {
+// dataFileRefQuery selects the nodes other than id whose file.path refers to id's data file. The
+// path is matched by its suffix "/<id>.data": data_path can be spelled differently in file.path.
+func dataFileRefQuery(id string) bson.M {
+	return bson.M{
+		"file.path": bson.RegEx{Pattern: "/" + regexp.QuoteMeta(id) + `\.data$`},
+		"id":        bson.M{"$ne": id},
+	}
+}
+
+// cacheLookupNode loads the node: its locations and whether it has an md5
+func cacheLookupNode(id string) (info cache.NodeInfo, err error) {
 	n, err := Load(id)
 	if err == mgo.ErrNotFound {
-		return false, nil, false, nil
+		return cache.NodeInfo{}, nil
 	}
 	if err != nil {
 		return
 	}
-	found = true
+	info.Found = true
 	for _, loc := range n.Locations {
-		locations = append(locations, loc.ID)
+		info.Locations = append(info.Locations, cache.NodeLocation{ID: loc.ID, Stored: loc.Stored})
 	}
+	info.HasMD5 = n.File.Checksum["md5"] != ""
+	return
+}
+
+// cacheReferenced reports whether another node's file.path refers to id's data file
+func cacheReferenced(id string) (referenced bool, err error) {
 	session := db.Connection.Session.Copy()
 	defer session.Close()
 	c := session.DB(conf.MONGODB_DATABASE).C("Nodes")
-	dataFilePath := fmt.Sprintf("%s/%s.data", getPath(id), id)
-	count, err := c.Find(bson.M{"file.path": dataFilePath, "id": bson.M{"$ne": id}}).Count()
-	referenced = count > 0
-	return
+	count, err := c.Find(dataFileRefQuery(id)).Count()
+	return count > 0, err
 }
 
 // cacheLockNode takes the node lock if it is free
@@ -58,18 +73,21 @@ func cacheLockTransit(id string) (unlock func(), ok bool) {
 	return TransitMapMutex.Unlock, true
 }
 
-// pinCacheFor pins this node's cache node dir if movedDataFile (the data file another node took
-// over) is a symlink into it, and reports whether it did
-func (node *Node) pinCacheFor(movedDataFile string) bool {
+// pinCacheFor pins this node's cache node dir if dataFile (the data file a copy node is about to
+// take over as referrer) is a symlink into it. It reports whether it pinned; err != nil means the
+// cache dir is needed but could not be pinned, and the caller must not go on.
+func (node *Node) pinCacheFor(dataFile string, referrer string) (pinned bool, err error) {
 	cacheNodeDir, ok := cache.NodeDir(node.Id)
-	if !ok || movedDataFile == "" || !cache.LinksInto(movedDataFile, cacheNodeDir) {
-		return false
+	if !ok || dataFile == "" || !cache.LinksInto(dataFile, cacheNodeDir) {
+		return false, nil
 	}
-	if err := cache.Pin(node.Id, movedDataFile); err != nil {
-		logger.Errorf("(Node->pinCacheFor) cannot pin %s for %s: %s", cacheNodeDir, movedDataFile, err.Error())
+	if err = cache.Pin(node.Id, referrer); err != nil {
+		err = fmt.Errorf("(Node->pinCacheFor) %s points into %s which cannot be pinned: %s", dataFile, cacheNodeDir, err.Error())
+		logger.Errorf("%s", err.Error())
+		return false, err
 	}
-	logger.Infof("(Node->pinCacheFor) %s points into %s, keeping that cache dir", movedDataFile, cacheNodeDir)
-	return true
+	logger.Infof("(Node->pinCacheFor) %s points into %s and is taken over by %s, keeping that cache dir", dataFile, cacheNodeDir, referrer)
+	return true, nil
 }
 
 // removeCacheDir removes the cache node dir of a deleted node; a running download leaves it to the cache reaper

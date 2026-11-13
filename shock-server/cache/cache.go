@@ -120,11 +120,25 @@ func Add(ID string, size int64) {
 	return
 }
 
+// NodeLocation is a location entry of a node
+type NodeLocation struct {
+	ID     string
+	Stored bool
+}
+
+// NodeInfo is what the eviction needs to know about a node
+type NodeInfo struct {
+	Found     bool           // the node exists in MongoDB
+	Locations []NodeLocation // the node's location entries
+	HasMD5    bool           // file.checksum.md5 is set (FMOpen cannot verify a download without it)
+}
+
 // Hooks provided by the node package (the cache package cannot import it).
 var (
-	// LookupNode reports whether the node exists in MongoDB, the IDs of its locations and
-	// whether another node's file.path points at its data file. err != nil means unknown.
-	LookupNode func(id string) (found bool, locations []string, referenced bool, err error)
+	// LookupNode loads the node from MongoDB; err != nil means unknown.
+	LookupNode func(id string) (info NodeInfo, err error)
+	// Referenced reports whether another node's file.path ends in "/<id>.data"; err != nil means unknown.
+	Referenced func(id string) (referenced bool, err error)
 	// LockNode locks the node without waiting; ok is false if it is locked by someone else.
 	LockNode func(id string) (unlock func(), ok bool)
 	// LockTransit locks the transit map; ok is false (and nothing is locked) if the node is in transit.
@@ -187,8 +201,8 @@ func LinksInto(link string, dir string) bool {
 }
 
 // removeLinksInto removes the symlinks in dataNodeDir and in dataNodeDir/idx that point into
-// cacheNodeDir. Regular files, directories and other symlinks are left alone.
-func removeLinksInto(dataNodeDir string, cacheNodeDir string) (err error) {
+// cacheNodeDir, except <id>.bson. Regular files, directories and other symlinks are left alone.
+func removeLinksInto(dataNodeDir string, cacheNodeDir string, id string) (err error) {
 	for _, dir := range []string{dataNodeDir, filepath.Join(dataNodeDir, "idx")} {
 		fi, lerr := os.Lstat(dir)
 		if lerr != nil || !fi.IsDir() { // missing, a symlink or not a directory: do not descend
@@ -201,6 +215,9 @@ func removeLinksInto(dataNodeDir string, cacheNodeDir string) (err error) {
 		}
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
+			if dir == dataNodeDir && e.Name() == id+".bson" { // the node's sidecar is never removed
+				continue
+			}
 			if e.Mode()&os.ModeSymlink != 0 && LinksInto(p, cacheNodeDir) {
 				if rmerr := os.Remove(p); rmerr != nil && !os.IsNotExist(rmerr) {
 					err = rmerr
@@ -279,10 +296,20 @@ func recentlyUsed(ID string) bool {
 	return ok && time.Since(entry.Access) < time.Duration(conf.CACHE_TTL)*time.Hour
 }
 
-// refetchable reports whether one of the locations is configured as Persistent
-func refetchable(locations []string) bool {
-	for _, id := range locations {
-		if loc, ok := conf.LocationsMap[id]; ok && loc != nil && loc.Persistent {
+// fetchableTypes are the location types FMOpen can download from (Daos is not implemented)
+var fetchableTypes = map[string]bool{"S3": true, "Azure": true, "Shock": true}
+
+// refetchable reports whether FMOpen can restore the node after eviction: it has an md5 and a
+// location entry with stored=true whose config is Persistent and of a type FMOpen can fetch from
+func refetchable(info NodeInfo) bool {
+	if !info.HasMD5 {
+		return false
+	}
+	for _, l := range info.Locations {
+		if !l.Stored {
+			continue
+		}
+		if loc, ok := conf.LocationsMap[l.ID]; ok && loc != nil && loc.Persistent && fetchableTypes[loc.Type] {
 			return true
 		}
 	}
@@ -293,13 +320,17 @@ func refetchable(locations []string) bool {
 //
 // Deleted on disk: the cache node dir <cache_path>/<aa>/<bb>/<cc>/<ID> and the symlinks in the data
 // node dir (and its idx/) that point into it. Never deleted: regular files and directories in the
-// data node dir (data file, .bson, real indexes), and anything outside these two node dirs.
+// data node dir (data file, .bson, real indexes), <ID>.bson even if it is a symlink, and anything
+// outside these two node dirs.
 //
-// Nothing is deleted (and the entry is kept) if the node is locked, in transit, was accessed
-// within cache_ttl, cannot be looked up, has no Persistent location or is the source of another
-// node's file.path. If the node is not in MongoDB only the cache node dir is removed. If the data
-// file is not a symlink into the cache node dir the node is not a cache item: only a cache node dir
-// that holds nothing but empty directories is removed. Pinned cache node dirs are kept.
+// Only forgotten (dropped from the CacheMap, nothing deleted): ids that are not node uuids, nodes not
+// in MongoDB (orphans are left to the cleanup tool), nodes FMOpen could not restore (see refetchable),
+// pinned cache dirs, nodes whose data file is missing, nodes whose <ID>.bson is a symlink into the
+// cache node dir, and nodes whose data file is not a symlink into the cache node dir (a cache node dir
+// holding nothing but empty directories is removed for those).
+//
+// Kept for a later pass: nodes that are locked, in transit, accessed within cache_ttl, cannot be
+// looked up, or whose data file another node's file.path refers to.
 func Remove(ID string) (err error) {
 	// return immediately if system is not setup to be cache
 	if conf.PATH_CACHE == "" {
@@ -311,7 +342,7 @@ func Remove(ID string) (err error) {
 		Forget(ID)
 		return
 	}
-	if LookupNode == nil {
+	if LookupNode == nil || Referenced == nil {
 		return fmt.Errorf("(Cache-->Remove) no node lookup, not removing %s", ID)
 	}
 	if LockNode != nil {
@@ -322,16 +353,27 @@ func Remove(ID string) (err error) {
 		}
 		defer unlock()
 	}
-	found, locations, referenced, err := LookupNode(ID)
+	info, err := LookupNode(ID)
 	if err != nil {
 		err = fmt.Errorf("(Cache-->Remove) cannot load node %s, not removing it: %s", ID, err.Error())
 		return
 	}
-	if found && !refetchable(locations) {
-		logger.Infof("(Cache-->Remove) node %s has no persistent location, keeping its cache copy", ID)
+	if !info.Found {
+		logger.Infof("(Cache-->Remove) node %s does not exist, keeping %s for the cleanup tool, dropping it from the CacheMap", ID, cacheNodeDir)
+		Forget(ID)
 		return
 	}
-	if found && referenced {
+	if !refetchable(info) {
+		logger.Infof("(Cache-->Remove) node %s cannot be fetched again (no stored persistent location or no md5), keeping its cache copy, dropping it from the CacheMap", ID)
+		Forget(ID)
+		return
+	}
+	referenced, err := Referenced(ID)
+	if err != nil {
+		err = fmt.Errorf("(Cache-->Remove) cannot check references to node %s, not removing it: %s", ID, err.Error())
+		return
+	}
+	if referenced {
 		logger.Infof("(Cache-->Remove) the data file of node %s is used by other nodes, keeping its cache copy", ID)
 		return
 	}
@@ -352,30 +394,31 @@ func Remove(ID string) (err error) {
 		return
 	}
 
-	if !found {
-		logger.Infof("(Cache-->Remove) node %s does not exist, removing orphaned %s", ID, cacheNodeDir)
-		err = os.RemoveAll(cacheNodeDir)
-		if err == nil {
-			Forget(ID)
-		}
-		return
-	}
-
 	dataNodeDir, _ := nodeDir(conf.PATH_DATA, ID)
 	dataFile := filepath.Join(dataNodeDir, ID+".data")
-	if _, lerr := os.Lstat(dataFile); lerr == nil && !LinksInto(dataFile, cacheNodeDir) {
+	if _, lerr := os.Lstat(dataFile); os.IsNotExist(lerr) {
+		logger.Infof("(Cache-->Remove) %s does not exist, not a cache item, keeping %s", dataFile, cacheNodeDir)
+		Forget(ID)
+		return
+	} else if lerr != nil {
+		err = fmt.Errorf("(Cache-->Remove) cannot check %s: %s", dataFile, lerr.Error())
+		return
+	}
+	if !LinksInto(dataFile, cacheNodeDir) {
 		if onlyDirs(cacheNodeDir) {
 			os.RemoveAll(cacheNodeDir)
 		}
 		logger.Infof("(Cache-->Remove) %s is not a symlink into %s, not a cache item", dataFile, cacheNodeDir)
 		Forget(ID)
 		return
-	} else if lerr != nil && !os.IsNotExist(lerr) {
-		err = fmt.Errorf("(Cache-->Remove) cannot check %s: %s", dataFile, lerr.Error())
+	}
+	if bsonFile := filepath.Join(dataNodeDir, ID+".bson"); LinksInto(bsonFile, cacheNodeDir) {
+		logger.Infof("(Cache-->Remove) %s is a symlink into %s, keeping the cache copy", bsonFile, cacheNodeDir)
+		Forget(ID)
 		return
 	}
 
-	if err = removeLinksInto(dataNodeDir, cacheNodeDir); err != nil {
+	if err = removeLinksInto(dataNodeDir, cacheNodeDir, ID); err != nil {
 		err = fmt.Errorf("(Cache-->Remove) cannot remove links of %s: %s", ID, err.Error())
 		return
 	}

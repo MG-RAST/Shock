@@ -349,10 +349,14 @@ func (node *Node) deleteFiles() (err error) {
 	}
 	newDataFilePath := ""
 	copiedNodes := Nodes{}
-	if _, err = dbFind(bson.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
+	if _, err = dbFind(dataFileRefQuery(node.Id), &copiedNodes, "", nil); err != nil {
 		return err
 	}
 	if len(copiedNodes) != 0 && dataFileExists {
+		// the first copy node takes the data file over; if it is a symlink into this node's cache dir, pin that dir first
+		if _, err = node.pinCacheFor(dataFilePath, fmt.Sprintf("%s/%s.data", getPath(copiedNodes[0].Id), copiedNodes[0].Id)); err != nil {
+			return
+		}
 		for index, copiedNode := range copiedNodes {
 			// lock copynode for save
 			err = locker.NodeLockMgr.LockNode(copiedNode.Id)
@@ -378,7 +382,6 @@ func (node *Node) deleteFiles() (err error) {
 			}
 		}
 	}
-	node.pinCacheFor(newDataFilePath)
 
 	// we shoudl really delete the index files as well
 	logger.Debug(1, "(Node->DeleteFiles) we still need to delete the index files!")
@@ -422,10 +425,16 @@ func (node *Node) Delete() (deleted bool, err error) {
 	}
 	newDataFilePath := ""
 	copiedNodes := Nodes{}
-	if _, err = dbFind(bson.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
+	if _, err = dbFind(dataFileRefQuery(node.Id), &copiedNodes, "", nil); err != nil {
 		return
 	}
+	keepCacheDir := false
 	if len(copiedNodes) != 0 && dataFileExists {
+		// the first copy node takes the data file over; if it is a symlink into this node's cache dir, pin
+		// that dir before anything is moved or the node record is deleted; if that fails, do not delete
+		if keepCacheDir, err = node.pinCacheFor(dataFilePath, fmt.Sprintf("%s/%s.data", getPath(copiedNodes[0].Id), copiedNodes[0].Id)); err != nil {
+			return
+		}
 		for index, copiedNode := range copiedNodes {
 			// lock copynode for save
 			err = locker.NodeLockMgr.LockNode(copiedNode.Id)
@@ -451,7 +460,6 @@ func (node *Node) Delete() (deleted bool, err error) {
 			}
 		}
 	}
-	keepCacheDir := node.pinCacheFor(newDataFilePath)
 
 	err = dbDelete(bson.M{"id": node.Id})
 	if err != nil {

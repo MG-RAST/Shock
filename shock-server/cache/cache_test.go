@@ -25,9 +25,12 @@ func TestMain(m *testing.M) {
 
 type fakeNode struct {
 	found      bool
-	locations  []string
+	locations  []string // location entries with stored=true
+	unstored   []string // location entries with stored=false
+	noMD5      bool
 	referenced bool
-	err        error
+	err        error // lookup error
+	refErr     error // reference check error
 }
 
 // env is a temp tree with data/ and cache/ plus a fake node table
@@ -49,14 +52,29 @@ func setup(t *testing.T) *env {
 	conf.LocationsMap = map[string]*conf.LocationConfig{
 		"anls3_mgrast": {ID: "anls3_mgrast", Type: "S3", Persistent: true},
 		"britain":      {ID: "britain", Type: "Shock", Persistent: false},
+		"anlshock":     {ID: "anlshock", Type: "Shock", Persistent: true},
+		"mgrast_shock": {ID: "mgrast_shock", Type: "shock", Persistent: true},
+		"daos":         {ID: "daos", Type: "Daos", Persistent: true},
+		"anltsm":       {ID: "anltsm", Type: "tsm_archive", Persistent: true},
 	}
 	CacheMap = make(map[string]*Item)
-	LookupNode = func(id string) (bool, []string, bool, error) {
+	LookupNode = func(id string) (NodeInfo, error) {
 		n, ok := e.nodes[id]
 		if !ok {
-			return false, nil, false, nil
+			return NodeInfo{}, nil
 		}
-		return n.found, n.locations, n.referenced, n.err
+		info := NodeInfo{Found: n.found, HasMD5: !n.noMD5}
+		for _, l := range n.locations {
+			info.Locations = append(info.Locations, NodeLocation{ID: l, Stored: true})
+		}
+		for _, l := range n.unstored {
+			info.Locations = append(info.Locations, NodeLocation{ID: l})
+		}
+		return info, n.err
+	}
+	Referenced = func(id string) (bool, error) {
+		n := e.nodes[id]
+		return n.referenced, n.refErr
 	}
 	LockNode = nil
 	LockTransit = nil
@@ -212,31 +230,58 @@ func TestRemoveRealDataFile(t *testing.T) {
 	e.want(filepath.Join(d, idA+".data"), true)
 }
 
-func TestRemoveNonPersistentSkipped(t *testing.T) {
-	for name, locs := range map[string][]string{
-		"non-persistent": {"britain"},
-		"unknown":        {"mgrast_shock", "myhost"},
-		"none":           nil,
+func TestRemoveNotRefetchableSkipped(t *testing.T) {
+	for name, n := range map[string]fakeNode{
+		"non-persistent":        {locations: []string{"britain"}},
+		"unknown":               {locations: []string{"myhost"}},
+		"lowercase shock type":  {locations: []string{"mgrast_shock"}},
+		"daos not implemented":  {locations: []string{"daos"}},
+		"tsm not fetchable":     {locations: []string{"anltsm"}},
+		"none":                  {},
+		"stored=false":          {unstored: []string{"anls3_mgrast"}},
+		"no md5":                {locations: []string{"anls3_mgrast"}, noMD5: true},
+		"no md5, two locations": {locations: []string{"anls3_mgrast", "anlshock"}, noMD5: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := setup(t)
-			e.nodes[idA] = fakeNode{found: true, locations: locs}
+			n.found = true
+			e.nodes[idA] = n
 			e.s3Copy(idA)
 			old(idA)
 			if err := Remove(idA); err != nil {
 				t.Fatal(err)
 			}
 			e.want(filepath.Join(e.cacheDir(idA), idA+".data"), true)
+			e.want(filepath.Join(e.cacheDir(idA), "idx", "record.idx"), true)
 			e.want(filepath.Join(e.dataDir(idA), idA+".data"), true)
 			e.want(filepath.Join(e.dataDir(idA), "idx", "record.idx"), true)
-			if !inMap(idA) {
-				t.Error("entry dropped from CacheMap")
+			if inMap(idA) {
+				t.Error("entry still in CacheMap")
 			}
 		})
 	}
 }
 
-func TestRemoveOrphan(t *testing.T) {
+func TestRefetchable(t *testing.T) {
+	setup(t)
+	for _, c := range []struct {
+		info NodeInfo
+		want bool
+	}{
+		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"anls3_mgrast", true}}}, true},
+		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"anlshock", true}}}, true},
+		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"britain", true}, {"anls3_mgrast", false}, {"anls3_mgrast", true}}}, true},
+		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"britain", true}, {"anls3_mgrast", false}}}, false},
+		{NodeInfo{HasMD5: false, Locations: []NodeLocation{{"anls3_mgrast", true}}}, false},
+		{NodeInfo{HasMD5: true}, false},
+	} {
+		if got := refetchable(c.info); got != c.want {
+			t.Errorf("refetchable(%+v) = %v, want %v", c.info, got, c.want)
+		}
+	}
+}
+
+func TestRemoveOrphanKept(t *testing.T) {
 	e := setup(t)
 	// idA is not in the node table
 	e.s3Copy(idA)
@@ -244,13 +289,107 @@ func TestRemoveOrphan(t *testing.T) {
 	if err := Remove(idA); err != nil {
 		t.Fatal(err)
 	}
-	e.want(e.cacheDir(idA), false)
-	// cache dir only: the data node dir is not touched
+	// orphans are left to the cleanup tool: nothing is deleted, the entry is dropped
+	e.want(filepath.Join(e.cacheDir(idA), idA+".data"), true)
+	e.want(filepath.Join(e.cacheDir(idA), "idx", "record.idx"), true)
 	e.want(filepath.Join(e.dataDir(idA), idA+".bson"), true)
-	e.want(filepath.Join(e.dataDir(idA), idA+".data"), true) // now dangling, left as is
+	e.want(filepath.Join(e.dataDir(idA), idA+".data"), true)
 	if inMap(idA) {
 		t.Error("entry still in CacheMap")
 	}
+}
+
+func TestRemoveOrphanTakenOverKept(t *testing.T) {
+	// before hotfix3 node.Delete moved the data symlink of deleted node A to copy node B without a pin:
+	// data/B/B.data -> cache/A/A.data, data/A is gone, A is not in MongoDB, no pin marker
+	e := setup(t)
+	e.nodes[idB] = fakeNode{found: true, locations: []string{"anls3_mgrast"}}
+	c := e.cacheDir(idA)
+	e.write(filepath.Join(c, idA+".data"), "data")
+	e.write(filepath.Join(c, "idx", "record.idx"), "idx")
+	e.link(filepath.Join(c, idA+".data"), filepath.Join(e.dataDir(idB), idB+".data"))
+	old(idA)
+	if err := Remove(idA); err != nil {
+		t.Fatal(err)
+	}
+	e.want(filepath.Join(c, idA+".data"), true)
+	e.want(filepath.Join(c, "idx", "record.idx"), true)
+	e.want(filepath.Join(e.dataDir(idB), idB+".data"), true)
+	if b, err := ioutil.ReadFile(filepath.Join(e.dataDir(idB), idB+".data")); err != nil || string(b) != "data" {
+		t.Errorf("copy node B cannot read its data: %q %v", b, err)
+	}
+	if inMap(idA) {
+		t.Error("entry still in CacheMap")
+	}
+}
+
+func TestRemoveDataFileMissingKept(t *testing.T) {
+	e := setup(t)
+	e.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}}
+	e.s3Copy(idA)
+	d := e.dataDir(idA)
+	os.Remove(filepath.Join(d, idA+".data"))
+	old(idA)
+	if err := Remove(idA); err != nil {
+		t.Fatal(err)
+	}
+	e.want(filepath.Join(e.cacheDir(idA), idA+".data"), true)
+	e.want(filepath.Join(e.cacheDir(idA), "idx", "record.idx"), true)
+	e.want(filepath.Join(d, "idx", "record.idx"), true)
+	e.want(filepath.Join(d, idA+".bson"), true)
+	if inMap(idA) {
+		t.Error("entry still in CacheMap")
+	}
+
+	// no data node dir at all
+	e2 := setup(t)
+	e2.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}}
+	e2.write(filepath.Join(e2.cacheDir(idA), idA+".data"), "data")
+	old(idA)
+	if err := Remove(idA); err != nil {
+		t.Fatal(err)
+	}
+	e2.want(filepath.Join(e2.cacheDir(idA), idA+".data"), true)
+	if inMap(idA) {
+		t.Error("entry still in CacheMap")
+	}
+}
+
+func TestRemoveBsonSymlinkKept(t *testing.T) {
+	e := setup(t)
+	e.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}}
+	e.s3Copy(idA)
+	c, d := e.cacheDir(idA), e.dataDir(idA)
+	os.Remove(filepath.Join(d, idA+".bson"))
+	e.write(filepath.Join(c, idA+".bson"), "bson")
+	e.link(filepath.Join(c, idA+".bson"), filepath.Join(d, idA+".bson"))
+	old(idA)
+	if err := Remove(idA); err != nil {
+		t.Fatal(err)
+	}
+	// removing the cache dir would leave the .bson link dangling: nothing is evicted
+	e.want(filepath.Join(d, idA+".bson"), true)
+	e.want(filepath.Join(c, idA+".bson"), true)
+	e.want(filepath.Join(c, idA+".data"), true)
+	e.want(filepath.Join(d, idA+".data"), true)
+	e.want(filepath.Join(d, "idx", "record.idx"), true)
+	if inMap(idA) {
+		t.Error("entry still in CacheMap")
+	}
+}
+
+func TestRemoveLinksIntoSkipsBson(t *testing.T) {
+	e := setup(t)
+	e.s3Copy(idA)
+	c, d := e.cacheDir(idA), e.dataDir(idA)
+	os.Remove(filepath.Join(d, idA+".bson"))
+	e.link(filepath.Join(c, idA+".data"), filepath.Join(d, idA+".bson"))
+	if err := removeLinksInto(d, c, idA); err != nil {
+		t.Fatal(err)
+	}
+	e.want(filepath.Join(d, idA+".bson"), true)
+	e.want(filepath.Join(d, idA+".data"), false)
+	e.want(filepath.Join(d, "idx", "record.idx"), false)
 }
 
 func TestRemoveSymlinkElsewhereKept(t *testing.T) {
@@ -327,12 +466,27 @@ func TestRemoveCacheNodeDirSymlink(t *testing.T) {
 	outside := filepath.Join(e.root, "outside")
 	e.write(filepath.Join(outside, idA+".data"), "keep")
 	e.link(outside, e.cacheDir(idA))
+	e.link(filepath.Join(e.cacheDir(idA), idA+".data"), filepath.Join(e.dataDir(idA), idA+".data"))
 	old(idA)
 	if err := Remove(idA); err != nil {
 		t.Fatal(err)
 	}
 	e.want(e.cacheDir(idA), false)
+	e.want(filepath.Join(e.dataDir(idA), idA+".data"), false)
 	e.want(filepath.Join(outside, idA+".data"), true)
+
+	// without a data file the node is not a cache item: nothing is deleted
+	e2 := setup(t)
+	e2.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}}
+	outside = filepath.Join(e2.root, "outside")
+	e2.write(filepath.Join(outside, idA+".data"), "keep")
+	e2.link(outside, e2.cacheDir(idA))
+	old(idA)
+	if err := Remove(idA); err != nil {
+		t.Fatal(err)
+	}
+	e2.want(e2.cacheDir(idA), true)
+	e2.want(filepath.Join(outside, idA+".data"), true)
 }
 
 func TestRemoveKeepsBusyRecentReferencedPinned(t *testing.T) {
@@ -345,6 +499,9 @@ func TestRemoveKeepsBusyRecentReferencedPinned(t *testing.T) {
 		},
 		"lookup error": func(e *env) {
 			e.nodes[idA] = fakeNode{err: errors.New("no reachable servers")}
+		},
+		"reference check error": func(e *env) {
+			e.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}, refErr: errors.New("no reachable servers")}
 		},
 		"pinned": func(e *env) {
 			if err := Pin(idA, "/somewhere/else.data"); err != nil {
@@ -366,7 +523,7 @@ func TestRemoveKeepsBusyRecentReferencedPinned(t *testing.T) {
 			old(idA)
 			prep(e)
 			err := Remove(idA)
-			if (name == "lookup error") != (err != nil) {
+			if (name == "lookup error" || name == "reference check error") != (err != nil) {
 				t.Errorf("unexpected error result: %v", err)
 			}
 			e.want(filepath.Join(e.cacheDir(idA), idA+".data"), true)
@@ -453,13 +610,26 @@ func TestLinksInto(t *testing.T) {
 	e := setup(t)
 	c := e.cacheDir(idA)
 	e.write(filepath.Join(c, idA+".data"), "d")
-	// cache_path reached through a symlink: links written with the other spelling still match
+	// cache_path configured through a symlink (alias), links written with the resolved path: only the
+	// EvalSymlinks of the node dir's parent can match them (lexically and with Abs they differ)
 	alias := filepath.Join(e.root, "alias")
 	e.link(conf.PATH_CACHE, alias)
-	viaAlias := filepath.Join(alias, idA[0:2], idA[2:4], idA[4:6], idA, idA+".data")
-	e.link(viaAlias, filepath.Join(e.root, "l1"))
-	if !LinksInto(filepath.Join(e.root, "l1"), filepath.Join(alias, idA[0:2], idA[2:4], idA[4:6], idA)) {
-		t.Error("link via alias not recognised")
+	realCache, err := filepath.EvalSymlinks(conf.PATH_CACHE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viaAlias := filepath.Join(alias, idA[0:2], idA[2:4], idA[4:6], idA)
+	e.link(filepath.Join(realCache, idA[0:2], idA[2:4], idA[4:6], idA, idA+".data"), filepath.Join(e.root, "l1"))
+	if within(filepath.Join(realCache, idA[0:2]), alias) {
+		t.Fatal("test setup: alias and real path are lexically related")
+	}
+	if !LinksInto(filepath.Join(e.root, "l1"), viaAlias) {
+		t.Error("link with the resolved path not recognised for the aliased node dir")
+	}
+	// a link into a sibling node dir through the same alias is not recognised
+	e.link(filepath.Join(realCache, idB[0:2], idB[2:4], idB[4:6], idB, idB+".data"), filepath.Join(e.root, "l1b"))
+	if LinksInto(filepath.Join(e.root, "l1b"), viaAlias) {
+		t.Error("link into another node dir recognised")
 	}
 	e.link(filepath.Join(c, idA+".data"), filepath.Join(e.root, "l2"))
 	if !LinksInto(filepath.Join(e.root, "l2"), c) {
