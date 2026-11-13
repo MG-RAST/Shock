@@ -253,7 +253,7 @@ func TestTransitMapConcurrent(t *testing.T) {
 // An archive from a remote Shock with entries that leave the node directory is
 // refused as a whole and nothing is written outside it.
 func TestShockImportRejectsEscapingEntries(t *testing.T) {
-	for _, name := range []string{"../../../../escape.data", "/abs/escape.data", "idx/../../../../../escape.data"} {
+	for _, name := range []string{"../../../../escape.data", "/../../../../escape.data", "idx/../../../../../escape.data"} {
 		evil := zipBytes(t, "ok.data", name)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(evil) }))
 		for _, mode := range []string{"master", "cache"} {

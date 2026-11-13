@@ -221,7 +221,6 @@ func IndexTypedRequest(ctx context.Context) {
 				return
 			}
 			num_str := query.Get("number")
-			idxType = idxType + num_str
 			colNum, err = strconv.Atoi(num_str)
 			if err != nil || colNum < 1 {
 				err_msg := "Index type column requires a number parameter in the url of an integer greater than zero."
@@ -229,6 +228,8 @@ func IndexTypedRequest(ctx context.Context) {
 				responder.RespondWithError(ctx, http.StatusBadRequest, err_msg)
 				return
 			}
+			// same name as AsyncIndexer derives from colNum (e.g. number=03 -> column3)
+			idxType = idxType + strconv.Itoa(colNum)
 		}
 
 		if isUpload {

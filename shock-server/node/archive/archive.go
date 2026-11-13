@@ -86,18 +86,19 @@ func FilesFromArchive(format string, filePath string) (fileList []file.FormFile,
 	return
 }
 
-// entryPath returns the location of archive entry name inside unpackDir.
-// Names that are empty, absolute, or whose cleaned form leaves the unpack dir ("..") are rejected.
 // EntryPath returns where an archive entry named name is written under dir,
-// or an error if the name is absolute or leaves dir.
+// or an error if the name leaves dir.
 func EntryPath(dir string, name string) (string, error) {
 	return entryPath(dir, name)
 }
 
+// entryPath returns the location of archive entry name inside unpackDir. As
+// before, a leading "/" is kept inside unpackDir; names whose cleaned form
+// leaves unpackDir ("..") are rejected.
 func entryPath(unpackDir string, name string) (string, error) {
-	osName := filepath.FromSlash(name)
-	if osName == "" || filepath.IsAbs(osName) || strings.HasPrefix(osName, string(filepath.Separator)) {
-		return "", fmt.Errorf("invalid archive entry name: %q", name)
+	osName := strings.TrimLeft(filepath.FromSlash(name), string(filepath.Separator))
+	if osName == "" {
+		return unpackDir, nil
 	}
 	clean := filepath.Clean(osName)
 	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
@@ -132,14 +133,18 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 		}
 
 		// set names
-		path, perr := entryPath(unpackDir, header.Name)
-		if perr != nil {
-			return nil, perr
-		}
 		baseName := filepath.Base(header.Name)
 		// skip hidden
 		if strings.HasPrefix(baseName, ".") {
 			continue
+		}
+		// only real files and dirs are written; links and others are ignored
+		var path string
+		if header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeDir {
+			var perr error
+			if path, perr = entryPath(unpackDir, header.Name); perr != nil {
+				return nil, perr
+			}
 		}
 
 		// only handle real files and dirs, ignore links
@@ -182,18 +187,19 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 	if err != nil {
 		return
 	}
+	defer zipReader.Close()
 
 	// extract archive
 	for _, zf := range zipReader.File {
 		// set names
-		path, perr := entryPath(unpackDir, zf.Name)
-		if perr != nil {
-			return nil, perr
-		}
 		baseName := filepath.Base(zf.Name)
 		// skip hidden
 		if strings.HasPrefix(baseName, ".") {
 			continue
+		}
+		path, perr := entryPath(unpackDir, zf.Name)
+		if perr != nil {
+			return nil, perr
 		}
 
 		if zf.FileInfo().IsDir() {

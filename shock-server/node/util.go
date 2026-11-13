@@ -1554,7 +1554,7 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 
 	in, err := os.Open(filename)
 	if err != nil {
-		err = fmt.Errorf("(%s) Cannot open file %s for reading [%s]", filename, err.Error())
+		err = fmt.Errorf("(%s) Cannot open file %s for reading [%s]", funcName, filename, err.Error())
 		return
 	}
 	defer in.Close()
@@ -1635,35 +1635,40 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 // CheckTransit - return true if Node is currently being uploaded to an external Location
 func (node *Node) CheckTransit() (locked bool) {
 	TransitMapMutex.RLock()
-	defer TransitMapMutex.RUnlock()
-	return node.checkTransit()
+	locked, found := node.checkTransit()
+	TransitMapMutex.RUnlock()
+	node.logTransit(locked, found)
+	return locked
 }
 
-// checkTransit - CheckTransit for callers that already hold TransitMapMutex
-func (node *Node) checkTransit() (locked bool) {
-	logger.Errorf("(CheckTransit) %s ", node.Id)
-	if val, ok := conf.TransitMap[node.Id]; ok {
-		locked = val
-	} else {
-		logger.Errorf("(CheckTransit) ERROR: %s not in TransitMap", node.Id)
-		locked = false
-	}
+// checkTransit - CheckTransit for callers that already hold TransitMapMutex; no logging under the lock
+func (node *Node) checkTransit() (locked bool, found bool) {
+	val, found := conf.TransitMap[node.Id]
+	return val, found
+}
 
+// logTransit logs the result of a transit check (called without holding TransitMapMutex)
+func (node *Node) logTransit(locked bool, found bool) {
+	logger.Errorf("(CheckTransit) %s ", node.Id)
+	if !found {
+		logger.Errorf("(CheckTransit) ERROR: %s not in TransitMap", node.Id)
+	}
 	logger.Errorf("(CheckTransit) %s = %v", node.Id, locked)
-	return locked
 }
 
 // SetInTransit - return true if Node is currently being uploaded to an external Location
 func (node *Node) SetInTransit() (success bool) {
 	TransitMapMutex.Lock()
-	defer TransitMapMutex.Unlock()
-	if node.checkTransit() == true {
+	locked, found := node.checkTransit()
+	if locked == true {
 		success = false
 
 	} else {
 		conf.TransitMap[node.Id] = true
 		success = true
 	}
+	TransitMapMutex.Unlock()
+	node.logTransit(locked, found)
 
 	return success
 }

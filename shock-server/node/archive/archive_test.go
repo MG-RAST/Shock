@@ -152,6 +152,11 @@ func TestEntryPath(t *testing.T) {
 		"a/..b/c":   "/data/temp/123/a/..b/c",
 		"dir/":      "/data/temp/123/dir",
 		`..\escape`: `/data/temp/123/..\escape`, // backslash is not a separator on this OS
+		// a leading "/" stays inside the unpack dir, as before the hotfix
+		"/abs/x": "/data/temp/123/abs/x",
+		"//a":    "/data/temp/123/a",
+		"/":      "/data/temp/123",
+		"":       "/data/temp/123",
 	}
 	for name, want := range ok {
 		got, err := entryPath(dir, name)
@@ -159,7 +164,7 @@ func TestEntryPath(t *testing.T) {
 			t.Errorf("entryPath(%q) = %q, %v; want %q, nil", name, got, err, want)
 		}
 	}
-	bad := []string{"", "..", "../", "../escape", "/abs/escape", "/", "a/../../escape", "a/b/../../../escape", "./../escape", "../123/x"}
+	bad := []string{"..", "../", "../escape", "/../escape", "a/../../escape", "a/b/../../../escape", "./../escape", "../123/x"}
 	for _, name := range bad {
 		if got, err := entryPath(dir, name); err == nil {
 			t.Errorf("entryPath(%q) = %q, nil; want error", name, got)
@@ -168,7 +173,7 @@ func TestEntryPath(t *testing.T) {
 }
 
 func TestFilesFromArchiveRejectsEscapes(t *testing.T) {
-	badNames := []string{"../escape", "/abs/escape", "a/../../escape", "../.hidden_escape"}
+	badNames := []string{"../escape", "/../escape", "a/../../escape"}
 	for _, format := range []string{"tar", "tar.gz", "zip"} {
 		for _, bad := range badNames {
 			for _, dir := range []bool{false, true} {
@@ -201,13 +206,6 @@ func TestFilesFromArchiveRejectsEscapes(t *testing.T) {
 							continue
 						}
 						t.Errorf("file created outside unpack dir: %s", p)
-					}
-					if _, serr := os.Stat("/abs/escape"); serr == nil {
-						t.Errorf("/abs/escape exists")
-					}
-					// the escaping entry itself was not written inside the unpack dir either
-					if _, serr := os.Stat(filepath.Join(unpackDir, "abs", "escape")); serr == nil {
-						t.Errorf("absolute entry was written inside unpack dir")
 					}
 					if _, serr := os.Stat(filepath.Join(unpackDir, "after.txt")); serr == nil {
 						t.Errorf("entries after the rejected entry were extracted")
@@ -323,5 +321,37 @@ func TestFilesFromArchiveDirUnderFile(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Entries the extraction skips (hidden names) or writes inside the unpack dir
+// (a leading "/") are handled as before the hotfix and do not fail the archive.
+func TestFilesFromArchiveKeepsOldBehaviour(t *testing.T) {
+	for _, format := range []string{"tar", "tar.gz", "zip"} {
+		t.Run(format, func(t *testing.T) {
+			entries := []entry{
+				{name: "/abs", dir: true},
+				{name: "/abs/x.txt", body: "x\n"},
+				{name: "../.hidden_escape", body: "skipped\n"},
+				{name: "ok.txt", body: "ok\n"},
+			}
+			root, archivePath := setup(t, build(t, format, entries))
+			defer os.RemoveAll(root)
+			fileList, unpackDir, err := FilesFromArchive(format, archivePath)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(fileList) != 2 {
+				t.Fatalf("want 2 files, got %v", fileList)
+			}
+			if _, serr := os.Stat(filepath.Join(unpackDir, "abs", "x.txt")); serr != nil {
+				t.Errorf("absolute entry not extracted inside the unpack dir: %v", serr)
+			}
+			for _, p := range listTree(t, root) {
+				if strings.Contains(p, "hidden_escape") {
+					t.Errorf("hidden entry written: %s", p)
+				}
+			}
+		})
 	}
 }
