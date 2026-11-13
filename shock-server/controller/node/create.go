@@ -162,6 +162,10 @@ func (cr *NodeController) Create(ctx context.Context) error {
 	// special case, creates multiple nodes
 	if archiveId, hasArchiveNode := params["unpack_node"]; hasArchiveNode {
 		ns, err := node.CreateNodesFromArchive(u, params, files, archiveId)
+		if err != nil && err.Error() == e.UnAuth {
+			logger.Error("err@node_Create: (node.CreateNodesFromArchive) id=" + archiveId + ": " + e.UnAuth)
+			return responder.RespondWithError(ctx, http.StatusUnauthorized, e.UnAuth)
+		}
 		if err != nil {
 			err_msg := "err@node_Create: (node.CreateNodesFromArchive) " + err.Error()
 			logger.Error(err_msg)

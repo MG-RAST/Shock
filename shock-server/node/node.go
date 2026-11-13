@@ -202,6 +202,12 @@ func CreateNodesFromArchive(u *user.User, params map[string]string, files file.F
 	if err != nil {
 		return nil, err
 	}
+	// caller needs read access to the archive node
+	rights := archiveNode.Acl.Check(u.Uuid)
+	prights := archiveNode.Acl.Check("public")
+	if rights["read"] == false && u.Admin == false && archiveNode.Acl.Owner != u.Uuid && prights["read"] == false {
+		return nil, errors.New(e.UnAuth)
+	}
 	if archiveNode.File.Size == 0 {
 		return nil, errors.New("parent archive node has no file")
 	}

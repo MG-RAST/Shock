@@ -14,6 +14,12 @@ import (
 )
 
 func AsyncIndexer(idxType string, nid string, colNum int, ctx context.Context) {
+	// column indexes are named column<colNum>; the lock uses the same name
+	isColumn := idxType == "column"
+	if isColumn {
+		idxType = fmt.Sprintf("%s%d", idxType, colNum)
+	}
+
 	// use function closure to get current value of err at return time
 	var err error
 	defer func() {
@@ -40,8 +46,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, ctx context.Context) {
 			return
 		}
 		indexFormat = "bai"
-	} else if idxType == "column" {
-		idxType = fmt.Sprintf("%s%d", idxType, colNum)
+	} else if isColumn {
 		f, err = os.Open(n.FilePath())
 		if err != nil {
 			return
@@ -105,7 +110,11 @@ func AsyncIndexer(idxType string, nid string, colNum int, ctx context.Context) {
 			return
 		}
 	} else if n.File.Size > 0 {
-		newIndexer := index.Indexers[idxType] // newIndexer is only a constructor function
+		newIndexer, ok := index.Indexers[idxType] // newIndexer is only a constructor function
+		if !ok {
+			err = fmt.Errorf("invalid index type: %s", idxType)
+			return
+		}
 		f, err = os.Open(n.FilePath())
 		if err != nil {
 			return

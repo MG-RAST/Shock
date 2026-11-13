@@ -317,7 +317,12 @@ func IndexTypedRequest(ctx context.Context) {
 			return
 		}
 
-		go node.AsyncIndexer(idxType, nid, colNum, ctx)
+		// column indexes are built by the "column" indexer, which names them column<colNum>
+		asyncType := idxType
+		if colNum > 0 {
+			asyncType = "column"
+		}
+		go node.AsyncIndexer(asyncType, nid, colNum, ctx)
 		responder.RespondOK(ctx)
 
 	default:
