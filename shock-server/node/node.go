@@ -378,6 +378,7 @@ func (node *Node) deleteFiles() (err error) {
 			}
 		}
 	}
+	node.pinCacheFor(newDataFilePath)
 
 	// we shoudl really delete the index files as well
 	logger.Debug(1, "(Node->DeleteFiles) we still need to delete the index files!")
@@ -450,6 +451,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 			}
 		}
 	}
+	keepCacheDir := node.pinCacheFor(newDataFilePath)
 
 	err = dbDelete(bson.M{"id": node.Id})
 	if err != nil {
@@ -460,6 +462,9 @@ func (node *Node) Delete() (deleted bool, err error) {
 	if err != nil {
 		logger.Debug(2, "(Node->Delete) we failed to delete %s from disk", node.Id, err.Error())
 		return
+	}
+	if !keepCacheDir {
+		node.removeCacheDir()
 	}
 	deleted = true
 	return

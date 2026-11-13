@@ -122,6 +122,25 @@ func (l *NodeLocker) LockNode(id string) (err error) {
 	return
 }
 
+// TryLockNode locks the node if it is free and reports whether it did; it never waits
+func (l *NodeLocker) TryLockNode(id string) bool {
+	l.Lock()
+	defer l.Unlock()
+	n, ok := l.nodes[id]
+	if !ok {
+		n = NewNodeLock(id)
+		l.nodes[id] = n
+	}
+	select {
+	case <-n.writeLock:
+		n.IsLocked = true
+		n.Updated = time.Now()
+		return true
+	default:
+		return false
+	}
+}
+
 func (l *NodeLocker) UnlockNode(id string) {
 	l.Lock()
 	defer l.Unlock()

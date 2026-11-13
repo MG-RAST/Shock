@@ -358,10 +358,15 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	// else set in transit and retrieve file from location
 	if err == nil {
 		logger.Errorf("(%s) No error opening file %s [logger]", fn, uuid)
+		cache.Touch(uuid) // before the transit check: an eviction holding the transit map sees this access
 		if !nodeInstance.CheckTransit() {
-
-			logger.Errorf("(%s) File for %s present and not in transit [logger]", fn, uuid)
-			return f, err
+			// the file can have been evicted between the open and the transit check; then fetch it again
+			if _, err = os.Stat(filepath); err == nil {
+				logger.Errorf("(%s) File for %s present and not in transit [logger]", fn, uuid)
+				return f, err
+			}
+			f.Close()
+			f = nil
 		} else {
 			logger.Errorf("(%s) File in transit - check in transit loop  %s  [logger]", fn, uuid)
 			for true {
@@ -383,7 +388,8 @@ func FMOpen(filepath string) (f *os.File, err error) {
 				time.Sleep(10 * time.Second)
 			}
 		}
-	} else {
+	}
+	if err != nil {
 		// file not found or not in transit
 		logger.Errorf("(%s) Error opening file %s: %v [logger]", fn, uuid, err)
 

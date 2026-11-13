@@ -78,23 +78,12 @@ MainLoop:
 				continue MainLoop
 			}
 		}
-	CacheMapLoop:
-		// start a FILE REAPER that loops thru CacheMap[*]
-		for ID := range cache.CacheMap {
-			logger.Debug(3, "(Reaper-->CacheMapLoop) checking %s in cache\n", ID)
-
-			now := time.Now()
-			lru := cache.CacheMap[ID].Access
-			diff := now.Sub(lru)
-
-			// we use a very simple scheme for caching initially (file not used for 1 day)
-			if diff.Hours() < float64(conf.CACHE_TTL) {
-				logger.Debug(3, "Reaper-->CacheMapLoop) not deleting %s from cache it was last accessed %s hours ago\n", ID, diff.Hours())
-				continue CacheMapLoop
+		// FILE REAPER: evict cache copies not accessed for cache_ttl hours (see cache.Remove for what is kept)
+		for _, ID := range cache.Expired(time.Duration(conf.CACHE_TTL) * time.Hour) {
+			logger.Debug(3, "(Reaper-->CacheMapLoop) %s not accessed for %d hours, evicting", ID, conf.CACHE_TTL)
+			if err := cache.Remove(ID); err != nil {
+				logger.Errorf("(Reaper-->CacheMapLoop) %s", err.Error())
 			}
-
-			cache.Remove(ID)
-			logger.Errorf("(Reaper-->CacheMapLoop) cannot delete %s from cache [This should not happen!!]", ID)
 		}
 	}
 	return
