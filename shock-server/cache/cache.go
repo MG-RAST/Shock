@@ -250,6 +250,48 @@ func Pin(id string, referrer string) (err error) {
 	return ioutil.WriteFile(filepath.Join(dir, id+pinSuffix), []byte(referrer+"\n"), 0644)
 }
 
+// Unpin removes the pin marker of id if it was written for referrer (a takeover that was undone)
+func Unpin(id string, referrer string) (err error) {
+	dir, ok := NodeDir(id)
+	if !ok {
+		return
+	}
+	marker := filepath.Join(dir, id+pinSuffix)
+	b, err := ioutil.ReadFile(marker)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return
+	}
+	if string(b) != referrer+"\n" {
+		return fmt.Errorf("(Cache-->Unpin) %s was written for %q, not for %s; keeping it", marker, strings.TrimSpace(string(b)), referrer)
+	}
+	return os.Remove(marker)
+}
+
+// HoldsData reports whether the cache node dir of id has a *.data entry at its top level. A cache
+// node dir that cannot be read counts as holding data; a missing one does not.
+func HoldsData(id string) bool {
+	dir, ok := NodeDir(id)
+	if !ok {
+		return false
+	}
+	entries, err := ioutil.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".data") {
+			return true
+		}
+	}
+	return false
+}
+
 func isPinned(cacheNodeDir string, id string) bool {
 	_, err := os.Lstat(filepath.Join(cacheNodeDir, id+pinSuffix))
 	return err == nil

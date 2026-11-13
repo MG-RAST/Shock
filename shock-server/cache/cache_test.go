@@ -692,3 +692,59 @@ func TestAddAndTouchSetAccess(t *testing.T) {
 	CacheMap = nil
 	Add(idB, 1) // no cache configured: no panic
 }
+
+func TestUnpin(t *testing.T) {
+	e := setup(t)
+	e.s3Copy(idA)
+	marker := filepath.Join(e.cacheDir(idA), idA+pinSuffix)
+	if err := Unpin(idA, "/x"); err != nil { // no marker: nothing to do
+		t.Fatalf("Unpin without marker: %v", err)
+	}
+	if err := Pin(idA, "/x"); err != nil {
+		t.Fatal(err)
+	}
+	// a marker written for another referrer is kept
+	if err := Unpin(idA, "/y"); err == nil {
+		t.Error("Unpin removed a marker written for another referrer")
+	}
+	e.want(marker, true)
+	if err := Unpin(idA, "/x"); err != nil {
+		t.Fatal(err)
+	}
+	e.want(marker, false)
+	e.want(filepath.Join(e.cacheDir(idA), idA+".data"), true)
+	if err := Unpin("not-a-uuid", "/x"); err != nil {
+		t.Errorf("Unpin of a non-uuid: %v", err)
+	}
+}
+
+func TestHoldsData(t *testing.T) {
+	e := setup(t)
+	if HoldsData(idA) {
+		t.Error("missing cache dir holds data")
+	}
+	e.mkdir(filepath.Join(e.cacheDir(idA), "idx")) // what ShockImport in master mode leaves behind
+	e.write(filepath.Join(e.cacheDir(idA), "idx", "record.idx"), "idx")
+	if HoldsData(idA) {
+		t.Error("cache dir without .data holds data")
+	}
+	e.write(filepath.Join(e.cacheDir(idA), idA+".data"), "data")
+	if !HoldsData(idA) {
+		t.Error(".data not seen")
+	}
+	os.Remove(filepath.Join(e.cacheDir(idA), idA+".data"))
+	e.link("/nonexistent", filepath.Join(e.cacheDir(idA), "x.data")) // a dangling .data entry counts too
+	if !HoldsData(idA) {
+		t.Error("dangling .data symlink not seen")
+	}
+	if os.Geteuid() != 0 {
+		os.Chmod(e.cacheDir(idA), 0300) // unreadable: counts as holding data
+		defer os.Chmod(e.cacheDir(idA), 0755)
+		if !HoldsData(idA) {
+			t.Error("unreadable cache dir does not count as holding data")
+		}
+	}
+	if HoldsData("not-a-uuid") {
+		t.Error("non-uuid holds data")
+	}
+}

@@ -113,10 +113,11 @@ func GetFileHandle(filepath string) (f *os.File, err error) {
 	}
 
 	uuid := match[0]
-	nodeInstance, lerr := Load(uuid)
+	nodeInstance, lerr := loadNode(uuid)
 
 	if lerr != nil {
-		logger.Errorf("(%s) Error initializing node for %s : %v", fn, uuid, lerr)
+		err = fmt.Errorf("(%s) cannot load node %s for %s: %s", fn, uuid, filepath, lerr.Error())
+		logger.Errorf("%s", err.Error())
 		return
 	}
 
@@ -341,10 +342,13 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	ext := path.Ext(filepath)                     // identify extension
 	filename := strings.TrimSuffix(filepath, ext) // find filename
 	uuid := path.Base(filename)                   // implement basename cmd
-	nodeInstance, lerr := Load(uuid)
+	nodeInstance, lerr := loadNode(uuid)
 
 	if lerr != nil {
-		logger.Errorf("(%s) Error initializing node for %s : %v", fn, uuid, lerr)
+		// e.g. the source node of a copy is gone; there is nothing to check transit or download for
+		err = fmt.Errorf("(%s) cannot load node %s for %s: %s", fn, uuid, filepath, lerr.Error())
+		logger.Errorf("%s", err.Error())
+		return
 	}
 
 	logger.Errorf("(%s) Trying to open file for %s (%s) [logger]", fn, uuid, filepath)
@@ -782,6 +786,11 @@ func S3Import(uuid string, nodeInstance *Node, location *conf.LocationConfig, fi
 	match := re.FindAll([]byte(out), -1)
 
 	// md5sum, _ = regexp.MatchString(`, out)
+	if len(match) == 0 || len(match[0]) < 32 {
+		err = fmt.Errorf("(%s) no md5 sum for %s (%s): output %q", functionName, uuid, filepath, out)
+		log.Printf("%s\n", err.Error())
+		return
+	}
 	md5sum = strings.TrimRight(string(match[0][0:32]), "\r\n")
 	log.Printf("(%s) md5 for %s: %s (%s)\n", functionName, uuid, out, err)
 	log.Printf("(%s) md5 command: %s\n", functionName, cmd)
