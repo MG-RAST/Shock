@@ -420,6 +420,9 @@ func main() {
 
 	node.InitReaper()
 	node.InitUploader()
+	if err = cache.Initialize(); err != nil {
+		logger.Error("Err@cache.Initialize: " + err.Error())
+	}
 	cache.InitCacheReaper()
 
 	err = versions.Initialize()

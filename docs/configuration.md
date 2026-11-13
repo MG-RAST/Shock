@@ -142,7 +142,7 @@ name=unique:true,dropDups:true,sparse:false
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | cache_path | string | "" | Path to cache directory. If set, the system will function as a cache |
-| cache_ttl | string | "24H" | Time before cached files are eligible for eviction. Formats: `30M` (minutes), `24H` (hours), `7D` (days) |
+| cache_ttl | string | "" (reaper off) | Time without access after which a cached copy is evicted if the node has a Persistent location (or no longer exists). Formats: `30M` (minutes), `24H` (hours), `7D` (days); a plain number (`1`) means hours |
 | auto_upload | bool | false | Automatically upload files to the default remote location after creation |
 | default_location | string | "" | Location ID (from Locations.yaml) used as the target for auto-upload |
 | upload_workers | int | 3 | Number of concurrent upload workers for auto-upload |

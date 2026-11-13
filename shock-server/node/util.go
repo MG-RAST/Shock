@@ -188,9 +188,9 @@ LocationLoop:
 		duration := time.Now().Sub(begin)
 		logger.Infof("(FMOpen) %s downloaded, UUID: %s, duration: %d, size:%d", locationConfig.Type, uuid, int(duration.Seconds()), int(nodeInstance.File.Size))
 
-		// Update cache access time for newly downloaded file
+		// register the new copy with the cache reaper
 		if conf.PATH_CACHE != "" {
-			cache.Touch(uuid)
+			cache.Add(uuid, nodeInstance.File.Size)
 		}
 
 		// exit the loop

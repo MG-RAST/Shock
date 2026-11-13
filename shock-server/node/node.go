@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
@@ -537,8 +538,27 @@ func (node *Node) Delete() (deleted bool, err error) {
 		logger.Debug(2, "(Node->Delete) we failed to delete %s from disk: %s", node.Id, err.Error())
 		return
 	}
+	node.removeCachedCopy(newDataFilePath)
 	deleted = true
 	return
+}
+
+// removeCachedCopy deletes the cache node directory of the deleted node. If
+// a copy node took over the data file (takeover is its new path) and the file
+// is a symlink into that directory, the directory is kept for the copy node.
+func (node *Node) removeCachedCopy(takeover string) {
+	if conf.PATH_CACHE == "" {
+		return
+	}
+	if takeover != "" && cache.LinksInto(takeover, node.Id) {
+		if err := cache.Keep(node.Id); err != nil {
+			logger.Errorf("(Node->Delete) cannot mark cache directory of %s as kept: %s", node.Id, err.Error())
+		}
+		return
+	}
+	if err := cache.Remove(node.Id); err != nil {
+		logger.Errorf("(Node->Delete) cannot remove cached copy of %s: %s", node.Id, err.Error())
+	}
 }
 
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************

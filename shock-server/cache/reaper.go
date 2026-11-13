@@ -10,8 +10,16 @@ import (
 )
 
 var (
-	CacheReaper  *CacheCleanup
-	TTLRegex     = regexp.MustCompile(`^(\d+)(M|H|D)$`)
+	CacheReaper *CacheCleanup
+	// TTLRegex matches a cache TTL: a number with unit M, H or D, or a plain
+	// number of hours (the format of cache_ttl in older configurations).
+	TTLRegex = regexp.MustCompile(`^(\d+)(M|H|D)?$`)
+
+	// EvictionGuard decides whether the reaper may evict the cached copy of
+	// node id; the node package installs it (node.InitReaper). When it returns
+	// true the node is reserved for the eviction until release is called.
+	// Without a guard the reaper evicts nothing.
+	EvictionGuard func(id string) (evict bool, release func())
 )
 
 // CacheCleanup handles periodic cleanup of expired cache items
@@ -33,7 +41,7 @@ func InitCacheReaper() {
 
 	ttl := ParseTTL(conf.CACHE_TTL)
 	if ttl == 0 {
-		logger.Errorf("(InitCacheReaper) Invalid CACHE_TTL format: %s (expected format: 24H, 7D, 30M)", conf.CACHE_TTL)
+		logger.Errorf("(InitCacheReaper) Invalid CACHE_TTL format: %s (expected format: 24H, 7D, 30M or hours, e.g. 1)", conf.CACHE_TTL)
 		return
 	}
 
@@ -41,7 +49,7 @@ func InitCacheReaper() {
 		ttl: ttl,
 	}
 
-	logger.Infof("(InitCacheReaper) CacheReaper initialized with TTL: %s", conf.CACHE_TTL)
+	logger.Infof("(InitCacheReaper) CacheReaper initialized with TTL: %s", ttl)
 }
 
 // Handle runs the cache cleanup loop
@@ -58,48 +66,64 @@ func (cr *CacheCleanup) Handle() {
 	}
 }
 
+// expired reports whether the CacheMap entry of uuid exists and has not been
+// accessed (or, without an access time, created) within the TTL.
+func (cr *CacheCleanup) expired(uuid string, now time.Time) bool {
+	CacheMapLock.RLock()
+	defer CacheMapLock.RUnlock()
+	item, ok := CacheMap[uuid]
+	if !ok {
+		return false
+	}
+	itemTime := item.Access
+	if itemTime.IsZero() {
+		itemTime = item.CreatedOn
+	}
+	return now.Sub(itemTime) > cr.ttl
+}
+
 // cleanExpiredCache removes cache items older than TTL
 func (cr *CacheCleanup) cleanExpiredCache() {
-	if CacheMap == nil {
+	if EvictionGuard == nil {
 		return
 	}
 
 	now := time.Now()
-	expiredItems := []string{}
-
-	// Collect expired items (read lock)
+	candidates := []string{}
 	CacheMapLock.RLock()
-	for uuid, item := range CacheMap {
-		// Use Access time if available, otherwise use CreatedOn
-		itemTime := item.Access
-		if itemTime.IsZero() {
-			itemTime = item.CreatedOn
-		}
-
-		age := now.Sub(itemTime)
-		if age > cr.ttl {
-			expiredItems = append(expiredItems, uuid)
-			logger.Debug(2, "(CacheReaper) Item %s expired (age: %s, ttl: %s)", uuid, age, cr.ttl)
-		}
+	for uuid := range CacheMap {
+		candidates = append(candidates, uuid)
 	}
 	CacheMapLock.RUnlock()
 
-	// Remove expired items
-	for _, uuid := range expiredItems {
-		err := Remove(uuid)
-		if err != nil {
-			logger.Errorf("(CacheReaper) Failed to remove expired item %s: %s", uuid, err.Error())
-		} else {
-			logger.Infof("(CacheReaper) Removed expired cache item: %s", uuid)
+	removed := 0
+	for _, uuid := range candidates {
+		if !cr.expired(uuid, now) {
+			continue
 		}
+		evict, release := EvictionGuard(uuid)
+		if !evict {
+			logger.Debug(2, "(CacheReaper) keeping expired item %s (in use or no persistent location)", uuid)
+			continue
+		}
+		// a read may have touched the entry while the guard waited for the node
+		if cr.expired(uuid, time.Now()) {
+			if err := Remove(uuid); err != nil {
+				logger.Errorf("(CacheReaper) Failed to remove expired item %s: %s", uuid, err.Error())
+			} else {
+				removed++
+			}
+		}
+		release()
 	}
 
-	if len(expiredItems) > 0 {
-		logger.Infof("(CacheReaper) Cleaned up %d expired cache items", len(expiredItems))
+	if removed > 0 {
+		logger.Infof("(CacheReaper) Cleaned up %d expired cache items", removed)
 	}
 }
 
-// ParseTTL parses a TTL string like "24H", "7D", "30M" into a time.Duration
+// ParseTTL parses a TTL string like "24H", "7D", "30M" into a time.Duration;
+// a plain number ("1") means hours.
 func ParseTTL(ttlStr string) time.Duration {
 	matches := TTLRegex.FindStringSubmatch(ttlStr)
 	if matches == nil {
@@ -111,11 +135,10 @@ func ParseTTL(ttlStr string) time.Duration {
 		return 0
 	}
 
-	unit := matches[2]
-	switch unit {
+	switch matches[2] {
 	case "M":
 		return time.Duration(value) * time.Minute
-	case "H":
+	case "H", "":
 		return time.Duration(value) * time.Hour
 	case "D":
 		return time.Duration(value) * 24 * time.Hour

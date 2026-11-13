@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
@@ -17,6 +18,53 @@ var (
 
 func InitReaper() {
 	Ttl = NewNodeReaper()
+	cache.EvictionGuard = cacheEvictionGuard
+}
+
+// cacheEvictionGuard is the cache.EvictionGuard of the server. The cached copy
+// of node id may be evicted when the node no longer exists in the database or
+// has a location configured as Persistent, from which FMOpen downloads it
+// again. While the eviction runs the node is reserved: the node lock (held by
+// Delete, updates, uploads and index builds, which write into the node
+// directories) is taken, and the node is marked in transit, so FMOpen waits
+// instead of downloading into the cache directory being removed. A node that
+// is already in transit (a download is running) is not evicted.
+func cacheEvictionGuard(id string) (evict bool, release func()) {
+	if err := locker.NodeLockMgr.LockNode(id); err != nil {
+		logger.Errorf("(CacheReaper) cannot lock node %s: %s", id, err.Error())
+		return false, nil
+	}
+	TransitMapMutex.Lock()
+	if _, busy := conf.TransitMap[id]; busy {
+		TransitMapMutex.Unlock()
+		locker.NodeLockMgr.UnlockNode(id)
+		return false, nil
+	}
+	conf.TransitMap[id] = struct{}{}
+	TransitMapMutex.Unlock()
+	release = func() {
+		TransitMapMutex.Lock()
+		delete(conf.TransitMap, id)
+		TransitMapMutex.Unlock()
+		locker.NodeLockMgr.UnlockNode(id)
+	}
+
+	n, err := Load(id)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return true, release // orphan: the cache directory is all that is left
+		}
+		logger.Errorf("(CacheReaper) cannot load node %s: %s", id, err.Error())
+		release()
+		return false, nil
+	}
+	for _, loc := range n.Locations {
+		if lc, ok := conf.LocationsMap[loc.ID]; ok && lc.Persistent {
+			return true, release
+		}
+	}
+	release()
+	return false, nil
 }
 
 type NodeReaper struct{}
