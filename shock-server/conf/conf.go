@@ -111,6 +111,8 @@ var (
 	ADMIN_EMAIL string
 	ADMIN_USERS string
 	AdminUsers  []string
+	DELEGATES   string
+	Delegates   []string
 
 	// Permissions for anonymous user
 	ANON_READ   bool
@@ -351,7 +353,7 @@ func Print() {
 			fmt.Printf("\n")
 		}
 	}
-	fmt.Printf("##### Admin #####\nusers:\t%s\n\n", ADMIN_USERS)
+	fmt.Printf("##### Admin #####\nusers:\t%s\ndelegates:\t%s\n\n", ADMIN_USERS, DELEGATES)
 	fmt.Printf("##### Paths #####\nsite:\t%s\ndata:\t%s\nlogs:\t%s\nlocal_paths:\t%s\ncache_path:\t%s\n\n", PATH_SITE, PATH_DATA, PATH_LOGS, PATH_LOCAL, PATH_CACHE)
 	if SSL {
 		fmt.Printf("##### SSL enabled #####\n")
@@ -389,6 +391,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	// Admin
 	c_store.AddString(&ADMIN_EMAIL, "", "Admin", "email", "", "")
 	c_store.AddString(&ADMIN_USERS, "", "Admin", "users", "", "")
+	c_store.AddString(&DELEGATES, "", "Admin", "delegates", "", "users that may create nodes owned by another user (POST /node owner=<username>)")
 
 	// Access-Control
 	c_store.AddBool(&ANON_READ, true, "Anonymous", "read", "", "")
@@ -511,6 +514,14 @@ func ParseConfiguration() (err error) {
 		}
 	}
 
+	// get delegates
+	Delegates = nil
+	for _, name := range strings.Split(DELEGATES, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			Delegates = append(Delegates, name)
+		}
+	}
+
 	// parse OAuth settings if used
 	if AUTH_OAUTH_URL_STR != "" && AUTH_OAUTH_BEARER_STR != "" {
 		ou := strings.Split(AUTH_OAUTH_URL_STR, ",")
@@ -544,6 +555,19 @@ func ParseConfiguration() (err error) {
 	PATH_CACHE = CleanPath(PATH_CACHE)
 
 	return
+}
+
+// IsDelegate reports whether username is listed in [Admin] delegates.
+func IsDelegate(username string) bool {
+	if username == "" {
+		return false
+	}
+	for _, d := range Delegates {
+		if d == username {
+			return true
+		}
+	}
+	return false
 }
 
 func CleanPath(p string) string {

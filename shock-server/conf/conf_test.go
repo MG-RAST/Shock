@@ -415,3 +415,46 @@ func TestMongoHostsForDisplay(t *testing.T) {
 		assert.Equal(t, want, conf.MongoHostsForDisplay(), in)
 	}
 }
+
+// TestParseConfigurationDelegates verifies [Admin] delegates parsing and IsDelegate.
+func TestParseConfigurationDelegates(t *testing.T) {
+	originalAdminUsers := conf.ADMIN_USERS
+	originalDelegates := conf.DELEGATES
+	originalLogOutput := conf.LOG_OUTPUT
+	defer func() {
+		conf.ADMIN_USERS = originalAdminUsers
+		conf.DELEGATES = originalDelegates
+		conf.LOG_OUTPUT = originalLogOutput
+		conf.Delegates = nil
+	}()
+	conf.ADMIN_USERS = ""
+	conf.LOG_OUTPUT = "console"
+
+	conf.DELEGATES = " gowe, ragstack ,,"
+	assert.NoError(t, conf.ParseConfiguration())
+	assert.Equal(t, []string{"gowe", "ragstack"}, conf.Delegates)
+	assert.True(t, conf.IsDelegate("gowe"))
+	assert.True(t, conf.IsDelegate("ragstack"))
+	assert.False(t, conf.IsDelegate("Gowe"))
+	assert.False(t, conf.IsDelegate("awilke@bvbrc"))
+	assert.False(t, conf.IsDelegate(""))
+
+	// parsing again replaces the list
+	conf.DELEGATES = ""
+	assert.NoError(t, conf.ParseConfiguration())
+	assert.Empty(t, conf.Delegates)
+	assert.False(t, conf.IsDelegate("gowe"))
+	assert.False(t, conf.IsDelegate(""))
+}
+
+// TestDelegatesDefault verifies that [Admin] delegates defaults to empty.
+func TestDelegatesDefault(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+
+	conf.DELEGATES = "x"
+	_, err := conf.GetConfiguration(conf.NewINI())
+	assert.NoError(t, err)
+	assert.Equal(t, "", conf.DELEGATES)
+}

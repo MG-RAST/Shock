@@ -159,7 +159,32 @@ func CheckSourcesReadable(u *user.User, ids []string) (err error) {
 	return
 }
 
+// setCreatorAcl sets the ACL of a new node created by u. Without owner, u owns
+// the node with read, write and delete rights. With owner (a delegate creating
+// a node on owner's behalf), owner gets those rights and u keeps read and
+// write only.
+func setCreatorAcl(node *Node, u *user.User, owner *user.User) {
+	if owner == nil {
+		node.Acl.SetOwner(u.Uuid)
+		node.Acl.Set(u.Uuid, acl.Rights{"read": true, "write": true, "delete": true})
+		return
+	}
+	node.Acl.UnSet(u.Uuid, acl.Rights{"delete": true})
+	node.Acl.SetOwner(owner.Uuid)
+	node.Acl.Set(owner.Uuid, acl.Rights{"read": true, "write": true, "delete": true})
+	if u.Uuid != owner.Uuid {
+		node.Acl.Set(u.Uuid, acl.Rights{"read": true, "write": true})
+	}
+}
+
 func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFiles) (node *Node, err error) {
+	return CreateNodeUploadFor(u, nil, params, files)
+}
+
+// CreateNodeUploadFor is CreateNodeUpload with an optional owner: a non-nil
+// owner owns the new node (see setCreatorAcl). Access to source nodes is
+// checked for u.
+func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]string, files file.FormFiles) (node *Node, err error) {
 	// if copying node or creating subset node from parent, check if user has rights to the original node
 
 	checkSumMD5, hasCheckSumMD5 := params["checksum-md5"] //TODO make checksum generic using strings.Split("-") ?
@@ -224,8 +249,7 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 	node = New("")
 	node.Type = "basic"
 
-	node.Acl.SetOwner(u.Uuid)
-	node.Acl.Set(u.Uuid, acl.Rights{"read": true, "write": true, "delete": true})
+	setCreatorAcl(node, u, owner)
 
 	err = node.Mkdir()
 	if err != nil {
@@ -243,6 +267,12 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 }
 
 func CreateNodesFromArchive(u *user.User, params map[string]string, files file.FormFiles, archiveId string) (nodes []*Node, err error) {
+	return CreateNodesFromArchiveFor(u, nil, params, files, archiveId)
+}
+
+// CreateNodesFromArchiveFor is CreateNodesFromArchive with an optional owner
+// of the new nodes (see setCreatorAcl).
+func CreateNodesFromArchiveFor(u *user.User, owner *user.User, params map[string]string, files file.FormFiles, archiveId string) (nodes []*Node, err error) {
 	// get parent node
 	archiveNode, err := Load(archiveId)
 	if err != nil {
@@ -303,9 +333,8 @@ func CreateNodesFromArchive(u *user.User, params map[string]string, files file.F
 			// copy over acls from parent node
 			node.Acl = archiveNode.Acl
 		}
-		// this user needs to be owner of new nodes
-		node.Acl.SetOwner(u.Uuid)
-		node.Acl.Set(u.Uuid, acl.Rights{"read": true, "write": true, "delete": true})
+		// this user (or the delegate's owner) needs to be owner of new nodes
+		setCreatorAcl(node, u, owner)
 
 		if err = node.Mkdir(); err != nil {
 			return nil, err

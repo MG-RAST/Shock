@@ -44,3 +44,35 @@ func TestCheckSourcesReadableNoIds(t *testing.T) {
 	// no ids: nothing to check and no database access
 	assert.NoError(t, CheckSourcesReadable(&user.User{Uuid: "u"}, nil))
 }
+
+func TestSetCreatorAcl(t *testing.T) {
+	creator := &user.User{Uuid: "creator"}
+	full := acl.Rights{"read": true, "write": true, "delete": true}
+
+	// no owner: the creator owns the node with full rights
+	n := New("")
+	setCreatorAcl(n, creator, nil)
+	assert.Equal(t, "creator", n.Acl.Owner)
+	assert.Equal(t, full, n.Acl.Check("creator"))
+
+	// delegate: owner gets full rights, the delegate read and write only
+	n = New("")
+	setCreatorAcl(n, creator, &user.User{Uuid: "owner"})
+	assert.Equal(t, "owner", n.Acl.Owner)
+	assert.Equal(t, full, n.Acl.Check("owner"))
+	assert.Equal(t, acl.Rights{"read": true, "write": true, "delete": false}, n.Acl.Check("creator"))
+
+	// a preserved ACL granting the delegate delete loses that right
+	n = New("")
+	n.Acl.Set("creator", full)
+	n.Acl.Set("other", acl.Rights{"read": true})
+	setCreatorAcl(n, creator, &user.User{Uuid: "owner"})
+	assert.Equal(t, acl.Rights{"read": true, "write": true, "delete": false}, n.Acl.Check("creator"))
+	assert.Equal(t, acl.Rights{"read": true, "write": false, "delete": false}, n.Acl.Check("other"))
+
+	// delegate naming itself as owner: same as no owner
+	n = New("")
+	setCreatorAcl(n, creator, creator)
+	assert.Equal(t, "creator", n.Acl.Owner)
+	assert.Equal(t, full, n.Acl.Check("creator"))
+}

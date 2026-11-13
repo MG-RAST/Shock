@@ -2,7 +2,9 @@ package node
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -54,6 +56,13 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		ownerName, hasOwner, oerr := ownerParam(u, r, nil)
+		if oerr != nil {
+			logger.Error("err@node_Create: " + oerr.Error())
+			responder.RespondWithError(w, r, http.StatusBadRequest, oerr.Error())
+			return
+		}
+
 		// If not multipart/form-data it will try to read the Body of the
 		// request. If the Body is not empty it will create a file from
 		// the Body contents. If the Body is empty it will create an empty
@@ -68,7 +77,16 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		n, cn_err := node.CreateNodeUpload(u, params, files)
+		var owner *user.User
+		if hasOwner {
+			if owner, err = lookupOwner(ownerName); err != nil {
+				err_msg := "err@node_Create: (lookupOwner) " + err.Error()
+				logger.Error(err_msg)
+				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+				return
+			}
+		}
+		n, cn_err := node.CreateNodeUploadFor(u, owner, params, files)
 
 		if cn_err != nil {
 			err_msg := "err@node_Create: (node.CreateNodeUpload) " + cn_err.Error()
@@ -88,6 +106,13 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+	}
+
+	ownerName, hasOwner, err := ownerParam(u, r, params)
+	if err != nil {
+		logger.Error("err@node_Create: " + err.Error())
+		responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	// special case, create preauth download url from list of ids
@@ -181,9 +206,18 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var owner *user.User
+	if hasOwner {
+		if owner, err = lookupOwner(ownerName); err != nil {
+			err_msg := "err@node_Create: (lookupOwner) " + err.Error()
+			logger.Error(err_msg)
+			responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+			return
+		}
+	}
 	// special case, creates multiple nodes
 	if archiveId, hasArchiveNode := params["unpack_node"]; hasArchiveNode {
-		ns, err := node.CreateNodesFromArchive(u, params, files, archiveId)
+		ns, err := node.CreateNodesFromArchiveFor(u, owner, params, files, archiveId)
 		if err != nil {
 			err_msg := "err@node_Create: (node.CreateNodesFromArchive) " + err.Error()
 			logger.Error(err_msg)
@@ -194,7 +228,7 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Create node
-	n, err := node.CreateNodeUpload(u, params, files)
+	n, err := node.CreateNodeUploadFor(u, owner, params, files)
 	if errors.Is(err, node.ErrSourceUnauthorized) {
 		logger.Error("err@node_Create: (node.CreateNodeUpload) " + err.Error())
 		responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
@@ -207,4 +241,39 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	responder.RespondWithData(w, r, n)
+}
+
+// ownerUsername matches the usernames accepted by the owner parameter.
+var ownerUsername = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$`)
+
+// ownerParam returns the optional owner parameter of POST /node, read from the
+// form or, when the form has none, from the query string. Only delegates may
+// set it, and it must be a username (not "public" or a uuid).
+func ownerParam(u *user.User, r *http.Request, params map[string]string) (name string, has bool, err error) {
+	if name, has = params["owner"]; !has {
+		if _, has = r.URL.Query()["owner"]; has {
+			name = r.URL.Query().Get("owner")
+		}
+	}
+	if !has {
+		return
+	}
+	if !conf.IsDelegate(u.Username) {
+		return "", false, errors.New("owner requires the delegate role")
+	}
+	if !ownerUsername.MatchString(name) || name == "public" || util.IsUUID(name) {
+		return "", false, fmt.Errorf("invalid owner %q: must be a username", name)
+	}
+	return
+}
+
+// lookupOwner returns the user named by the owner parameter, creating the user
+// record if the username is unknown so data can be given to a user before
+// their first login.
+func lookupOwner(name string) (owner *user.User, err error) {
+	owner = &user.User{Username: name}
+	if err = owner.SetMongoInfo(); err != nil {
+		return nil, err
+	}
+	return
 }
