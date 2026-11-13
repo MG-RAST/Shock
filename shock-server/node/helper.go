@@ -145,7 +145,8 @@ func getIndexFiles(id string) (files []string) {
 
 	files, err := filepath.Glob(indexpath + "/*")
 	if err != nil {
-		log.Fatal(err)
+		log.Println(err)
+		return nil
 	}
 
 	return

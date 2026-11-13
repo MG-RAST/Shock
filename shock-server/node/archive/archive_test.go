@@ -288,3 +288,40 @@ func TestFilesFromArchiveMkdirFails(t *testing.T) {
 		t.Fatalf("expected error, got %v", fileList)
 	}
 }
+
+// A directory entry below an existing file cannot be created: the MkdirAll error is returned.
+func TestFilesFromArchiveDirUnderFile(t *testing.T) {
+	cases := map[string][]entry{
+		"a,a/b": {
+			{name: "a", body: "file a\n"},
+			{name: "a/b", dir: true},
+			{name: "after.txt", body: "after\n"},
+		},
+		"a,a/b/c": {
+			{name: "a", body: "file a\n"},
+			{name: "a/b/c", dir: true},
+		},
+	}
+	for _, format := range []string{"tar", "tar.gz", "zip"} {
+		for cname, entries := range cases {
+			t.Run(format+"/"+cname, func(t *testing.T) {
+				root, archivePath := setup(t, build(t, format, entries))
+				defer os.RemoveAll(root)
+
+				fileList, unpackDir, err := FilesFromArchive(format, archivePath)
+				if err == nil {
+					t.Fatalf("expected error, got files %v", fileList)
+				}
+				if !strings.Contains(err.Error(), "not a directory") {
+					t.Errorf("unexpected error: %v", err)
+				}
+				if fileList != nil {
+					t.Errorf("expected no files, got %v", fileList)
+				}
+				if _, serr := os.Stat(filepath.Join(unpackDir, "after.txt")); serr == nil {
+					t.Errorf("entries after the failed directory were extracted")
+				}
+			})
+		}
+	}
+}

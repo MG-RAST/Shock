@@ -1,16 +1,12 @@
 package node
 
 import (
-	"archive/zip"
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
-	"log"
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
 	"reflect"
 	"strconv"
 	"time"
@@ -42,6 +38,11 @@ type responseWrapper struct {
 
 // GET: /node/{id}
 func (cr *NodeController) Read(id string, ctx context.Context) error {
+	// ?export is not part of the API
+	if _, ok := ctx.HttpRequest().URL.Query()["export"]; ok {
+		return responder.RespondWithError(ctx, http.StatusBadRequest, "export is not supported")
+	}
+
 	u, err := request.Authenticate(ctx.HttpRequest())
 	if err != nil && err.Error() != e.NoAuth {
 		return request.AuthError(err, ctx)
@@ -109,59 +110,6 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 		data = n.GetRestore()
 		// this shoudl return true/false
 		return responder.RespondWithData(ctx, data)
-	}
-
-	if _, ok := query["export"]; ok {
-
-		w := ctx.HttpResponseWriter()
-		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s.zip\"", n.Id))
-
-		nodeFilePath := n.FilePath()
-		absNodeDir := path.Dir(nodeFilePath)
-
-		zipWriter := zip.NewWriter(w)
-
-		err = filepath.Walk(absNodeDir, func(pathToFile string, info os.FileInfo, err error) error {
-			if info.IsDir() {
-				log.Printf("Skipping directory %s", pathToFile)
-			} else {
-
-				relativePath, _ := filepath.Rel(absNodeDir, pathToFile)
-				log.Printf("Adding file: %s\t%s\n", path.Base(relativePath), relativePath)
-
-				// Read file and write to response
-				dat, err := ioutil.ReadFile(pathToFile)
-				if err != nil {
-					fmt.Println(err)
-				}
-
-				// Add file to the archive.
-				f, err := zipWriter.Create(relativePath)
-				if err != nil {
-					fmt.Println(err)
-				}
-				_, err = f.Write(dat)
-				if err != nil {
-					log.Println(err)
-				}
-
-				// copy the file contents to the zip Writer
-				// _, err = io.Copy(cf, f)
-				// if err != nil {
-				// 	log.Fatal(err)
-				// }
-
-			}
-			return nil
-		})
-
-		// close the zip Writer to flush the contents to the ResponseWriter
-		err = zipWriter.Close()
-		if err != nil {
-			log.Fatal(err)
-		}
-		return nil
 	}
 
 	if _, ok := query["download_idx"]; ok {

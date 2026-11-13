@@ -88,6 +88,12 @@ func FilesFromArchive(format string, filePath string) (fileList []file.FormFile,
 
 // entryPath returns the location of archive entry name inside unpackDir.
 // Names that are empty, absolute, or whose cleaned form leaves the unpack dir ("..") are rejected.
+// EntryPath returns where an archive entry named name is written under dir,
+// or an error if the name is absolute or leaves dir.
+func EntryPath(dir string, name string) (string, error) {
+	return entryPath(dir, name)
+}
+
 func entryPath(unpackDir string, name string) (string, error) {
 	osName := filepath.FromSlash(name)
 	if osName == "" || filepath.IsAbs(osName) || strings.HasPrefix(osName, string(filepath.Separator)) {
@@ -161,7 +167,8 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 		case tar.TypeDir:
 			// handle directory
 			if merr := os.MkdirAll(path, 0777); merr != nil {
-				logger.Error("err:@node_untar: " + err.Error())
+				logger.Error("err:@node_untar: " + merr.Error())
+				return nil, merr
 			}
 		default:
 		}
@@ -192,7 +199,8 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 		if zf.FileInfo().IsDir() {
 			// handle directory
 			if merr := os.MkdirAll(path, 0777); merr != nil {
-				logger.Error("err:@node_untar: " + err.Error())
+				logger.Error("err:@node_untar: " + merr.Error())
+				return nil, merr
 			}
 		} else {
 			// open output file

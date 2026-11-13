@@ -29,6 +29,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/logger"
+	"github.com/MG-RAST/Shock/shock-server/node/archive"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
@@ -107,7 +108,8 @@ func GetFileHandle(filepath string) (f *os.File, err error) {
 	match := re.FindAllString(filepath, -1)
 
 	if match == nil {
-		log.Fatalln("(%s) Can not devine node id from path: %s", fn, filepath)
+		err = fmt.Errorf("(%s) Can not devine node id from path: %s", fn, filepath)
+		return
 	}
 
 	uuid := match[0]
@@ -562,7 +564,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(S3Download)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		err = fmt.Errorf("(S3Download)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -609,7 +611,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 	//logger.Infof("(S3Download) downloaded %d Bytes for %s into %s", numBytes, itemkey, tmpfile.Name())
 
 	if err != nil {
-		log.Fatalf("(S3Download) Unable to download item %q for %s, %s", itemkey, uuid, err.Error())
+		err = fmt.Errorf("(S3Download) Unable to download item %q for %s, %s", itemkey, uuid, err.Error())
 		//	logger.Infof("(S3Download) Unable to download item %q for %s, %s", itemkey, uuid, err.Error())
 
 		return
@@ -643,7 +645,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 	//index bits now
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(S3Download) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		err = fmt.Errorf("(S3Download) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -663,7 +665,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 			err = nil
 			return
 		}
-		log.Fatalf("(S3Download) Unable to download item %q for %s, %s", indexfile, uuid, err.Error())
+		err = fmt.Errorf("(S3Download) Unable to download item %q for %s, %s", indexfile, uuid, err.Error())
 		return
 	}
 	//logger.Infof("Downloaded: %s (%d Bytes) \n", file.Name(), numBytes)
@@ -799,7 +801,7 @@ func AzureDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		err = fmt.Errorf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -858,7 +860,7 @@ func AzureDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	// index bits now
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		err = fmt.Errorf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -901,7 +903,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		err = fmt.Errorf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -911,7 +913,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	ctx := context.Background()
 	client, err := storage.NewClient(ctx, option.WithAPIKey(location.SecretKey))
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)Failed to create GCloud client: %s", err)
+		err = fmt.Errorf("(GCloudStoreDownload)Failed to create GCloud client: %s", err)
 		return
 	}
 
@@ -924,7 +926,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	// read an object
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  blob not found: %s [Err: %s]", uuid, err.Error())
+		err = fmt.Errorf("(GCloudStoreDownload)  blob not found: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer reader.Close()
@@ -953,7 +955,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		err = fmt.Errorf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -965,7 +967,8 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	// read an object
 	reader, err = obj.NewReader(ctx)
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) blob not found: %s [Err: %s]", indexfile, err.Error())
+		err = fmt.Errorf("(GCloudStoreDownload) blob not found: %s [Err: %s]", indexfile, err.Error())
+		return
 	}
 	defer reader.Close()
 	_, err = io.Copy(tmpfile, reader)
@@ -1277,13 +1280,14 @@ func ShockImport(uuid string, nodeInstance *Node, location *conf.LocationConfig)
 
 	if uuid == "" || nodeInstance == nil {
 		logger.Errorf("(%s) FATAL: Missing uuid or node refenerence", fn)
-		log.Fatalf("(%s) Missing uuid or node refenerence", fn)
+		err = fmt.Errorf("(%s) Missing uuid or node refenerence", fn)
+		return
 	}
 
 	// temporary dest for zip file
 	tmpNodeFile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(%s) cannot create temporary file: %s [Err: %s]", fn, uuid, err.Error())
+		err = fmt.Errorf("(%s) cannot create temporary file: %s [Err: %s]", fn, uuid, err.Error())
 		return
 	}
 	defer tmpNodeFile.Close()
@@ -1328,14 +1332,14 @@ func ShockImport(uuid string, nodeInstance *Node, location *conf.LocationConfig)
 	_, err = io.Copy(tmpNodeFile, resp.Body)
 	if err != nil {
 		logger.Errorf("(%s) Unable to download archive for %s, %v", fn, uuid, err)
-		log.Fatalf("(%s) Unable to download archive for %s, %v", fn, uuid, err)
+		err = fmt.Errorf("(%s) Unable to download archive for %s, %v", fn, uuid, err)
 		return
 	}
 
 	// Open a zip archive for reading.
 	zipReader, err := zip.OpenReader(tmpNodeFile.Name())
 	if err != nil {
-		log.Fatal(err)
+		return
 	}
 	defer zipReader.Close()
 
@@ -1348,6 +1352,13 @@ func ShockImport(uuid string, nodeInstance *Node, location *conf.LocationConfig)
 
 	err = os.MkdirAll(filepath.Join(dataNodeDir, "idx"), 0775)
 	err = os.MkdirAll(filepath.Join(cacheNodeDir, "idx"), 0775)
+
+	// refuse the whole archive if any entry would land outside the node dir
+	for _, f := range zipReader.File {
+		if _, err = archive.EntryPath(dataNodeDir, f.Name); err != nil {
+			return
+		}
+	}
 
 	// Iterate through the files in the archive,
 	// printing some of their contents.
@@ -1362,18 +1373,21 @@ func ShockImport(uuid string, nodeInstance *Node, location *conf.LocationConfig)
 			dest, derr := os.Create(filepath.Join(dataNodeDir, f.Name))
 
 			if derr != nil {
-				log.Fatal(derr)
+				return derr, md5
 			}
 
 			log.Printf("(%s) %s : extracting %s\n", fn, uuid, f.Name)
 			zipFileContent, err := f.Open()
 			if err != nil {
-				log.Fatal(err)
+				dest.Close()
+				return err, md5
 			}
 
 			_, err = io.Copy(dest, zipFileContent)
 			if err != nil {
-				log.Fatal(err)
+				zipFileContent.Close()
+				dest.Close()
+				return err, md5
 			}
 			zipFileContent.Close()
 			dest.Close()
@@ -1384,18 +1398,21 @@ func ShockImport(uuid string, nodeInstance *Node, location *conf.LocationConfig)
 			os.Symlink(filepath.Join(cacheNodeDir, f.Name), filepath.Join(dataNodeDir, f.Name))
 
 			if derr != nil {
-				log.Fatal(derr)
+				return derr, md5
 			}
 
 			log.Printf("(%s) %s : extracting  %s \n", fn, uuid, f.Name)
 			zipFileContent, err := f.Open()
 			if err != nil {
-				log.Fatal(err)
+				dest.Close()
+				return err, md5
 			}
 
 			_, err = io.Copy(dest, zipFileContent)
 			if err != nil {
-				log.Fatal(err)
+				zipFileContent.Close()
+				dest.Close()
+				return err, md5
 			}
 			zipFileContent.Close()
 			dest.Close()
@@ -1537,7 +1554,7 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 
 	in, err := os.Open(filename)
 	if err != nil {
-		log.Fatalf("(%s) Cannot open file %s for reading [%s]", filename, err.Error())
+		err = fmt.Errorf("(%s) Cannot open file %s for reading [%s]", filename, err.Error())
 		return
 	}
 	defer in.Close()
@@ -1547,14 +1564,14 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 	// create cache dir path
 	err = os.MkdirAll(cacheitempath, 0777)
 	if err != nil {
-		log.Fatalf("(%s) Unable to create cache path for item %s [%s], %s", funcName, cacheitemfile, cacheitempath, err.Error())
+		err = fmt.Errorf("(%s) Unable to create cache path for item %s [%s], %s", funcName, cacheitemfile, cacheitempath, err.Error())
 		return
 	}
 	//logger.Infof("(FMOpen-> handleDataFile) created cache path ")
 
 	err = os.MkdirAll(itempath, 0777)
 	if err != nil {
-		log.Fatalf("(%s) Unable to create path for item %s [%s], %s", funcName, itemfile, itempath, err.Error())
+		err = fmt.Errorf("(%s) Unable to create path for item %s [%s], %s", funcName, itemfile, itempath, err.Error())
 		return
 	}
 
@@ -1617,6 +1634,13 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 
 // CheckTransit - return true if Node is currently being uploaded to an external Location
 func (node *Node) CheckTransit() (locked bool) {
+	TransitMapMutex.RLock()
+	defer TransitMapMutex.RUnlock()
+	return node.checkTransit()
+}
+
+// checkTransit - CheckTransit for callers that already hold TransitMapMutex
+func (node *Node) checkTransit() (locked bool) {
 	logger.Errorf("(CheckTransit) %s ", node.Id)
 	if val, ok := conf.TransitMap[node.Id]; ok {
 		locked = val
@@ -1633,7 +1657,7 @@ func (node *Node) CheckTransit() (locked bool) {
 func (node *Node) SetInTransit() (success bool) {
 	TransitMapMutex.Lock()
 	defer TransitMapMutex.Unlock()
-	if node.CheckTransit() == true {
+	if node.checkTransit() == true {
 		success = false
 
 	} else {
@@ -1646,6 +1670,8 @@ func (node *Node) SetInTransit() (success bool) {
 
 // UnSetInTransitLocked - return true if Node is currently being uploaded to an external Location
 func (node *Node) UnSetInTransitLocked() {
+	TransitMapMutex.Lock()
+	defer TransitMapMutex.Unlock()
 	delete(conf.TransitMap, node.Id)
 	return
 }
