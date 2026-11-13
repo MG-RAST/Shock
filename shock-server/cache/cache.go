@@ -278,6 +278,40 @@ func Keep(ID string) (err error) {
 	return os.WriteFile(filepath.Join(cacheDir, KeepMarker), nil, 0600)
 }
 
+// Unpin removes the KeepMarker of ID written by Keep (Node.Delete undoing an
+// aborted takeover). A missing marker is not an error.
+func Unpin(ID string) error {
+	cacheDir, ok := CachePath(ID)
+	if !ok {
+		return fmt.Errorf("(Cache-->Unpin) invalid node id %q", ID)
+	}
+	if err := os.Remove(filepath.Join(cacheDir, KeepMarker)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("(Cache-->Unpin) %s", err.Error())
+	}
+	return nil
+}
+
+// HoldsData reports whether the cache node directory of ID contains an entry
+// named *.data (file, symlink or anything else), e.g. a data file that a copy
+// node links to. It errs on the safe side: for an invalid ID or a directory
+// that cannot be read it reports true; a missing directory holds nothing.
+func HoldsData(ID string) bool {
+	cacheDir, ok := CachePath(ID)
+	if !ok {
+		return true
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".data") {
+			return true
+		}
+	}
+	return false
+}
+
 // LinksInto reports whether p is a symlink whose target lies inside the cache
 // node directory of ID.
 func LinksInto(p string, ID string) bool {

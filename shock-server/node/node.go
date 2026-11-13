@@ -409,6 +409,15 @@ func (node *Node) DynamicIndex(name string) (idx index.Index, err error) {
 // DeleteFiles delete the files on disk while keeping information in Mongo
 // FMopen will stage back the files from external Locations if requested
 // data for nodes will subsequently be cached in PATH_CACHE not stored in PATH_DATA
+//
+// The node stays in the database, so nodes whose file.path names its data file
+// (copy and subset nodes) keep reaching the data through it. Only a data file
+// that occupies PATH_DATA is handed over to the first of those nodes. Nothing
+// is done if the data file is a symlink into the node's own cache dir: moving
+// the link frees nothing in PATH_DATA, and the copy node would depend on a
+// cache file that the next download of this node replaces. Nor if the data
+// file is missing: FMOpen downloads it on the next access through this node,
+// and restoring it here would only produce such a symlink.
 func (node *Node) deleteFiles() (err error) {
 	// lock node
 	err = locker.NodeLockMgr.LockNode(node.Id)
@@ -417,42 +426,24 @@ func (node *Node) deleteFiles() (err error) {
 	}
 	defer locker.NodeLockMgr.Remove(node.Id)
 
-	// Check to see if this node has a data file and if it's referenced by another node.
-	// If it is, we will move the data file to the first node we find, and point all other nodes to that node's path
 	dataFilePath := fmt.Sprintf("%s/%s.data", getPath(node.Id), node.Id)
-	dataFileExists := true
-	if _, ferr := os.Stat(dataFilePath); os.IsNotExist(ferr) {
-		dataFileExists = false
+	if cache.LinksInto(dataFilePath, node.Id) {
+		logger.Debug(2, "(Node->DeleteFiles) %s: the data file is a cached copy, nothing to free", node.Id)
+		return nil
 	}
-	newDataFilePath := ""
-	copiedNodes := Nodes{}
-	if _, err = dbFind(db.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
-		return err
+	if !dataFileExists(dataFilePath) {
+		logger.Debug(2, "(Node->DeleteFiles) %s: no data file, nothing to free", node.Id)
+		return nil
 	}
-	if len(copiedNodes) != 0 && dataFileExists {
-		for index, copiedNode := range copiedNodes {
-			// lock copynode for save
-			err = locker.NodeLockMgr.LockNode(copiedNode.Id)
-			if err != nil {
-				err = errors.New("This node has a data file linked to another node which could not be locked during data file copy: " + err.Error())
-				return
-			}
-			defer locker.NodeLockMgr.UnlockNode(copiedNode.Id)
-
-			if index == 0 {
-				newDataFilePath = fmt.Sprintf("%s/%s.data", getPath(copiedNode.Id), copiedNode.Id)
-				if rerr := os.Rename(dataFilePath, newDataFilePath); rerr != nil {
-					if _, cerr := util.CopyFile(dataFilePath, newDataFilePath); cerr != nil {
-						err = errors.New("This node has a data file linked to another node and the data file could not be copied elsewhere to allow for node deletion.")
-						return
-					}
-				}
-				copiedNode.File.Path = ""
-				copiedNode.Save()
-			} else {
-				copiedNode.File.Path = newDataFilePath
-				copiedNode.Save()
-			}
+	// Check to see if this node's data file is referenced by another node.
+	// If it is, we will move the data file to the first node we find, and point all other nodes to that node's path
+	copiedNodes, err := node.dataReferences("DeleteFiles")
+	if err != nil {
+		return
+	}
+	if len(copiedNodes) != 0 {
+		if _, err = node.handOverDataFile("DeleteFiles", dataFilePath, copiedNodes); err != nil {
+			return
 		}
 	}
 
@@ -466,11 +457,134 @@ func (node *Node) deleteFiles() (err error) {
 	return
 }
 
+// dataFileExists reports whether p (followed if it is a symlink) exists.
+func dataFileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// dataReferences returns the other nodes whose file.path names the data file
+// of node (copy and subset nodes), with the query of the eviction guard. That
+// suffix regex makes MongoDB scan the whole file.path index; when it fails,
+// also on a timeout, the error says that nothing was changed.
+func (node *Node) dataReferences(fn string) (refs Nodes, err error) {
+	refs = Nodes{}
+	if _, err = dbFind(dataReferenceQuery(node.Id), &refs, "", nil); err != nil {
+		return nil, fmt.Errorf("(Node->%s) node %s left unchanged: cannot look up the nodes that use its data file: %s", fn, node.Id, err.Error())
+	}
+	return refs, nil
+}
+
+// handOverDataFile moves the data file of node (dataFilePath) to the first of
+// copies and points the other copies at that file. All copy nodes are locked
+// first; if the data file is a symlink into the node's cache dir, that dir is
+// pinned just before the move, since the first copy node will depend on it.
+// On error everything done so far is undone (saves reverted, file moved
+// back, a pin written here removed), so the caller can abort with the node
+// intact. pinned reports whether the cache dir is pinned for the copy node.
+func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes) (pinned bool, err error) {
+	for _, c := range copies {
+		if err = locker.NodeLockMgr.LockNode(c.Id); err != nil {
+			return false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s, which could not be locked: %s", fn, node.Id, c.Id, err.Error())
+		}
+		defer locker.NodeLockMgr.UnlockNode(c.Id)
+	}
+
+	// pin just before the move; a pin that was there already stays
+	pinnedHere := false
+	if cache.LinksInto(dataFilePath, node.Id) {
+		if !cache.Pinned(node.Id) {
+			if err = cache.Keep(node.Id); err != nil {
+				return false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", fn, node.Id, copies[0].Id, err.Error())
+			}
+			pinnedHere = true
+		}
+		pinned = true
+	}
+	unpin := func() {
+		if pinnedHere {
+			if uerr := cache.Unpin(node.Id); uerr != nil {
+				logger.Errorf("(Node->%s) cannot unpin the cache directory of %s: %s", fn, node.Id, uerr.Error())
+			}
+		}
+	}
+
+	newDataFilePath := fmt.Sprintf("%s/%s.data", getPath(copies[0].Id), copies[0].Id)
+	renamed := false
+	if rerr := os.Rename(dataFilePath, newDataFilePath); rerr == nil {
+		renamed = true
+	} else if _, cerr := util.CopyFile(dataFilePath, newDataFilePath); cerr != nil {
+		os.Remove(newDataFilePath)
+		unpin()
+		return false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s and could neither be moved (%s) nor copied (%s) there", fn, node.Id, copies[0].Id, rerr.Error(), cerr.Error())
+	} else if pinned {
+		// the copy node got a regular file and does not depend on the cache dir
+		unpin()
+		pinned, pinnedHere = false, false
+	}
+	undoMove := func() {
+		if renamed {
+			if uerr := os.Rename(newDataFilePath, dataFilePath); uerr != nil {
+				logger.Errorf("(Node->%s) cannot move the data file %s back to %s: %s", fn, newDataFilePath, dataFilePath, uerr.Error())
+				return // keep the pin: the copy node's path may depend on it
+			}
+		} else {
+			os.Remove(newDataFilePath)
+		}
+		unpin()
+	}
+
+	type savedPath struct {
+		n    *Node
+		path string
+	}
+	done := []savedPath{}
+	for index, copiedNode := range copies {
+		orig := copiedNode.File.Path
+		if index == 0 {
+			copiedNode.File.Path = ""
+		} else {
+			copiedNode.File.Path = newDataFilePath
+		}
+		if serr := copiedNode.Save(); serr != nil {
+			copiedNode.File.Path = orig
+			for _, d := range done {
+				d.n.File.Path = d.path
+				if rerr := d.n.Save(); rerr != nil {
+					logger.Errorf("(Node->%s) cannot restore file.path %s of node %s: %s", fn, d.path, d.n.Id, rerr.Error())
+				}
+			}
+			undoMove()
+			return false, fmt.Errorf("(Node->%s) node %s left unchanged: saving node %s after handing over the data file failed, hand-over undone: %s", fn, node.Id, copiedNode.Id, serr.Error())
+		}
+		done = append(done, savedPath{copiedNode, orig})
+	}
+	return pinned, nil
+}
+
+// restoreDataFile downloads the missing data file of node through FMOpen.
+func (node *Node) restoreDataFile(dataFilePath string) error {
+	f, err := FMOpen(dataFilePath)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	if !dataFileExists(dataFilePath) {
+		return fmt.Errorf("%s still missing after the download", dataFilePath)
+	}
+	return nil
+}
+
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 
 // ExpireNode -- delete the node from Mongo and Disk
+//
+// Nodes whose file.path names the data file of node (copy and subset nodes)
+// take the data file over first. If it is missing (evicted from the cache) it
+// is downloaded again through FMOpen; if that fails the node is not deleted.
+// The cache dir is removed only if the node owned it (see ownsCacheDir).
 func (node *Node) Delete() (deleted bool, err error) {
 	// lock node
 	err = locker.NodeLockMgr.LockNode(node.Id)
@@ -489,52 +603,32 @@ func (node *Node) Delete() (deleted bool, err error) {
 		return
 	}
 
+	dataFilePath := fmt.Sprintf("%s/%s.data", getPath(node.Id), node.Id)
+	// Decided now, before anything changes: the cache dir is removed with the
+	// node only if the node's data file links into it or it holds no data
+	// file. A data file there that the node does not link to may be the data
+	// of a copy node that an older takeover (without a pin) pointed at it.
+	ownsCacheDir := cache.LinksInto(dataFilePath, node.Id) || !cache.HoldsData(node.Id)
+
 	// Check to see if this node has a data file and if it's referenced by another node.
 	// If it is, we will move the data file to the first node we find, and point all other nodes to that node's path
-	dataFilePath := fmt.Sprintf("%s/%s.data", getPath(node.Id), node.Id)
-	dataFileExists := true
-	if _, ferr := os.Stat(dataFilePath); os.IsNotExist(ferr) {
-		dataFileExists = false
-	}
-	newDataFilePath := ""
-	copiedNodes := Nodes{}
-	if _, err = dbFind(db.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
+	copiedNodes, err := node.dataReferences("Delete")
+	if err != nil {
 		return
 	}
 	pinned := false
-	if len(copiedNodes) != 0 && dataFileExists {
-		// The first copy node takes the data file over. If it is a symlink into
-		// this node's cache dir, the copy node will depend on that dir: pin it
-		// before anything changes, and do not delete the node if that fails.
-		if conf.PATH_CACHE != "" && cache.LinksInto(dataFilePath, node.Id) {
-			if err = cache.Keep(node.Id); err != nil {
-				err = fmt.Errorf("(Node->Delete) node %s: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", node.Id, copiedNodes[0].Id, err.Error())
+	if len(copiedNodes) != 0 {
+		// the data file may have been evicted from the cache: download it
+		// again, or keep the node, since the copy nodes would lose their data
+		if !dataFileExists(dataFilePath) && node.HasFile() {
+			if rerr := node.restoreDataFile(dataFilePath); rerr != nil {
+				err = fmt.Errorf("(Node->Delete) node %s not deleted: node %s uses its data file, which is missing and could not be restored: %s", node.Id, copiedNodes[0].Id, rerr.Error())
 				return
 			}
-			pinned = true
 		}
-		for index, copiedNode := range copiedNodes {
-			// lock copynode for save
-			err = locker.NodeLockMgr.LockNode(copiedNode.Id)
-			if err != nil {
-				err = errors.New("This node has a data file linked to another node which could not be locked during data file copy: " + err.Error())
+		if dataFileExists(dataFilePath) {
+			if pinned, err = node.handOverDataFile("Delete", dataFilePath, copiedNodes); err != nil {
 				return
-			}
-			defer locker.NodeLockMgr.UnlockNode(copiedNode.Id)
-
-			if index == 0 {
-				newDataFilePath = fmt.Sprintf("%s/%s.data", getPath(copiedNode.Id), copiedNode.Id)
-				if rerr := os.Rename(dataFilePath, newDataFilePath); rerr != nil {
-					if _, cerr := util.CopyFile(dataFilePath, newDataFilePath); cerr != nil {
-						err = errors.New("This node has a data file linked to another node and the data file could not be copied elsewhere to allow for node deletion.")
-						return
-					}
-				}
-				copiedNode.File.Path = ""
-				copiedNode.Save()
-			} else {
-				copiedNode.File.Path = newDataFilePath
-				copiedNode.Save()
 			}
 		}
 	}
@@ -550,18 +644,24 @@ func (node *Node) Delete() (deleted bool, err error) {
 		return
 	}
 	if conf.PATH_CACHE != "" && !pinned {
-		// the data dir is gone; the cache dir would only be an orphan
-		if rerr := cache.Remove(node.Id); rerr != nil {
-			logger.Errorf("(Node->Delete) cannot remove cache directory of %s: %s", node.Id, rerr.Error())
+		if ownsCacheDir {
+			// the data dir is gone; the cache dir would only be an orphan
+			if rerr := cache.Remove(node.Id); rerr != nil {
+				logger.Errorf("(Node->Delete) cannot remove cache directory of %s: %s", node.Id, rerr.Error())
+			}
+		} else {
+			cache.Forget(node.Id)
+			logger.Infof("(Node->Delete) leaving the cache directory of %s to the cleanup tool: it holds a data file the node did not link to", node.Id)
 		}
 	}
 	deleted = true
 	return
 }
 
-//  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
-//  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
-//  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
+//	************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
+//	************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
+//	************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
+//
 // ExpireNodeFiles -- remove files in DATA_PATH if present on >= conf.MIN_REPLICA_COUNT external Locations
 func (n *Node) ExpireNodeFiles() (deleted bool, err error) {
 
@@ -605,9 +705,10 @@ LocationsLoop:
 	return
 }
 
-//  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
-//  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
-//  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
+//	************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
+//	************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
+//	************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
+//
 // LockAndLoad takes the node lock and then loads the node, so the returned
 // node is the current state while the lock is held. On success the caller
 // must release the lock with locker.NodeLockMgr.UnlockNode(id).
