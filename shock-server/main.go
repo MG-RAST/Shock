@@ -357,7 +357,11 @@ func main() {
 		os.Exit(1)
 	}
 	preauth.Initialize()
-	auth.Initialize()
+	if err = auth.Initialize(); err != nil {
+		fmt.Fprintf(os.Stderr, "Err@auth.Initialize: %s\n", err.Error())
+		logger.Error("Err@auth.Initialize: " + err.Error())
+		os.Exit(1)
+	}
 
 	node.InitReaper()
 	node.InitUploader()

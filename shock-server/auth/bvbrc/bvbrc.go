@@ -1,0 +1,79 @@
+// Package bvbrc authenticates requests carrying a signed BV-BRC token.
+//
+// The token is verified offline against the issuer's RSA public key
+// (verify.go, copied from GoWe), so a client cannot claim another user's
+// name. Accepted headers: "Authorization: OAuth <token>" (what GoWe sends)
+// and "Authorization: Bearer <token>".
+package bvbrc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	e "github.com/MG-RAST/Shock/shock-server/errors"
+	"github.com/MG-RAST/Shock/shock-server/user"
+)
+
+// ErrNotBVBRC means the header does not carry a BV-BRC token, so another
+// auth method may handle it.
+var ErrNotBVBRC = errors.New("(bvbrc) not a BV-BRC token")
+
+// verifier checks token signatures. Tests replace it with one that trusts a
+// local key server (WithAllowlist).
+var verifier = NewVerifier()
+
+// SetVerifier replaces the verifier. For tests only.
+func SetVerifier(v *Verifier) { verifier = v }
+
+// Auth returns the user named by a valid BV-BRC token in header and the
+// token's expiry. Errors: ErrNotBVBRC when the header is not a BV-BRC token,
+// e.InvalidCredentials when it is one but fails verification, and a
+// "(bvbrc) ..." error when the issuer key cannot be obtained.
+func Auth(header string) (*user.User, time.Time, error) {
+	token, ok := tokenFromHeader(header)
+	if !ok {
+		return nil, time.Time{}, ErrNotBVBRC
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	vt, err := verifier.Verify(ctx, token)
+	if err != nil {
+		if errors.Is(err, ErrTokenInvalid) {
+			return nil, time.Time{}, errors.New(e.InvalidCredentials)
+		}
+		return nil, time.Time{}, fmt.Errorf("(bvbrc) %w", err)
+	}
+	// BV-BRC usernames always carry a realm ("name@bvbrc"); names without
+	// one are reserved for Shock service accounts.
+	if !strings.Contains(vt.Username, "@") {
+		return nil, time.Time{}, errors.New(e.InvalidCredentials)
+	}
+	u := &user.User{Username: vt.Username}
+	if err := u.SetMongoInfo(); err != nil {
+		return nil, time.Time{}, fmt.Errorf("(bvbrc) MongoDB: %w", err)
+	}
+	return u, vt.Expiry, nil
+}
+
+// tokenFromHeader extracts the token from "OAuth <token>" or
+// "Bearer <token>" (scheme case-insensitive) if it looks like a signed
+// BV-BRC token.
+func tokenFromHeader(header string) (string, bool) {
+	scheme, token, found := strings.Cut(header, " ")
+	if !found {
+		return "", false
+	}
+	switch strings.ToLower(scheme) {
+	case "oauth", "bearer":
+	default:
+		return "", false
+	}
+	token = strings.TrimSpace(token)
+	if !strings.Contains(token, sigSeparator) {
+		return "", false
+	}
+	return token, true
+}
