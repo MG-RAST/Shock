@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -424,6 +425,7 @@ func resetConfig(t *testing.T) {
 		conf.GetConfiguration(conf.NewINI())
 		os.Args = originalArgs
 		conf.AdminUsers = nil
+		conf.Delegates = nil
 	})
 }
 
@@ -458,6 +460,9 @@ func TestDeployExampleConfig(t *testing.T) {
 	assert.True(t, conf.AUTH_BVBRC)
 	assert.Equal(t, "/qdrant/shock/conf/service-tokens", conf.AUTH_SERVICE_TOKENS_FILE)
 	assert.Equal(t, []string{"awilke@bvbrc"}, conf.AdminUsers)
+	assert.True(t, conf.IsDelegate("gowe"))
+	assert.True(t, conf.IsDelegate("ragstack"))
+	assert.False(t, conf.IsDelegate("awilke@bvbrc"))
 	assert.Equal(t, "/qdrant/shock/site", conf.PATH_SITE)
 	assert.Equal(t, "/qdrant/shock/data", conf.PATH_DATA)
 	assert.Equal(t, "/qdrant/shock/logs", conf.PATH_LOGS)
@@ -532,4 +537,53 @@ func TestUnknownConfigKeys(t *testing.T) {
 
 	// a key before the first section header belongs to [DEFAULT]
 	assert.NoError(t, load("dir=/x\n[DEFAULT]\nhost=h\n[Node-Indices]\nname=unique:true\n[Paths]\ndata=%(dir)s/data\n"))
+
+// TestParseConfigurationDelegates verifies [Admin] delegates parsing and IsDelegate.
+func TestParseConfigurationDelegates(t *testing.T) {
+	originalAdminUsers := conf.ADMIN_USERS
+	originalDelegates := conf.DELEGATES
+	originalLogOutput := conf.LOG_OUTPUT
+	defer func() {
+		conf.ADMIN_USERS = originalAdminUsers
+		conf.DELEGATES = originalDelegates
+		conf.LOG_OUTPUT = originalLogOutput
+		conf.Delegates = nil
+	}()
+	conf.ADMIN_USERS = ""
+	conf.LOG_OUTPUT = "console"
+
+	conf.DELEGATES = " gowe, ragstack ,,"
+	assert.NoError(t, conf.ParseConfiguration())
+	assert.Equal(t, []string{"gowe", "ragstack"}, conf.Delegates)
+	assert.True(t, conf.IsDelegate("gowe"))
+	assert.True(t, conf.IsDelegate("ragstack"))
+	assert.False(t, conf.IsDelegate("Gowe"))
+	assert.False(t, conf.IsDelegate("awilke@bvbrc"))
+	assert.False(t, conf.IsDelegate(""))
+
+	// parsing again replaces the list
+	conf.DELEGATES = ""
+	assert.NoError(t, conf.ParseConfiguration())
+	assert.Empty(t, conf.Delegates)
+	assert.False(t, conf.IsDelegate("gowe"))
+	assert.False(t, conf.IsDelegate(""))
+}
+
+// TestDelegatesDefault verifies that [Admin] delegates defaults to empty.
+// GetConfiguration resets every configuration global, so the check runs in a
+// child test process and leaves this process's configuration untouched.
+func TestDelegatesDefault(t *testing.T) {
+	if os.Getenv("SHOCK_CONF_TEST_CHILD") == "1" {
+		os.Args = []string{"shock-server"}
+		conf.DELEGATES = "x"
+		_, err := conf.GetConfiguration(conf.NewINI())
+		assert.NoError(t, err)
+		assert.Equal(t, "", conf.DELEGATES)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDelegatesDefault$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), "SHOCK_CONF_TEST_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	assert.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "--- PASS: TestDelegatesDefault")
 }
