@@ -501,7 +501,18 @@ func (node *Node) Delete() (deleted bool, err error) {
 	if _, err = dbFind(db.M{"file.path": dataFilePath}, &copiedNodes, "", nil); err != nil {
 		return
 	}
+	pinned := false
 	if len(copiedNodes) != 0 && dataFileExists {
+		// The first copy node takes the data file over. If it is a symlink into
+		// this node's cache dir, the copy node will depend on that dir: pin it
+		// before anything changes, and do not delete the node if that fails.
+		if conf.PATH_CACHE != "" && cache.LinksInto(dataFilePath, node.Id) {
+			if err = cache.Keep(node.Id); err != nil {
+				err = fmt.Errorf("(Node->Delete) node %s: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", node.Id, copiedNodes[0].Id, err.Error())
+				return
+			}
+			pinned = true
+		}
 		for index, copiedNode := range copiedNodes {
 			// lock copynode for save
 			err = locker.NodeLockMgr.LockNode(copiedNode.Id)
@@ -538,27 +549,14 @@ func (node *Node) Delete() (deleted bool, err error) {
 		logger.Debug(2, "(Node->Delete) we failed to delete %s from disk: %s", node.Id, err.Error())
 		return
 	}
-	node.removeCachedCopy(newDataFilePath)
+	if conf.PATH_CACHE != "" && !pinned {
+		// the data dir is gone; the cache dir would only be an orphan
+		if rerr := cache.Remove(node.Id); rerr != nil {
+			logger.Errorf("(Node->Delete) cannot remove cache directory of %s: %s", node.Id, rerr.Error())
+		}
+	}
 	deleted = true
 	return
-}
-
-// removeCachedCopy deletes the cache node directory of the deleted node. If
-// a copy node took over the data file (takeover is its new path) and the file
-// is a symlink into that directory, the directory is kept for the copy node.
-func (node *Node) removeCachedCopy(takeover string) {
-	if conf.PATH_CACHE == "" {
-		return
-	}
-	if takeover != "" && cache.LinksInto(takeover, node.Id) {
-		if err := cache.Keep(node.Id); err != nil {
-			logger.Errorf("(Node->Delete) cannot mark cache directory of %s as kept: %s", node.Id, err.Error())
-		}
-		return
-	}
-	if err := cache.Remove(node.Id); err != nil {
-		logger.Errorf("(Node->Delete) cannot remove cached copy of %s: %s", node.Id, err.Error())
-	}
 }
 
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************

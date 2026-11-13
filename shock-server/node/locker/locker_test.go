@@ -399,3 +399,38 @@ func TestIndexLockerRemoveOld(t *testing.T) {
 	lock = indexLockMgr.Get(nodeID, indexName)
 	assert.Nil(t, lock, "Index lock should be nil after removing old locks")
 }
+
+func TestNodeLockerTryLockNode(t *testing.T) {
+	l := locker.NewNodeLocker()
+	assert.True(t, l.TryLockNode("try"), "free lock taken")
+	begin := time.Now()
+	assert.False(t, l.TryLockNode("try"), "held lock not taken")
+	assert.Less(t, time.Since(begin), 100*time.Millisecond, "TryLockNode does not wait")
+	assert.Len(t, l.GetLocked(), 1)
+	l.UnlockNode("try")
+	assert.True(t, l.TryLockNode("try"), "released lock taken again")
+	l.UnlockNode("try")
+}
+
+// LockNode, Add and Remove on many ids at once: the race detector flags an
+// unguarded access to the lock map.
+func TestNodeLockerLockNodeWhileMapChanges(t *testing.T) {
+	l := locker.NewNodeLocker()
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		id := string(rune('a' + i%26))
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if l.LockNode(id) == nil {
+				l.UnlockNode(id)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			l.Add(id + "x")
+			l.Remove(id + "x")
+		}()
+	}
+	wg.Wait()
+}

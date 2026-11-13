@@ -1,6 +1,7 @@
 package node
 
 import (
+	"fmt"
 	"regexp"
 	"time"
 
@@ -21,50 +22,107 @@ func InitReaper() {
 	cache.EvictionGuard = cacheEvictionGuard
 }
 
+// fetchableLocationTypes are the location types FMOpen downloads a missing
+// data file from (Daos is not implemented, lowercase "shock" not handled).
+var fetchableLocationTypes = map[string]bool{"S3": true, "Azure": true, "Shock": true}
+
+// refetchable reports whether FMOpen can download the data file of n again:
+// n has a location entry with stored=true whose configuration is Persistent
+// and of a type FMOpen fetches from, and an md5 to verify the download with.
+func (n *Node) refetchable() bool {
+	if n.File.Checksum["md5"] == "" {
+		return false
+	}
+	for _, loc := range n.Locations {
+		if !loc.Stored {
+			continue
+		}
+		if lc, ok := conf.LocationsMap[loc.ID]; ok && lc.Persistent && fetchableLocationTypes[lc.Type] {
+			return true
+		}
+	}
+	return false
+}
+
+// dataReferenceQuery matches the other nodes whose file.path names the data
+// file of id (copy and subset nodes), whatever the data root was spelled like.
+func dataReferenceQuery(id string) db.M {
+	return db.M{
+		"file.path": db.M{"$regex": "/" + regexp.QuoteMeta(id+".data") + "$"},
+		"id":        db.M{"$ne": id},
+	}
+}
+
 // cacheEvictionGuard is the cache.EvictionGuard of the server. The cached copy
-// of node id may be evicted when the node no longer exists in the database or
-// has a location configured as Persistent, from which FMOpen downloads it
-// again. While the eviction runs the node is reserved: the node lock (held by
-// Delete, updates, uploads and index builds, which write into the node
-// directories) is taken, and the node is marked in transit, so FMOpen waits
-// instead of downloading into the cache directory being removed. A node that
-// is already in transit (a download is running) is not evicted.
-func cacheEvictionGuard(id string) (evict bool, release func()) {
-	if err := locker.NodeLockMgr.LockNode(id); err != nil {
-		logger.Errorf("(CacheReaper) cannot lock node %s: %s", id, err.Error())
-		return false, nil
+// of node id is evicted only if all of these hold:
+//   - the node lock is free (taken without waiting: Delete, updates, uploads
+//     and index builds hold it) and the node is not in transit (FMOpen
+//     download, upload);
+//   - the node exists. Orphans (node not in the database) are never evicted,
+//     only dropped from the cache map: a copy node may have taken over their
+//     data file as a symlink into the cache dir; the cleanup tool handles them;
+//   - the cache dir is not pinned and the node's data file is a symlink into
+//     it (otherwise there is no cached copy);
+//   - the node can be fetched again (refetchable);
+//   - no other node references the node's data file (copy/subset nodes).
+//
+// While the eviction runs the node lock is held and the node is marked in
+// transit, so FMOpen waits instead of downloading into the directory being
+// pruned. A node that is not evictable for a lasting reason is dropped from the
+// cache map (GuardDrop); a busy node or a database error gives GuardSkip.
+func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
+	if !locker.NodeLockMgr.TryLockNode(id) {
+		return cache.GuardSkip, nil
 	}
 	TransitMapMutex.Lock()
 	if _, busy := conf.TransitMap[id]; busy {
 		TransitMapMutex.Unlock()
 		locker.NodeLockMgr.UnlockNode(id)
-		return false, nil
+		return cache.GuardSkip, nil
 	}
 	conf.TransitMap[id] = struct{}{}
 	TransitMapMutex.Unlock()
-	release = func() {
+	reserved := func() {
 		TransitMapMutex.Lock()
 		delete(conf.TransitMap, id)
 		TransitMapMutex.Unlock()
 		locker.NodeLockMgr.UnlockNode(id)
 	}
+	decide := func(d cache.Decision, why string) (cache.Decision, func()) {
+		if d == cache.GuardEvict {
+			return d, reserved
+		}
+		logger.Debug(2, "(CacheReaper) not evicting %s: %s", id, why)
+		reserved()
+		return d, nil
+	}
 
 	n, err := Load(id)
 	if err != nil {
 		if db.IsNotFound(err) {
-			return true, release // orphan: the cache directory is all that is left
+			return decide(cache.GuardDrop, "node not in the database (orphan, left to the cleanup tool)")
 		}
 		logger.Errorf("(CacheReaper) cannot load node %s: %s", id, err.Error())
-		release()
-		return false, nil
+		return decide(cache.GuardSkip, "cannot load node")
 	}
-	for _, loc := range n.Locations {
-		if lc, ok := conf.LocationsMap[loc.ID]; ok && lc.Persistent {
-			return true, release
-		}
+	if cache.Pinned(id) {
+		return decide(cache.GuardDrop, "cache dir pinned")
 	}
-	release()
-	return false, nil
+	if !cache.IsCachedCopy(id) {
+		return decide(cache.GuardDrop, "data file missing or not a link into the cache dir")
+	}
+	if !n.refetchable() {
+		return decide(cache.GuardDrop, "no stored persistent fetchable location or no md5")
+	}
+	refs := Nodes{}
+	if _, err = dbFind(dataReferenceQuery(id), &refs, "", nil); err != nil {
+		logger.Errorf("(CacheReaper) cannot look up nodes referencing %s: %s", id, err.Error())
+		return decide(cache.GuardSkip, "reference lookup failed")
+	}
+	if len(refs) != 0 {
+		return decide(cache.GuardDrop, fmt.Sprintf("data file referenced by node %s", refs[0].Id))
+	}
+	return decide(cache.GuardEvict, "")
 }
 
 type NodeReaper struct{}

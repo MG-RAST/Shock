@@ -130,13 +130,118 @@ func Forget(ID string) {
 	delete(CacheMap, ID)
 }
 
-// Remove evicts the cached copy of node ID and its CacheMap entry. On disk it
-// deletes the cache node directory PATH_CACHE/aa/bb/cc/ID and, in the data
-// node directory PATH_DATA/aa/bb/cc/ID and its idx/ directory, the symlinks
-// whose target lies inside that cache node directory. Regular files (e.g. the
-// .bson sidecar), directories and other symlinks in the data node directory
-// are never removed, and no symlink is followed while deleting. A cache node
-// directory holding KeepMarker is left on disk.
+// dirs returns the cache and data node directories of ID, the cache node
+// directory with and without symlinks resolved, and an error if ID is invalid
+// or the two directories overlap.
+func dirs(fn string, ID string) (cacheDir, dataDir string, cacheRoots []string, err error) {
+	var ok, ok2 bool
+	cacheDir, ok = CachePath(ID)
+	dataDir, ok2 = nodeDir(conf.PATH_DATA, ID)
+	if !ok || !ok2 {
+		err = fmt.Errorf("(Cache-->%s) invalid node id %q", fn, ID)
+		return
+	}
+	cacheRoots = resolvedPaths(cacheDir)
+	for _, d := range resolvedPaths(dataDir) {
+		for _, c := range cacheRoots {
+			if within(d, c) || within(c, d) {
+				err = fmt.Errorf("(Cache-->%s) cache directory %s overlaps data directory %s, not removing", fn, cacheDir, dataDir)
+				return
+			}
+		}
+	}
+	return
+}
+
+// Pinned reports whether the cache node directory of ID holds KeepMarker.
+func Pinned(ID string) bool {
+	cacheDir, ok := CachePath(ID)
+	if !ok {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(cacheDir, KeepMarker))
+	return err == nil
+}
+
+// IsCachedCopy reports whether the data file PATH_DATA/aa/bb/cc/ID/ID.data
+// is a symlink into the cache node directory of ID, i.e. whether the node's
+// data is a cached copy at all.
+func IsCachedCopy(ID string) bool {
+	dataDir, ok := nodeDir(conf.PATH_DATA, ID)
+	if !ok {
+		return false
+	}
+	return LinksInto(filepath.Join(dataDir, ID+".data"), ID)
+}
+
+// Evict removes the cached copy of the data file of node ID; the cache
+// reaper calls it with the node reserved. The rule:
+//   - only if PATH_DATA/aa/bb/cc/ID/ID.data is a symlink into the cache node
+//     directory PATH_CACHE/aa/bb/cc/ID; otherwise (missing, a regular file,
+//     a link elsewhere) ID is not a cached copy and nothing is deleted;
+//   - a pinned cache node directory (KeepMarker) is not touched;
+//   - it deletes that symlink, then the file ID.data in the cache node
+//     directory. Nothing else in the data node directory goes (not the
+//     .bson sidecar even if it is a symlink, not idx/, no regular file), and
+//     idx/ in the cache node directory stays as well, because the downloads
+//     (S3Download, ShockDownload) restore only the data file;
+//   - the cache node directory is then removed only if it is empty, or
+//     holds nothing but an empty idx/ directory that the data node directory
+//     does not link to (os.Remove, never recursive).
+//
+// The CacheMap entry of ID is dropped in every case. evicted reports whether
+// the data file was removed.
+func Evict(ID string) (evicted bool, err error) {
+	if conf.PATH_CACHE == "" {
+		return
+	}
+	defer Forget(ID)
+
+	cacheDir, dataDir, cacheRoots, err := dirs("Evict", ID)
+	if err != nil {
+		return
+	}
+	if Pinned(ID) {
+		logger.Infof("(Cache-->Evict) keeping %s, it is pinned", cacheDir)
+		return
+	}
+	dataLink := filepath.Join(dataDir, ID+".data")
+	if !linkPointsInto(dataLink, cacheRoots) {
+		logger.Infof("(Cache-->Evict) %s is not a link into %s, not a cached copy", dataLink, cacheDir)
+		return
+	}
+
+	// remove the link first: if this fails the copy stays usable
+	if err = os.Remove(dataLink); err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("(Cache-->Evict) cannot remove symlink %s: %s", dataLink, err.Error())
+	}
+	evicted = true
+	cacheFile := filepath.Join(cacheDir, ID+".data")
+	if fi, lerr := os.Lstat(cacheFile); lerr == nil && !fi.IsDir() {
+		if err = os.Remove(cacheFile); err != nil && !os.IsNotExist(err) {
+			return evicted, fmt.Errorf("(Cache-->Evict) cannot remove %s: %s", cacheFile, err.Error())
+		}
+	}
+	err = nil
+
+	// prune directories that are empty now; os.Remove fails on anything else
+	if !linkPointsInto(filepath.Join(dataDir, "idx"), cacheRoots) {
+		cacheIdx := filepath.Join(cacheDir, "idx")
+		if fi, lerr := os.Lstat(cacheIdx); lerr == nil && fi.IsDir() {
+			_ = os.Remove(cacheIdx)
+		}
+	}
+	if rerr := os.Remove(cacheDir); rerr != nil && !os.IsNotExist(rerr) {
+		logger.Debug(2, "(Cache-->Evict) leaving %s: %s", cacheDir, rerr.Error())
+	}
+	logger.Infof("(Cache-->Evict) evicted cached copy of %s", ID)
+	return
+}
+
+// Remove deletes the cache node directory PATH_CACHE/aa/bb/cc/ID of a deleted
+// node, with everything in it (symlinks inside are not followed), and its
+// CacheMap entry. It refuses while the data node directory still exists,
+// and leaves a pinned directory (KeepMarker) alone.
 func Remove(ID string) (err error) {
 	// return immediately if system is not setup to be cache
 	if conf.PATH_CACHE == "" {
@@ -144,46 +249,26 @@ func Remove(ID string) (err error) {
 	}
 	defer Forget(ID)
 
-	cacheDir, ok := CachePath(ID)
-	dataDir, ok2 := nodeDir(conf.PATH_DATA, ID)
-	if !ok || !ok2 {
-		return fmt.Errorf("(Cache-->Remove) invalid node id %q", ID)
+	cacheDir, dataDir, _, err := dirs("Remove", ID)
+	if err != nil {
+		return
 	}
-	cacheRoots := resolvedPaths(cacheDir)
-	for _, d := range resolvedPaths(dataDir) {
-		for _, c := range cacheRoots {
-			if within(d, c) || within(c, d) {
-				return fmt.Errorf("(Cache-->Remove) cache directory %s overlaps data directory %s, not removing", cacheDir, dataDir)
-			}
-		}
+	if _, lerr := os.Lstat(dataDir); !os.IsNotExist(lerr) {
+		return fmt.Errorf("(Cache-->Remove) data directory %s still exists, not removing %s", dataDir, cacheDir)
 	}
-
-	if _, serr := os.Lstat(filepath.Join(cacheDir, KeepMarker)); serr == nil {
+	if Pinned(ID) {
 		logger.Infof("(Cache-->Remove) keeping %s, it holds the data file of a copy node", cacheDir)
 		return nil
 	}
-
-	// remove the links first: if this fails the copy stays usable
-	if err = removeLinksInto(dataDir, cacheRoots); err != nil {
-		return
-	}
-	idxDir := filepath.Join(dataDir, "idx")
-	if fi, lerr := os.Lstat(idxDir); lerr == nil && fi.IsDir() { // a real directory, not a symlink to one
-		if err = removeLinksInto(idxDir, cacheRoots); err != nil {
-			return
-		}
-	}
-
-	// os.RemoveAll removes symlinks inside cacheDir without following them
 	if err = os.RemoveAll(cacheDir); err != nil {
 		return fmt.Errorf("(Cache-->Remove) cannot remove %s: %s", cacheDir, err.Error())
 	}
-	logger.Infof("(Cache-->Remove) removed cached copy of %s", ID)
+	logger.Infof("(Cache-->Remove) removed cache directory of %s", ID)
 	return nil
 }
 
-// Keep marks the cache node directory of ID with KeepMarker so that Remove
-// does not delete it, and drops the CacheMap entry.
+// Keep pins the cache node directory of ID with KeepMarker so that neither
+// Remove nor Evict deletes it, and drops the CacheMap entry.
 func Keep(ID string) (err error) {
 	Forget(ID)
 	cacheDir, ok := CachePath(ID)
@@ -201,31 +286,6 @@ func LinksInto(p string, ID string) bool {
 		return false
 	}
 	return linkPointsInto(p, resolvedPaths(cacheDir))
-}
-
-// removeLinksInto removes the symlinks directly in dir that point into one of
-// roots. A missing dir is not an error.
-func removeLinksInto(dir string, roots []string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("(Cache-->Remove) cannot read %s: %s", dir, err.Error())
-	}
-	for _, e := range entries {
-		if e.Type()&os.ModeSymlink == 0 {
-			continue
-		}
-		p := filepath.Join(dir, e.Name())
-		if !linkPointsInto(p, roots) {
-			continue
-		}
-		if err = os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("(Cache-->Remove) cannot remove symlink %s: %s", p, err.Error())
-		}
-	}
-	return nil
 }
 
 // linkPointsInto reports whether p is a symlink whose target, as written or

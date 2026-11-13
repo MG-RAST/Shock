@@ -13,7 +13,7 @@ import (
 const removeID = "a1b2c3d4-0000-4000-8000-000000000001"
 
 // useDirs points PATH_DATA and PATH_CACHE at fresh directories and returns the
-// data and cache node directories of removeID.
+// data and cache node directories of removeID, each with an empty idx/.
 func useDirs(t *testing.T) (dataDir, cacheDir string) {
 	t.Helper()
 	root := t.TempDir()
@@ -55,115 +55,202 @@ func exists(p string) bool {
 	return err == nil
 }
 
-// The layout written by an S3 import or FMOpen download: real files in the
-// cache node dir, one symlink per file in the data node dir.
-func TestRemoveDeletesCacheDirAndLinksIntoIt(t *testing.T) {
-	dataDir, cacheDir := useDirs(t)
-	root := filepath.Dir(conf.PATH_DATA)
-
+// cachedCopy writes the layout of an S3 import or FMOpen download: the data
+// file in the cache node dir and a symlink to it in the data node dir.
+func cachedCopy(t *testing.T, dataDir, cacheDir string) {
+	t.Helper()
 	write(t, filepath.Join(cacheDir, removeID+".data"))
-	write(t, filepath.Join(cacheDir, "idx", "bai.idx"))
-	write(t, filepath.Join(cacheDir, "idx", "rel.idx"))
-	outside := filepath.Join(root, "outside", "keep.txt")
-	write(t, outside)
-	// a symlink inside the cache dir pointing out must not be followed
-	link(t, outside, filepath.Join(cacheDir, "idx", "out.idx"))
-	link(t, filepath.Dir(outside), filepath.Join(cacheDir, "outdir"))
-	// the cache dir of another node whose id starts with removeID
-	otherCache := cacheDir + "x"
-	write(t, filepath.Join(otherCache, "other.data"))
-
 	link(t, filepath.Join(cacheDir, removeID+".data"), filepath.Join(dataDir, removeID+".data"))
-	write(t, filepath.Join(dataDir, removeID+".bson"))
-	link(t, filepath.Join(cacheDir, "idx", "bai.idx"), filepath.Join(dataDir, "idx", "bai.idx"))
-	rel, err := filepath.Rel(filepath.Join(dataDir, "idx"), filepath.Join(cacheDir, "idx", "rel.idx"))
+}
+
+func evict(t *testing.T) bool {
+	t.Helper()
+	evicted, err := cache.Evict(removeID)
 	must(t, err)
-	link(t, rel, filepath.Join(dataDir, "idx", "rel.idx"))
-	write(t, filepath.Join(dataDir, "idx", "real.idx"))
-	link(t, outside, filepath.Join(dataDir, "idx", "foreign.idx"))
-	link(t, filepath.Join(otherCache, "other.data"), filepath.Join(dataDir, "other.data"))
-	link(t, filepath.Join(cacheDir, "missing"), filepath.Join(dataDir, "dangling"))
-
-	must(t, cache.Remove(removeID))
-
-	assert.False(t, exists(cacheDir), "cache node dir removed")
-	for _, gone := range []string{removeID + ".data", "idx/bai.idx", "idx/rel.idx", "dangling"} {
-		assert.False(t, exists(filepath.Join(dataDir, gone)), "link %s into the cache dir removed", gone)
-	}
-	for _, kept := range []string{removeID + ".bson", "idx/real.idx", "idx/foreign.idx", "other.data"} {
-		assert.True(t, exists(filepath.Join(dataDir, kept)), "%s kept", kept)
-	}
-	assert.True(t, exists(outside), "target of a symlink in the cache dir kept")
-	assert.True(t, exists(filepath.Join(otherCache, "other.data")), "other cache dir kept")
-	assert.NotContains(t, cache.CacheMap, removeID)
+	assert.NotContains(t, cache.CacheMap, removeID, "entry forgotten")
+	return evicted
 }
 
-// FMOpen's index download links the whole idx directory.
-func TestRemoveIdxDirectoryLink(t *testing.T) {
+// Only the data file goes: the link in data and the file in cache. The .bson
+// sidecar, regular files, idx/ on both sides and the non-empty cache dir stay.
+func TestEvictRemovesOnlyTheDataFile(t *testing.T) {
 	dataDir, cacheDir := useDirs(t)
+	cachedCopy(t, dataDir, cacheDir)
+	write(t, filepath.Join(dataDir, removeID+".bson"))
 	write(t, filepath.Join(cacheDir, "idx", "bai.idx"))
-	must(t, os.Remove(filepath.Join(dataDir, "idx")))
-	link(t, filepath.Join(cacheDir, "idx"), filepath.Join(dataDir, "idx"))
+	link(t, filepath.Join(cacheDir, "idx", "bai.idx"), filepath.Join(dataDir, "idx", "bai.idx"))
+	write(t, filepath.Join(dataDir, "idx", "real.idx"))
+	// another link into the cache dir is not the data file: it stays
+	write(t, filepath.Join(cacheDir, "other"))
+	link(t, filepath.Join(cacheDir, "other"), filepath.Join(dataDir, "other"))
 
-	must(t, cache.Remove(removeID))
-	assert.False(t, exists(filepath.Join(dataDir, "idx")))
-	assert.False(t, exists(cacheDir))
-	assert.True(t, exists(dataDir))
+	assert.True(t, evict(t))
+
+	assert.False(t, exists(filepath.Join(dataDir, removeID+".data")), "data link removed")
+	assert.False(t, exists(filepath.Join(cacheDir, removeID+".data")), "cached file removed")
+	for _, kept := range []string{
+		filepath.Join(dataDir, removeID+".bson"),
+		filepath.Join(dataDir, "idx", "bai.idx"),
+		filepath.Join(dataDir, "idx", "real.idx"),
+		filepath.Join(dataDir, "other"),
+		filepath.Join(cacheDir, "idx", "bai.idx"),
+		filepath.Join(cacheDir, "other"),
+	} {
+		assert.True(t, exists(kept), "%s kept", kept)
+	}
 }
 
-// idx linked to some other directory: Remove does not descend into it.
-func TestRemoveDoesNotFollowForeignIdxLink(t *testing.T) {
+// A .bson sidecar that is a symlink into the cache dir is kept, with its target.
+func TestEvictKeepsBsonLink(t *testing.T) {
 	dataDir, cacheDir := useDirs(t)
-	write(t, filepath.Join(cacheDir, removeID+".data"))
-	foreign := filepath.Join(filepath.Dir(conf.PATH_DATA), "foreign-idx")
-	must(t, os.MkdirAll(foreign, 0700))
-	link(t, filepath.Join(cacheDir, removeID+".data"), filepath.Join(foreign, "l.idx"))
-	must(t, os.Remove(filepath.Join(dataDir, "idx")))
-	link(t, foreign, filepath.Join(dataDir, "idx"))
+	cachedCopy(t, dataDir, cacheDir)
+	write(t, filepath.Join(cacheDir, removeID+".bson"))
+	link(t, filepath.Join(cacheDir, removeID+".bson"), filepath.Join(dataDir, removeID+".bson"))
 
-	must(t, cache.Remove(removeID))
-	assert.True(t, exists(filepath.Join(foreign, "l.idx")))
+	assert.True(t, evict(t))
+	assert.False(t, exists(filepath.Join(dataDir, removeID+".data")))
+	assert.True(t, exists(filepath.Join(dataDir, removeID+".bson")))
+	_, err := os.Stat(filepath.Join(dataDir, removeID+".bson"))
+	assert.NoError(t, err, ".bson link still resolves")
+}
+
+// Nothing left but an empty idx/: the cache node dir goes, the data dir stays.
+func TestEvictPrunesEmptyCacheDir(t *testing.T) {
+	dataDir, cacheDir := useDirs(t)
+	cachedCopy(t, dataDir, cacheDir)
+	assert.True(t, evict(t))
+	assert.False(t, exists(cacheDir))
 	assert.True(t, exists(filepath.Join(dataDir, "idx")))
 }
 
-// Without a cached copy (host_mode=master), the data dir is left alone.
-func TestRemoveWithRealDataFiles(t *testing.T) {
+// FMOpen's index download links the whole idx dir: keep it even when empty.
+func TestEvictKeepsLinkedIdxDir(t *testing.T) {
 	dataDir, cacheDir := useDirs(t)
-	write(t, filepath.Join(dataDir, removeID+".data"))
-	write(t, filepath.Join(dataDir, removeID+".bson"))
-	write(t, filepath.Join(dataDir, "idx", "bai.idx"))
+	cachedCopy(t, dataDir, cacheDir)
+	must(t, os.Remove(filepath.Join(dataDir, "idx")))
+	link(t, filepath.Join(cacheDir, "idx"), filepath.Join(dataDir, "idx"))
 
-	must(t, cache.Remove(removeID))
-	assert.False(t, exists(cacheDir))
-	for _, kept := range []string{removeID + ".data", removeID + ".bson", "idx/bai.idx"} {
-		assert.True(t, exists(filepath.Join(dataDir, kept)), "%s kept", kept)
-	}
-	// nothing cached at all is not an error
-	must(t, cache.Remove(removeID))
+	assert.True(t, evict(t))
+	assert.True(t, exists(filepath.Join(cacheDir, "idx")))
+	_, err := os.Stat(filepath.Join(dataDir, "idx"))
+	assert.NoError(t, err, "data idx link still resolves")
 }
 
-func TestRemoveRefusesWhenCacheIsData(t *testing.T) {
+// A dangling data link into the cache dir is removed, so FMOpen downloads again.
+func TestEvictDanglingLink(t *testing.T) {
+	dataDir, cacheDir := useDirs(t)
+	link(t, filepath.Join(cacheDir, removeID+".data"), filepath.Join(dataDir, removeID+".data"))
+	assert.True(t, evict(t))
+	assert.False(t, exists(filepath.Join(dataDir, removeID+".data")))
+}
+
+// No data file, a real data file, or a link somewhere else: not a cached
+// copy. Nothing is deleted and the entry is forgotten.
+func TestEvictNotACachedCopy(t *testing.T) {
+	t.Run("missing", func(t *testing.T) {
+		dataDir, cacheDir := useDirs(t)
+		write(t, filepath.Join(cacheDir, removeID+".data"))
+		assert.False(t, evict(t))
+		assert.True(t, exists(filepath.Join(cacheDir, removeID+".data")))
+		assert.True(t, exists(dataDir))
+	})
+	t.Run("regular file", func(t *testing.T) {
+		dataDir, cacheDir := useDirs(t)
+		write(t, filepath.Join(dataDir, removeID+".data"))
+		write(t, filepath.Join(cacheDir, removeID+".data"))
+		assert.False(t, evict(t))
+		assert.True(t, exists(filepath.Join(dataDir, removeID+".data")))
+		assert.True(t, exists(filepath.Join(cacheDir, removeID+".data")))
+	})
+	t.Run("link into another cache dir", func(t *testing.T) {
+		dataDir, cacheDir := useDirs(t)
+		other := cacheDir + "x"
+		write(t, filepath.Join(other, removeID+".data"))
+		write(t, filepath.Join(cacheDir, removeID+".data"))
+		link(t, filepath.Join(other, removeID+".data"), filepath.Join(dataDir, removeID+".data"))
+		assert.False(t, evict(t))
+		assert.True(t, exists(filepath.Join(dataDir, removeID+".data")))
+		assert.True(t, exists(filepath.Join(other, removeID+".data")))
+		assert.True(t, exists(filepath.Join(cacheDir, removeID+".data")))
+	})
+}
+
+func TestEvictPinned(t *testing.T) {
+	dataDir, cacheDir := useDirs(t)
+	cachedCopy(t, dataDir, cacheDir)
+	must(t, cache.Keep(removeID))
+	assert.True(t, cache.Pinned(removeID))
+	assert.False(t, evict(t))
+	assert.True(t, exists(filepath.Join(dataDir, removeID+".data")))
+	assert.True(t, exists(filepath.Join(cacheDir, removeID+".data")))
+}
+
+func TestEvictRefusesWhenCacheIsData(t *testing.T) {
 	dataDir, _ := useDirs(t)
 	conf.PATH_CACHE = conf.PATH_DATA
 	write(t, filepath.Join(dataDir, removeID+".data"))
 
-	assert.Error(t, cache.Remove(removeID))
+	_, err := cache.Evict(removeID)
+	assert.Error(t, err)
 	assert.True(t, exists(filepath.Join(dataDir, removeID+".data")))
-	assert.NotContains(t, cache.CacheMap, removeID)
 
 	// the same through a symlinked cache root
 	conf.PATH_CACHE = filepath.Join(filepath.Dir(conf.PATH_DATA), "cachelink")
 	link(t, conf.PATH_DATA, conf.PATH_CACHE)
-	assert.Error(t, cache.Remove(removeID))
+	_, err = cache.Evict(removeID)
+	assert.Error(t, err)
 	assert.True(t, exists(filepath.Join(dataDir, removeID+".data")))
 }
 
-func TestRemoveInvalidID(t *testing.T) {
+func TestEvictAndRemoveInvalidID(t *testing.T) {
 	_, cacheDir := useDirs(t)
 	for _, id := range []string{"", "a1b2", "../../a1b2c3", "a1b2c3/x"} {
+		_, err := cache.Evict(id)
+		assert.Error(t, err, "id %q", id)
 		assert.Error(t, cache.Remove(id), "id %q", id)
 	}
 	assert.True(t, exists(cacheDir))
+}
+
+func TestIsCachedCopy(t *testing.T) {
+	dataDir, cacheDir := useDirs(t)
+	assert.False(t, cache.IsCachedCopy(removeID), "no data file")
+	write(t, filepath.Join(dataDir, removeID+".data"))
+	assert.False(t, cache.IsCachedCopy(removeID), "regular data file")
+	must(t, os.Remove(filepath.Join(dataDir, removeID+".data")))
+	cachedCopy(t, dataDir, cacheDir)
+	assert.True(t, cache.IsCachedCopy(removeID))
+}
+
+// Remove is for deleted nodes: the data node dir is gone, the whole cache
+// node dir goes, without following symlinks inside it.
+func TestRemoveDeletedNode(t *testing.T) {
+	dataDir, cacheDir := useDirs(t)
+	write(t, filepath.Join(cacheDir, removeID+".data"))
+	write(t, filepath.Join(cacheDir, "idx", "bai.idx"))
+	outside := filepath.Join(filepath.Dir(conf.PATH_DATA), "outside", "keep.txt")
+	write(t, outside)
+	link(t, outside, filepath.Join(cacheDir, "idx", "out.idx"))
+	link(t, filepath.Dir(outside), filepath.Join(cacheDir, "outdir"))
+	otherCache := cacheDir + "x"
+	write(t, filepath.Join(otherCache, "other.data"))
+	must(t, os.RemoveAll(dataDir))
+
+	must(t, cache.Remove(removeID))
+	assert.False(t, exists(cacheDir))
+	assert.True(t, exists(outside), "target of a symlink in the cache dir kept")
+	assert.True(t, exists(filepath.Join(otherCache, "other.data")), "other cache dir kept")
+	assert.NotContains(t, cache.CacheMap, removeID)
+	// nothing cached at all is not an error
+	must(t, cache.Remove(removeID))
+}
+
+func TestRemoveRefusesWhileDataDirExists(t *testing.T) {
+	dataDir, cacheDir := useDirs(t)
+	cachedCopy(t, dataDir, cacheDir)
+	assert.Error(t, cache.Remove(removeID))
+	assert.True(t, exists(filepath.Join(dataDir, removeID+".data")))
+	assert.True(t, exists(filepath.Join(cacheDir, removeID+".data")))
 }
 
 func TestKeepAndLinksInto(t *testing.T) {
@@ -178,8 +265,17 @@ func TestKeepAndLinksInto(t *testing.T) {
 	assert.False(t, cache.LinksInto(realFile, removeID))
 	assert.False(t, cache.LinksInto(copyFile, "a1b2c3d4-0000-4000-8000-000000000002"))
 
+	assert.False(t, cache.Pinned(removeID))
 	must(t, cache.Keep(removeID))
+	assert.True(t, cache.Pinned(removeID))
 	assert.NotContains(t, cache.CacheMap, removeID)
+	must(t, os.RemoveAll(dataDir))
 	must(t, cache.Remove(removeID))
-	assert.True(t, exists(filepath.Join(cacheDir, removeID+".data")), "kept cache dir survives Remove")
+	assert.True(t, exists(filepath.Join(cacheDir, removeID+".data")), "pinned cache dir survives Remove")
+}
+
+func TestKeepFailsWithoutCacheDir(t *testing.T) {
+	_, cacheDir := useDirs(t)
+	must(t, os.RemoveAll(cacheDir))
+	assert.Error(t, cache.Keep(removeID))
 }

@@ -455,7 +455,12 @@ func main() {
 	}
 
 	// check if necessary directories exist or created
-	for _, path := range []string{conf.PATH_SITE, conf.PATH_DATA, conf.PATH_LOGS, conf.PATH_DATA + "/temp"} {
+	dirs := []string{conf.PATH_SITE, conf.PATH_DATA, conf.PATH_LOGS, conf.PATH_DATA + "/temp"}
+	if conf.PATH_CACHE != "" {
+		// downloads (S3Download, ...) create their temporary files in it
+		dirs = append(dirs, conf.PATH_CACHE)
+	}
+	for _, path := range dirs {
 		err = os.MkdirAll(path, 0700)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())

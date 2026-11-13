@@ -116,10 +116,38 @@ func (n *NodeLock) unlock() {
 	}
 }
 
+// get returns the lock of id, creating it if missing; l must be locked.
+func (l *NodeLocker) get(id string) *NodeLock {
+	n, ok := l.nodes[id]
+	if !ok { // may happen if shock restarted
+		n = NewNodeLock(id)
+		l.nodes[id] = n
+	}
+	return n
+}
+
 func (l *NodeLocker) LockNode(id string) (err error) {
-	l.Add(id)
-	err = l.nodes[id].lock() // here is where we wait
+	l.Lock()
+	n := l.get(id)
+	l.Unlock()
+	err = n.lock() // here is where we wait
 	return
+}
+
+// TryLockNode takes the lock of id if it is free and reports whether it did;
+// it never waits.
+func (l *NodeLocker) TryLockNode(id string) bool {
+	l.Lock()
+	defer l.Unlock()
+	n := l.get(id)
+	select {
+	case <-n.writeLock:
+		n.IsLocked = true
+		n.Updated = time.Now()
+		return true
+	default:
+		return false
+	}
 }
 
 func (l *NodeLocker) UnlockNode(id string) {
@@ -154,9 +182,7 @@ func (l *NodeLocker) Add(id string) {
 	// add if missing, may happen if shock restarted
 	l.Lock()
 	defer l.Unlock()
-	if _, ok := l.nodes[id]; !ok {
-		l.nodes[id] = NewNodeLock(id)
-	}
+	l.get(id)
 }
 
 func (l *NodeLocker) Remove(id string) {

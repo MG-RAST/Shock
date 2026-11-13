@@ -1,23 +1,35 @@
 package node
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/logger"
+	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/stretchr/testify/assert"
 )
 
-// notFoundStore is a memStore whose Load reports missing nodes like the
-// MongoDB store does.
-type notFoundStore struct{ *memStore }
+// guardStore is a memStore whose Load reports missing nodes like the MongoDB
+// store does (and fails for loadErr), and whose Find answers the reference
+// query of the eviction guard.
+type guardStore struct {
+	*memStore
+	loadErr string
+	queries int
+}
 
-func (s notFoundStore) Load(id string) (*Node, error) {
+func (s *guardStore) Load(id string) (*Node, error) {
+	if id == s.loadErr {
+		return nil, errors.New("connection refused")
+	}
 	s.mu.Lock()
 	_, ok := s.nodes[id]
 	s.mu.Unlock()
@@ -27,7 +39,22 @@ func (s notFoundStore) Load(id string) (*Node, error) {
 	return s.memStore.Load(id)
 }
 
-// useLogger sets up console logging for code that logs (cache.Remove).
+func (s *guardStore) Find(q db.M, results *Nodes, order string, page *Page) (int, error) {
+	s.queries++
+	re := regexp.MustCompile(q["file.path"].(db.M)["$regex"].(string))
+	not := q["id"].(db.M)["$ne"].(string)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	*results = Nodes{}
+	for id, n := range s.nodes {
+		if id != not && re.MatchString(n.File.Path) {
+			*results = append(*results, copyNode(n))
+		}
+	}
+	return len(*results), nil
+}
+
+// useLogger sets up console logging for code that logs.
 func useLogger() {
 	if logger.Log == nil {
 		conf.LOG_OUTPUT = "console"
@@ -38,114 +65,150 @@ func useLogger() {
 func useEvictionConf(t *testing.T) {
 	t.Helper()
 	useLogger()
-	prevLoc, prevTransit := conf.LocationsMap, conf.TransitMap
-	t.Cleanup(func() { conf.LocationsMap, conf.TransitMap = prevLoc, prevTransit })
+	prevLoc, prevTransit, prevCache := conf.LocationsMap, conf.TransitMap, conf.PATH_CACHE
+	t.Cleanup(func() { conf.LocationsMap, conf.TransitMap, conf.PATH_CACHE = prevLoc, prevTransit, prevCache })
 	conf.LocationsMap = map[string]*conf.LocationConfig{
-		"s3":    {ID: "s3", Type: "S3", Persistent: true},
-		"local": {ID: "local", Type: "S3", Persistent: false},
+		"s3":      {ID: "s3", Type: "S3", Persistent: true},
+		"azure":   {ID: "azure", Type: "Azure", Persistent: true},
+		"local":   {ID: "local", Type: "S3", Persistent: false},
+		"tsm":     {ID: "tsm", Type: "tsm_archive", Persistent: true},
+		"shocklc": {ID: "shocklc", Type: "shock", Persistent: true},
+		"daos":    {ID: "daos", Type: "Daos", Persistent: true},
 	}
 	conf.TransitMap = map[string]struct{}{}
+	conf.PATH_CACHE = filepath.Join(t.TempDir(), "cache")
 }
 
 // lockFree reports whether the node lock of id can be taken right away.
 func lockFree(id string) bool {
-	done := make(chan struct{})
-	go func() {
-		if locker.NodeLockMgr.LockNode(id) == nil {
-			locker.NodeLockMgr.UnlockNode(id)
-		}
-		close(done)
-	}()
-	select {
-	case <-done:
+	if locker.NodeLockMgr.TryLockNode(id) {
+		locker.NodeLockMgr.UnlockNode(id)
 		return true
-	case <-time.After(time.Second):
-		return false
 	}
+	return false
+}
+
+// withCachedCopy gives node id a data file that is a symlink into its cache dir.
+func withCachedCopy(t *testing.T, id string) (dataLink, cacheFile string) {
+	t.Helper()
+	cacheFile = filepath.Join(uuid2CachePath(id), id+".data")
+	dataLink = filepath.Join(uuid2Path(id), id+".data")
+	for _, d := range []string{filepath.Dir(cacheFile), filepath.Dir(dataLink)} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { os.RemoveAll(uuid2Path(id)) })
+	if err := os.WriteFile(cacheFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cacheFile, dataLink); err != nil {
+		t.Fatal(err)
+	}
+	return
 }
 
 func TestCacheEvictionGuard(t *testing.T) {
 	useEvictionConf(t)
 	ms, _ := useMemStore(t, "a1b2c3d4-0000-4000-8000-0000000evict")
-	store = notFoundStore{ms}
-	ms.nodes["a1b2c3-persistent"] = &Node{Id: "a1b2c3-persistent", Locations: []Location{{ID: "local"}, {ID: "s3"}}}
-	ms.nodes["a1b2c3-volatile"] = &Node{Id: "a1b2c3-volatile", Locations: []Location{{ID: "local"}, {ID: "unknown"}}}
-	ms.nodes["a1b2c3-busy"] = &Node{Id: "a1b2c3-busy", Locations: []Location{{ID: "s3"}}}
-
-	evict, release := cacheEvictionGuard("a1b2c3-persistent")
-	if assert.True(t, evict) {
-		_, inTransit := conf.TransitMap["a1b2c3-persistent"]
-		assert.True(t, inTransit, "node is in transit during the eviction")
-		assert.False(t, lockFree("a1b2c3-persistent"), "node lock held during the eviction")
-		release()
-		_, inTransit = conf.TransitMap["a1b2c3-persistent"]
-		assert.False(t, inTransit)
-		assert.True(t, lockFree("a1b2c3-persistent"))
-	}
-
-	evict, _ = cacheEvictionGuard("a1b2c3-volatile")
-	assert.False(t, evict, "no persistent location: keep the only copy")
-	assert.True(t, lockFree("a1b2c3-volatile"))
-	assert.Empty(t, conf.TransitMap)
-
-	evict, release = cacheEvictionGuard("a1b2c3-orphan")
-	assert.True(t, evict, "node gone from the database")
-	if evict {
-		release()
-	}
-
-	conf.TransitMap["a1b2c3-busy"] = struct{}{} // FMOpen is downloading it
-	evict, _ = cacheEvictionGuard("a1b2c3-busy")
-	assert.False(t, evict)
-	assert.True(t, lockFree("a1b2c3-busy"))
-}
-
-func TestRemoveCachedCopy(t *testing.T) {
-	useLogger()
-	root := t.TempDir()
-	prevCache := conf.PATH_CACHE
-	t.Cleanup(func() { conf.PATH_CACHE = prevCache })
-	conf.PATH_CACHE = filepath.Join(root, "cache")
-
-	mk := func(id string) (n *Node, cacheFile string) {
-		n = &Node{Id: id}
-		if err := n.Mkdir(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.RemoveAll(n.Path()) })
-		cacheFile = filepath.Join(conf.PATH_CACHE, id[0:2], id[2:4], id[4:6], id, id+".data")
-		if err := os.MkdirAll(filepath.Dir(cacheFile), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(cacheFile, []byte("x"), 0600); err != nil {
-			t.Fatal(err)
+	gs := &guardStore{memStore: ms, loadErr: "a1b2c3-dberror"}
+	store = gs
+	md5 := map[string]string{"md5": "d41d8cd98f00b204e9800998ecf8427e"}
+	stored := func(ids ...string) (l []Location) {
+		for _, id := range ids {
+			l = append(l, Location{ID: id, Stored: true})
 		}
 		return
 	}
+	add := func(id string, locs []Location, sum map[string]string) {
+		ms.nodes[id] = &Node{Id: id, Locations: locs, File: fileWith(sum, "")}
+		withCachedCopy(t, id)
+	}
 
-	// no copy node: the cache dir goes
-	n, cacheFile := mk("c0ffee-0000-4000-8000-000000000001")
-	n.removeCachedCopy("")
-	_, err := os.Stat(filepath.Dir(cacheFile))
-	assert.True(t, os.IsNotExist(err))
-
-	// the copy node took over the symlink into the cache dir: keep it
-	n, cacheFile = mk("c0ffee-0000-4000-8000-000000000002")
-	takeover := filepath.Join(root, "copy.data")
-	if err := os.Symlink(cacheFile, takeover); err != nil {
+	add("a1b2c3-evictable", append([]Location{{ID: "local", Stored: true}}, stored("s3")...), md5)
+	add("a1b2c3-azure", stored("azure"), md5)
+	add("a1b2c3-notstored", []Location{{ID: "s3"}}, md5)
+	add("a1b2c3-volatile", stored("local"), md5)
+	add("a1b2c3-tsm", stored("tsm", "shocklc", "daos", "unknown"), md5)
+	add("a1b2c3-nomd5", stored("s3"), nil)
+	add("a1b2c3-pinned", stored("s3"), md5)
+	if err := cache.Keep("a1b2c3-pinned"); err != nil {
 		t.Fatal(err)
 	}
-	n.removeCachedCopy(takeover)
-	_, err = os.Stat(takeover)
-	assert.NoError(t, err, "copy node data still readable")
-
-	// the copy node got a real copy of the file: the cache dir goes
-	n, cacheFile = mk("c0ffee-0000-4000-8000-000000000003")
-	realCopy := filepath.Join(root, "real.data")
-	if err := os.WriteFile(realCopy, []byte("x"), 0600); err != nil {
+	ms.nodes["a1b2c3-realfile"] = &Node{Id: "a1b2c3-realfile", Locations: stored("s3"), File: fileWith(md5, "")}
+	if err := os.MkdirAll(uuid2Path("a1b2c3-realfile"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	n.removeCachedCopy(realCopy)
-	_, err = os.Stat(filepath.Dir(cacheFile))
-	assert.True(t, os.IsNotExist(err))
+	t.Cleanup(func() { os.RemoveAll(uuid2Path("a1b2c3-realfile")) })
+	if err := os.WriteFile(filepath.Join(uuid2Path("a1b2c3-realfile"), "a1b2c3-realfile.data"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ms.nodes["a1b2c3-nodata"] = &Node{Id: "a1b2c3-nodata", Locations: stored("s3"), File: fileWith(md5, "")}
+	// copied: a copy node references its data file, spelled with a double slash
+	add("a1b2c3-copied", stored("s3"), md5)
+	ms.nodes["a1b2c3-copy"] = &Node{Id: "a1b2c3-copy", File: fileWith(nil, conf.PATH_DATA+"//a1/b2/c3/a1b2c3-copied/a1b2c3-copied.data")}
+	// a path that merely ends in the id does not count as a reference
+	add("b2c3d4-src", stored("s3"), md5)
+	ms.nodes["a1b2c3-decoy"] = &Node{Id: "a1b2c3-decoy", File: fileWith(nil, "/x/xb2c3d4-src.data")}
+	withCachedCopy(t, "a1b2c3-orphan") // a cache dir whose node is gone
+	withCachedCopy(t, "a1b2c3-dberror")
+
+	evict, release := cacheEvictionGuard("a1b2c3-evictable")
+	if assert.Equal(t, cache.GuardEvict, evict) {
+		_, inTransit := conf.TransitMap["a1b2c3-evictable"]
+		assert.True(t, inTransit, "node is in transit during the eviction")
+		assert.False(t, lockFree("a1b2c3-evictable"), "node lock held during the eviction")
+		release()
+		_, inTransit = conf.TransitMap["a1b2c3-evictable"]
+		assert.False(t, inTransit)
+		assert.True(t, lockFree("a1b2c3-evictable"))
+	}
+	for _, id := range []string{"a1b2c3-azure", "b2c3d4-src"} {
+		d, release := cacheEvictionGuard(id)
+		if assert.Equal(t, cache.GuardEvict, d, id) {
+			release()
+		}
+	}
+
+	for id, why := range map[string]string{
+		"a1b2c3-notstored": "location not stored",
+		"a1b2c3-volatile":  "location not persistent",
+		"a1b2c3-tsm":       "no location type FMOpen fetches from",
+		"a1b2c3-nomd5":     "no md5 to verify a download",
+		"a1b2c3-pinned":    "cache dir pinned",
+		"a1b2c3-realfile":  "data file is not a cached copy",
+		"a1b2c3-nodata":    "data file missing",
+		"a1b2c3-copied":    "data file referenced by a copy node",
+		"a1b2c3-orphan":    "orphans are never evicted, only dropped",
+	} {
+		d, release := cacheEvictionGuard(id)
+		assert.Equal(t, cache.GuardDrop, d, why)
+		assert.Nil(t, release, why)
+		assert.True(t, lockFree(id), why)
+	}
+	assert.Empty(t, conf.TransitMap)
+
+	// transient: database error, node in transit, node locked
+	d, _ := cacheEvictionGuard("a1b2c3-dberror")
+	assert.Equal(t, cache.GuardSkip, d, "load error")
+
+	conf.TransitMap["a1b2c3-evictable"] = struct{}{} // FMOpen is downloading it
+	d, _ = cacheEvictionGuard("a1b2c3-evictable")
+	assert.Equal(t, cache.GuardSkip, d, "in transit")
+	assert.True(t, lockFree("a1b2c3-evictable"))
+	delete(conf.TransitMap, "a1b2c3-evictable")
+
+	if err := locker.NodeLockMgr.LockNode("a1b2c3-evictable"); err != nil {
+		t.Fatal(err)
+	}
+	begin := time.Now()
+	d, _ = cacheEvictionGuard("a1b2c3-evictable")
+	assert.Equal(t, cache.GuardSkip, d, "locked")
+	assert.Less(t, time.Since(begin), time.Second, "the guard does not wait for the node lock")
+	locker.NodeLockMgr.UnlockNode("a1b2c3-evictable")
+	assert.Empty(t, conf.TransitMap)
+}
+
+func fileWith(checksum map[string]string, path string) file.File {
+	return file.File{Checksum: checksum, Path: path}
 }

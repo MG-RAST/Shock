@@ -142,7 +142,7 @@ name=unique:true,dropDups:true,sparse:false
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | cache_path | string | "" | Path to cache directory. If set, the system will function as a cache |
-| cache_ttl | string | "" (reaper off) | Time without access after which a cached copy is evicted if the node has a Persistent location (or no longer exists). Formats: `30M` (minutes), `24H` (hours), `7D` (days); a plain number (`1`) means hours |
+| cache_ttl | string | "" (reaper off) | Time without access after which the cached copy of a node's data file is evicted (data symlink and cache file only; idx/ and .bson stay). Only if the node exists, has md5 and a stored Persistent location FMOpen can fetch from (S3, Azure, Shock), no other node references its data file, and the node is not locked, in transit or pinned. Orphan cache dirs are never deleted by the reaper. Formats: `30M` (minutes), `24H` (hours), `7D` (days); a plain number (`1`) means hours |
 | auto_upload | bool | false | Automatically upload files to the default remote location after creation |
 | default_location | string | "" | Location ID (from Locations.yaml) used as the target for auto-upload |
 | upload_workers | int | 3 | Number of concurrent upload workers for auto-upload |

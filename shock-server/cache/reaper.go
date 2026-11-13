@@ -15,11 +15,24 @@ var (
 	// number of hours (the format of cache_ttl in older configurations).
 	TTLRegex = regexp.MustCompile(`^(\d+)(M|H|D)?$`)
 
-	// EvictionGuard decides whether the reaper may evict the cached copy of
-	// node id; the node package installs it (node.InitReaper). When it returns
-	// true the node is reserved for the eviction until release is called.
-	// Without a guard the reaper evicts nothing.
-	EvictionGuard func(id string) (evict bool, release func())
+	// EvictionGuard decides what the reaper does with the expired cache entry
+	// of node id; the node package installs it (node.InitReaper). With GuardEvict
+	// the node is reserved for the eviction until release is called; with
+	// GuardSkip and GuardDrop release is nil. Without a guard the reaper evicts nothing.
+	EvictionGuard func(id string) (d Decision, release func())
+)
+
+// Decision is the answer of the EvictionGuard.
+type Decision int
+
+const (
+	// GuardSkip keeps the entry for the next pass (node busy, transient error).
+	GuardSkip Decision = iota
+	// GuardDrop removes the entry from the CacheMap and deletes nothing: the node
+	// is gone (orphan), its copy is not evictable or not a cached copy.
+	GuardDrop
+	// GuardEvict evicts the copy (cache.Evict); the node is reserved.
+	GuardEvict
 )
 
 // CacheCleanup handles periodic cleanup of expired cache items
@@ -101,20 +114,25 @@ func (cr *CacheCleanup) cleanExpiredCache() {
 		if !cr.expired(uuid, now) {
 			continue
 		}
-		evict, release := EvictionGuard(uuid)
-		if !evict {
-			logger.Debug(2, "(CacheReaper) keeping expired item %s (in use or no persistent location)", uuid)
-			continue
-		}
-		// a read may have touched the entry while the guard waited for the node
-		if cr.expired(uuid, time.Now()) {
-			if err := Remove(uuid); err != nil {
-				logger.Errorf("(CacheReaper) Failed to remove expired item %s: %s", uuid, err.Error())
-			} else {
-				removed++
+		d, release := EvictionGuard(uuid)
+		switch d {
+		case GuardDrop:
+			logger.Debug(2, "(CacheReaper) dropping %s from the cache map (orphan or not evictable)", uuid)
+			Forget(uuid)
+		case GuardEvict:
+			// a read may have touched the entry while the guard checked the node
+			if cr.expired(uuid, time.Now()) {
+				evicted, err := Evict(uuid)
+				if err != nil {
+					logger.Errorf("(CacheReaper) Failed to evict expired item %s: %s", uuid, err.Error())
+				} else if evicted {
+					removed++
+				}
 			}
+			release()
+		default:
+			logger.Debug(2, "(CacheReaper) keeping expired item %s for now (node busy)", uuid)
 		}
-		release()
 	}
 
 	if removed > 0 {
