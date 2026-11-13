@@ -17,6 +17,8 @@
 //     longer than MaxWildcardLen bytes, or with NUL bytes or invalid UTF-8,
 //     are rejected;
 //   - "!" and "*" / "!*" on their own (which panic in parseOption) are rejected;
+//   - an empty range bound is an open end ("[2020;]" is >= 2020 only, "[;2020]"
+//     is <= 2020 only); a range with both bounds empty ("[;]") is rejected;
 //   - order must pass the allowlist, direction must be "asc" or "desc",
 //     limit must be an integer >= 0 and is clamped to MaxLimit (0, which meant
 //     "no limit" before, now means MaxLimit), offset must be an integer >= 0.
@@ -424,26 +426,40 @@ func compileValue(key, value string) (Filter, error) {
 	}
 
 	if m := rangeRegex.FindStringSubmatch(value); m != nil {
+		// an empty bound is an open end; at least one bound is required
+		if m[2] == "" && m[3] == "" {
+			return nil, invalidf("%s: range without bounds", key)
+		}
 		lo, hi := typedValue(m[2]), typedValue(m[3])
 		inclLo, inclHi := m[1] == "[", m[4] == "]"
+		var loOp, hiOp Op
 		if not {
-			loOp, hiOp := OpLte, OpGte
+			loOp, hiOp = OpLte, OpGte
 			if inclLo {
 				loOp = OpLt
 			}
 			if inclHi {
 				hiOp = OpGt
 			}
-			return Or{Cond{Field: key, Op: loOp, Value: lo}, Cond{Field: key, Op: hiOp, Value: hi}}, nil
+		} else {
+			loOp, hiOp = OpGt, OpLt
+			if inclLo {
+				loOp = OpGte
+			}
+			if inclHi {
+				hiOp = OpLte
+			}
 		}
-		loOp, hiOp := OpGt, OpLt
-		if inclLo {
-			loOp = OpGte
+		loCond, hiCond := Cond{Field: key, Op: loOp, Value: lo}, Cond{Field: key, Op: hiOp, Value: hi}
+		switch {
+		case m[2] == "":
+			return hiCond, nil
+		case m[3] == "":
+			return loCond, nil
+		case not:
+			return Or{loCond, hiCond}, nil
 		}
-		if inclHi {
-			hiOp = OpLte
-		}
-		return And{Cond{Field: key, Op: loOp, Value: lo}, Cond{Field: key, Op: hiOp, Value: hi}}, nil
+		return And{loCond, hiCond}, nil
 	}
 
 	lead, trail := value[0] == '*', value[len(value)-1] == '*'

@@ -1459,13 +1459,24 @@ func TestNodesB4SizeIndexUnits(t *testing.T) {
 
 func TestNodesB4CustomIndexUploadLargeNumbers(t *testing.T) {
 	id := nodesB4Upload(t, "u.txt", []byte("abc\n"))
-	rep := nodesB4Do(t, "PUT", "/node/"+id+"/index/custom?upload&indexFormat=array&avgUnitSize=5000000000&totalUnits=7000000000", user1Auth, nil, []nodesB4File{{"upload", "custom.idx", []byte("0123456789abcdef")}})
+	// one entry: offset 1, length 3
+	entry := []byte{1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0}
+	// changed: total_units is the number of 16-byte entries in the file; a client value that disagrees is rejected
+	rep := nodesB4Do(t, "PUT", "/node/"+id+"/index/custom?upload&indexFormat=array&avgUnitSize=5000000000&totalUnits=7000000000", user1Auth, nil, []nodesB4File{{"upload", "custom.idx", entry}})
+	assert.Equal(t, http.StatusBadRequest, rep.Status)
+	assert.Equal(t, []string{"totalUnits 7000000000 does not match the 1 entries in the index file"}, rep.Errors)
+	// changed: entries must lie within the data file
+	rep = nodesB4Do(t, "PUT", "/node/"+id+"/index/custom?upload&indexFormat=array", user1Auth, nil, []nodesB4File{{"upload", "custom.idx", []byte("0123456789abcdef")}})
+	assert.Equal(t, http.StatusBadRequest, rep.Status)
+	rep = nodesB4Do(t, "PUT", "/node/"+id+"/index/custom?upload&indexFormat=array&avgUnitSize=5000000000", user1Auth, nil, []nodesB4File{{"upload", "custom.idx", entry}})
 	assert.Equal(t, http.StatusOK, rep.Status)
 	idx := nodesB4Sub(t, nodesB4Get(t, id), "indexes")
 	assert.Equal(t, []string{"custom", "size"}, nodesB4Keys(idx))
 	custom := nodesB4Sub(t, idx, "custom")
-	assert.Equal(t, json.Number("7000000000"), custom["total_units"])
+	assert.Equal(t, json.Number("1"), custom["total_units"])
 	assert.Equal(t, json.Number("5000000000"), custom["average_unit_size"])
+	assert.Equal(t, nodesB4SHA256(entry), custom["sha256"])
+	assert.Equal(t, true, custom["uploaded"])
 	g := nodesB4Do(t, "GET", "/node/"+id+"/index/custom", user1Auth, nil, nil)
 	assert.Equal(t, map[string]interface{}{"custom": custom}, nodesB4Obj(t, g))
 }

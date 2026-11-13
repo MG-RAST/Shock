@@ -3,22 +3,57 @@ package node
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"time"
 
-	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/file/index"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
-	"github.com/MG-RAST/Shock/shock-server/request"
 )
 
-func AsyncIndexer(idxType string, nid string, colNum int, r *http.Request) {
+// SubsetIndexParams are the form values of PUT /node/{id}/index/subset, read
+// by the handler before it responds.
+type SubsetIndexParams struct {
+	ParentIndex string // parent_index: index the subset entries refer to
+	IndexName   string // index_name: name of the new index
+	IndicesPath string // path of the subset_indices file, removed by AsyncIndexer
+	Admin       bool   // an admin may replace an uploaded index
+}
+
+// ErrSubsetOverUploaded is wrapped by CheckSubsetIndex when index_name names an
+// uploaded index and the user is not an admin.
+var ErrSubsetOverUploaded = errors.New("is an uploaded index and cannot be replaced by a subset index.")
+
+// CheckSubsetIndex checks the parameters of a custom subset index against n.
+func CheckSubsetIndex(n *Node, p *SubsetIndexParams) error {
+	if p.ParentIndex == "" {
+		return errors.New("Index type subset requires parent_index param.")
+	} else if _, has := n.Indexes[p.ParentIndex]; !has {
+		return fmt.Errorf("Node %s does not have index of type %s.", n.Id, p.ParentIndex)
+	}
+	if p.IndexName == "" {
+		return errors.New("Index type subset requires index_name param.")
+	} else if _, reservedName := index.Indexers[p.IndexName]; reservedName || p.IndexName == "bai" {
+		return fmt.Errorf("%s is a reserved index name and cannot be used to create a custom subset index.", p.IndexName)
+	} else if err := index.ValidateCustomName(p.IndexName); err != nil {
+		return err
+	} else if existing, has := n.Indexes[p.IndexName]; has && existing.Uploaded && !p.Admin {
+		return fmt.Errorf("%s %w", p.IndexName, ErrSubsetOverUploaded)
+	}
+	return nil
+}
+
+// AsyncIndexer builds index idxType of node nid. For idxType "subset" the
+// index named subset.IndexName is built into a temporary file and moved into
+// place under the node lock after subset is checked again.
+func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexParams) {
 	// use function closure to get current value of err at return time
 	var err error
 	defer func() {
 		locker.IndexLockMgr.Error(nid, idxType, err)
 	}()
+	if subset != nil {
+		defer os.Remove(subset.IndicesPath)
+	}
 
 	// get node - this is read only
 	var n *Node
@@ -32,6 +67,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, r *http.Request) {
 	count := int64(0)
 	indexFormat := ""
 	subsetName := ""
+	subsetTmp := ""
 
 	var f *os.File
 	if idxType == "bai" {
@@ -53,42 +89,13 @@ func AsyncIndexer(idxType string, nid string, colNum int, r *http.Request) {
 			return
 		}
 	} else if idxType == "subset" {
-		// Utilizing the multipart form parser since we need to upload a file.
-		var params map[string]string
-		var files file.FormFiles
-		params, files, err = request.ParseMultipartForm(r)
-		// clean up temp dir !!
-		defer file.RemoveAllFormFiles(files)
-		if err != nil {
+		if err = CheckSubsetIndex(n, subset); err != nil {
 			return
 		}
+		subsetName = subset.IndexName
+		parent := n.Indexes[subset.ParentIndex]
 
-		parentIndex, hasParent := params["parent_index"]
-		if !hasParent {
-			err = errors.New("Index type subset requires parent_index param.")
-			return
-		} else if _, has := n.Indexes[parentIndex]; !has {
-			err = fmt.Errorf("Node %s does not have index of type %s.", n.Id, parentIndex)
-			return
-		}
-
-		newIndex, hasName := params["index_name"]
-		if !hasName {
-			err = errors.New("Index type subset requires index_name param.")
-			return
-		} else if _, reservedName := index.Indexers[newIndex]; reservedName || newIndex == "bai" {
-			err = fmt.Errorf("%s is a reserved index name and cannot be used to create a custom subset index.", newIndex)
-			return
-		}
-		subsetName = newIndex
-
-		subsetIndices, hasFile := files["subset_indices"]
-		if !hasFile {
-			err = errors.New("Index type subset requires subset_indices file.")
-			return
-		}
-
-		f, err = os.Open(subsetIndices.Path)
+		f, err = os.Open(subset.IndicesPath)
 		if err != nil {
 			return
 		}
@@ -97,10 +104,15 @@ func AsyncIndexer(idxType string, nid string, colNum int, r *http.Request) {
 
 		// we default to "array" index format for backwards compatibility
 		indexFormat = "array"
-		if n.Indexes[parentIndex].Format == "array" || n.Indexes[parentIndex].Format == "matrix" {
-			indexFormat = n.Indexes[parentIndex].Format
+		if parent.Format == "array" || parent.Format == "matrix" {
+			indexFormat = parent.Format
 		}
-		count, subsetSize, err = index.CreateSubsetIndex(&idxer, n.IndexPath()+"/"+newIndex+".idx", n.IndexPath()+"/"+parentIndex+".idx", indexFormat, n.Indexes[parentIndex].TotalUnits)
+		subsetTmp, err = n.IndexTempPath(subsetName)
+		if err != nil {
+			return
+		}
+		defer os.Remove(subsetTmp) // no-op once installed
+		count, subsetSize, err = index.CreateSubsetIndex(&idxer, subsetTmp, n.IndexPath()+"/"+subset.ParentIndex+".idx", indexFormat, parent.TotalUnits)
 		if err != nil {
 			return
 		}
@@ -135,6 +147,12 @@ func AsyncIndexer(idxType string, nid string, colNum int, r *http.Request) {
 	if err != nil {
 		return
 	}
+	if idxType == "subset" {
+		// the node may have changed while the index was built
+		if err = CheckSubsetIndex(n, subset); err != nil {
+			return
+		}
+	}
 
 	if idxType == "bai" {
 		avgSize = 0
@@ -158,13 +176,17 @@ func AsyncIndexer(idxType string, nid string, colNum int, r *http.Request) {
 		Locked:      nil,
 	}
 	if idxType == "subset" {
-		idxType = subsetName
-	}
-
-	n.SetIndexInfo(idxType, idxInfo)
-	err = n.Save()
-	if err != nil {
-		return
+		// drop the placeholder that carried the lock of the build
+		delete(n.Indexes, idxType)
+		if err = n.InstallIndex(subsetName, subsetTmp, idxInfo); err != nil {
+			return
+		}
+	} else {
+		n.SetIndexInfo(idxType, idxInfo)
+		err = n.Save()
+		if err != nil {
+			return
+		}
 	}
 
 	locker.IndexLockMgr.Remove(nid, idxType)
