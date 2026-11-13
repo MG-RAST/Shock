@@ -189,7 +189,7 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 	hasher := file.NewHasher()
 
 	if action == "copy_file" {
-		tmpFile, err := os.Create(tmpPath)
+		tmpFile, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			return err
 		}
@@ -252,7 +252,7 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 	outf := fmt.Sprintf("%s/%s.data", getPath(id), id)
 
 	var outh *os.File
-	outh, err = os.Create(outf)
+	outh, err = os.OpenFile(outf, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return
 	}
@@ -395,11 +395,11 @@ func (node *Node) Rmdir() (err error) {
 }
 
 func (node *Node) Mkdir() (err error) {
-	err = os.MkdirAll(node.Path(), 0777)
+	err = os.MkdirAll(node.Path(), 0700)
 	if err != nil {
 		return
 	}
-	err = os.MkdirAll(node.IndexPath(), 0777)
+	err = os.MkdirAll(node.IndexPath(), 0700)
 	if err != nil {
 		return
 	}

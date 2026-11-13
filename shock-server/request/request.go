@@ -49,12 +49,7 @@ func Log(req *http.Request) {
 	if l, has := req.Header["Content-Length"]; has {
 		suffix += " Content-Length: " + l[0]
 	}
-	url := ""
-	if req.URL.RawQuery != "" {
-		url = fmt.Sprintf("%s %s?%s", req.Method, req.URL.Path, req.URL.RawQuery)
-	} else {
-		url = fmt.Sprintf("%s %s", req.Method, req.URL.Path)
-	}
+	url := fmt.Sprintf("%s %s", req.Method, LogURI(req))
 	logger.Infof("%s \"%s%s\"", host, url, suffix)
 }
 
@@ -101,7 +96,7 @@ func DataUpload(r *http.Request) (params map[string]string, files file.FormFiles
 	// }
 
 	files["upload"] = file.FormFile{Name: "filename", Path: tmpPath, Checksum: make(map[string]string)}
-	if tmpFile, err := os.Create(tmpPath); err == nil {
+	if tmpFile, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600); err == nil {
 		defer tmpFile.Close()
 		hasher := file.NewHasher()
 		dst := io.MultiWriter(tmpFile, hasher)
@@ -182,6 +177,9 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 			formValue := string(value)
 			//fmt.Printf("(ParseMultipartForm) part.FormName(): %s\n", part.FormName())
 			if part.FormName() == "upload_url" {
+				if !conf.UPLOAD_URL {
+					return nil, files, errors.New(ErrUploadURLDisabled)
+				}
 				tempDir := path.Join(conf.PATH_DATA, "temp")
 				var tmpFile *os.File
 				tmpFile, err = ioutil.TempFile(tempDir, "")
@@ -295,6 +293,9 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 
 	}
 }
+
+// ErrUploadURLDisabled is returned for an upload_url field when [Uploads] url=false.
+const ErrUploadURLDisabled = "upload_url is disabled on this server ([Uploads] url=false)"
 
 // urlClient fetches upload_url sources. It uses a copy of the default
 // transport (TLS verification, proxy from environment, dial and handshake
@@ -417,4 +418,21 @@ func writeChecksum(f func() hash.Hash, c chan checkSumCom) {
 			}
 		}
 	}()
+}
+
+// LogURI returns the request URI for the access log. The id of a
+// /preauth/{id} request works like a password, so that path is logged as
+// /preauth/<redacted> (with the query string, if any).
+func LogURI(req *http.Request) string {
+	if strings.HasPrefix(req.URL.Path, "/preauth/") {
+		uri := "/preauth/<redacted>"
+		if req.URL.RawQuery != "" {
+			uri += "?" + req.URL.RawQuery
+		}
+		return uri
+	}
+	if req.RequestURI != "" {
+		return req.RequestURI
+	}
+	return req.URL.RequestURI()
 }

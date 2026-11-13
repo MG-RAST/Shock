@@ -297,3 +297,51 @@ func createTestZipFile(t *testing.T, path string) {
 
 // Helper variables
 var testTime = time.Now()
+
+// TestFilesFromArchiveModes checks that extracted directories get mode 0700
+// and extracted files mode 0600, regardless of the modes stored in the archive.
+func TestFilesFromArchiveModes(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "modes.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	dh := &zip.FileHeader{Name: "sub/"}
+	dh.SetMode(os.ModeDir | 0777)
+	if _, err = zw.CreateHeader(dh); err != nil {
+		t.Fatal(err)
+	}
+	fh := &zip.FileHeader{Name: "sub/f.txt", Method: zip.Deflate}
+	fh.SetMode(0666)
+	w, err := zw.CreateHeader(fh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte("content"))
+	zw.Close()
+	zf.Close()
+
+	fileList, unpackDir, err := archive.FilesFromArchive("zip", zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(unpackDir)
+	if len(fileList) != 1 {
+		t.Fatalf("got %d files, want 1", len(fileList))
+	}
+	for path, want := range map[string]os.FileMode{
+		unpackDir:                       0700,
+		filepath.Join(unpackDir, "sub"): 0700,
+		fileList[0].Path:                0600,
+	} {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Errorf("%s: mode %o, want %o", path, got, want)
+		}
+	}
+}

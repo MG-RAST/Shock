@@ -122,6 +122,12 @@ var (
 	API_PORT int
 	API_URL  string // for external address only
 
+	// CORS: comma-separated list of allowed origins; empty sends no CORS headers
+	CORS_ORIGINS string
+
+	// Debug
+	DEBUG_PPROF bool // serve net/http/pprof on API_IP:6060
+
 	// Auth
 	AUTH_BASIC              bool
 	AUTH_GLOBUS_TOKEN_URL   string
@@ -198,6 +204,8 @@ var (
 	// Cache TTL and auto-upload settings
 	CACHE_TTL        string // TTL for cache items, e.g., "24H", "7D"
 	UPLOAD_FTP       bool   // allow upload_url with ftp:// sources
+	UPLOAD_URL       bool   // allow the server to fetch remote URLs (upload_url)
+	DOWNLOAD_POST    bool   // allow the download_post feature
 	AUTO_UPLOAD      bool   // enable automatic upload to remote location
 	DEFAULT_LOCATION string // location ID for auto-upload target
 	UPLOAD_WORKERS   int    // number of concurrent upload workers
@@ -398,6 +406,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	// Address
 	c_store.AddString(&API_IP, "0.0.0.0", "Address", "api-ip", "", "")
 	c_store.AddInt(&API_PORT, 7445, "Address", "api-port", "", "")
+	c_store.AddString(&CORS_ORIGINS, "", "Address", "cors_origins", "", "comma-separated list of origins allowed for CORS; empty sends no CORS headers")
 
 	// URLs
 	c_store.AddString(&API_URL, "http://localhost", "External", "api-url", "", "")
@@ -475,6 +484,8 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddString(&PATH_CACHE, "", "Cache", "cache_path", "", "cache directory path, default is nil, if this is set the system will function as a cache")
 	c_store.AddString(&CACHE_TTL, "", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D")
 	c_store.AddBool(&UPLOAD_FTP, false, "Uploads", "ftp", "", "allow upload_url with ftp:// sources (anonymous, binary mode)")
+	c_store.AddBool(&UPLOAD_URL, false, "Uploads", "url", "", "allow the server to fetch remote URLs (upload_url)")
+	c_store.AddBool(&DOWNLOAD_POST, false, "Uploads", "download_post", "", "allow download_post (server sends node files to a remote URL)")
 	c_store.AddBool(&AUTO_UPLOAD, false, "Cache", "auto_upload", "", "enable automatic upload to remote location after file upload")
 	c_store.AddString(&DEFAULT_LOCATION, "", "Cache", "default_location", "", "location ID for auto-upload target")
 	c_store.AddInt(&UPLOAD_WORKERS, 4, "Cache", "upload_workers", "", "number of concurrent upload workers")
@@ -483,6 +494,9 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddInt(&MIN_REPLICA_COUNT, 2, "Migrate", "min_replica_count", "", "minimum number of locations required before enabling local Node file deletion")
 	c_store.AddBool(&NODE_MIGRATION, false, "Migrate", "node_migration", "", "migrate nodes to remote locations")
 	c_store.AddBool(&NODE_DATA_REMOVAL, false, "Migrate", "node_data_removal", "", "remove data for nodes with at least MIN_REPLICA_COUNT copies")
+
+	// Debug
+	c_store.AddBool(&DEBUG_PPROF, false, "Debug", "pprof", "", "serve net/http/pprof on api-ip:6060")
 
 	// SSL
 	c_store.AddBool(&SSL, false, "SSL", "enable", "", "")
@@ -499,6 +513,9 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddBool(&SHOW_HELP, false, "Other", "help", "show usage", "")
 	c_store.AddBool(&DEBUG_AUTH, false, "Other", "debug_auth", "", "for debugging purposes, returns more detailed reasons for rejected auth")
 
+	if err = c_store.CheckKeys(); err != nil {
+		return
+	}
 	c_store.Parse()
 	return
 }

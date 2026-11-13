@@ -67,7 +67,7 @@ func FilesFromArchive(format string, filePath string) (fileList []file.FormFile,
 	tempDir := os.TempDir()
 	unpackDir = filepath.Join(tempDir, fmt.Sprintf("shock-temp-%d%d", rand.Int(), rand.Int()))
 
-	if merr := os.MkdirAll(unpackDir, 0777); merr != nil {
+	if merr := os.MkdirAll(unpackDir, 0700); merr != nil {
 		// Return the error instead of logging it to avoid nil pointer dereference
 		// when logger is not initialized in test environment
 		return nil, unpackDir, fmt.Errorf("failed to create unpack directory: %w", merr)
@@ -127,7 +127,7 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 		case tar.TypeReg:
 			// open output file
 			var writer *os.File
-			if writer, err = os.Create(path); err != nil {
+			if writer, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600); err != nil {
 				return
 			}
 			// get md5
@@ -145,7 +145,7 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 			fileList = append(fileList, ffile)
 		case tar.TypeDir:
 			// handle directory
-			if merr := os.MkdirAll(path, 0777); merr != nil {
+			if merr := os.MkdirAll(path, 0700); merr != nil {
 				// Just continue if directory creation fails, don't use logger
 				// to avoid nil pointer dereference in test environment
 			}
@@ -174,13 +174,13 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 
 		if zf.FileInfo().IsDir() {
 			// handle directory
-			if merr := os.MkdirAll(path, 0777); merr != nil {
+			if merr := os.MkdirAll(path, 0700); merr != nil {
 				// Just continue if directory creation fails, don't use logger
 				// to avoid nil pointer dereference in test environment
 			}
 		} else {
 			// open output file
-			writer, werr := os.Create(path)
+			writer, werr := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 			if werr != nil {
 				return nil, werr
 			}

@@ -10,7 +10,6 @@ import (
 	"path"
 	"reflect"
 	"strconv"
-	"strings"
 	"time"
 
 	sc "github.com/MG-RAST/Shock/clients/shock-go"
@@ -591,6 +590,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		// This is a request to post the node to another Shock server. The 'post_url' parameter is required.
 		// By default the post operation will include the data file and attributes (these options can be set
 		// with post_data=0/1 and post_attr=0/1).
+		if !conf.DOWNLOAD_POST {
+			err_msg := "download_post is disabled on this server ([Uploads] download_post=false)"
+			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
+			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+			return
+		}
 		if n.Type == "subset" {
 			err_msg := "subset nodes do not currently support download_post operation"
 			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
@@ -629,13 +634,9 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// forward the caller's Authorization header ("<type> <token>") unchanged;
-		// no client timeout, since the copied file can be large
-		clientOpts := []sc.Option{sc.WithHTTPClient(&http.Client{})}
-		if authType, token, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok {
-			clientOpts = append(clientOpts, sc.WithAuthType(authType), sc.WithToken(token))
-		}
-		client := sc.New(post_url, clientOpts...)
+		// the post is sent without credentials (none of the caller's headers are
+		// forwarded); no client timeout, since the copied file can be large
+		client := sc.New(post_url, sc.WithHTTPClient(&http.Client{}))
 
 		var uploadPath string
 		if (post_opts["post_data"] == 1) && n.HasFile() && !n.HasFileLock() {

@@ -103,7 +103,7 @@ func startTrace(name string) (err error) {
 		err = fmt.Errorf("tracing is already enabled with file %s", traceFile.Name())
 		return
 	}
-	traceFile, err = os.Create(fmt.Sprintf("%s/%s", conf.PATH_LOGS, name))
+	traceFile, err = os.OpenFile(fmt.Sprintf("%s/%s", conf.PATH_LOGS, name), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return
 	}

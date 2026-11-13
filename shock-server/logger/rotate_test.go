@@ -46,3 +46,22 @@ func TestLogFileNoRotation(t *testing.T) {
 	_, err = os.Stat(path + ".001")
 	assert.True(t, os.IsNotExist(err))
 }
+
+// TestLogFileMode checks that log files, also after rotation, are created with mode 0600.
+func TestLogFileMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	lf, err := openLogFile(path, true)
+	if !assert.NoError(t, err) {
+		return
+	}
+	lf.Write([]byte("one\n"))
+	lf.opened--
+	lf.Write([]byte("two\n"))
+	for _, name := range []string{"access.log", "access.log.001"} {
+		fi, err := os.Stat(filepath.Join(dir, name))
+		if assert.NoError(t, err) {
+			assert.Equal(t, os.FileMode(0600), fi.Mode().Perm(), name)
+		}
+	}
+}

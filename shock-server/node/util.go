@@ -856,16 +856,16 @@ func Unzip(src string, dest string) ([]string, error) {
 
 		if f.FileInfo().IsDir() {
 			// Make Folder
-			os.MkdirAll(fpath, os.ModePerm)
+			os.MkdirAll(fpath, 0700)
 			continue
 		}
 
 		// Make File
-		if err = os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
+		if err = os.MkdirAll(filepath.Dir(fpath), 0700); err != nil {
 			return filenames, err
 		}
 
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			return filenames, err
 		}
@@ -900,7 +900,7 @@ func handleIdxZipFile(fp *os.File, uuid string, funcName string) (err error) {
 
 	indextemppath := fmt.Sprintf("%s/%s", conf.PATH_LOCAL, indexfile) // use the PATH_LOCAL to configure tmp dir
 
-	file, err := os.Create(indextemppath)
+	file, err := os.OpenFile(indextemppath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		logger.Infof("(%s) attempting create index temp dir: %s FAILED", funcName, indextemppath)
 		return
@@ -963,14 +963,14 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 	//logger.Infof("(FMOpen-> handleDataFile) cacheFile: %s, itemfile: %s", cacheitemfile, itemfile)
 
 	// create cache dir path
-	err = os.MkdirAll(cacheitempath, 0777)
+	err = os.MkdirAll(cacheitempath, 0700)
 	if err != nil {
 		log.Fatalf("(%s) Unable to create cache path for item %s [%s], %s", funcName, cacheitemfile, cacheitempath, err.Error())
 		return
 	}
 	//logger.Infof("(FMOpen-> handleDataFile) created cache path ")
 
-	err = os.MkdirAll(itempath, 0777)
+	err = os.MkdirAll(itempath, 0700)
 	if err != nil {
 		log.Fatalf("(%s) Unable to create path for item %s [%s], %s", funcName, itemfile, itempath, err.Error())
 		return

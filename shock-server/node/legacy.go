@@ -265,7 +265,7 @@ func writeSidecar(n *Node, path string) error {
 	}
 	defer os.Remove(tmp.Name()) // no-op after the rename
 	if _, err = tmp.Write(b); err == nil {
-		err = tmp.Chmod(0644)
+		err = tmp.Chmod(0600)
 	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
