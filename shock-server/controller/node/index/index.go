@@ -28,6 +28,8 @@ type getRes struct {
 
 type m map[string]string
 
+const errUploadedWriteOnce = "This index was uploaded and can only be replaced or deleted by an admin."
+
 // GET, PUT, DELETE: /node/{nid}/index/{idxType}
 func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 	nid := chi.URLParam(r, "nid")
@@ -82,7 +84,12 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if _, has := n.Indexes[idxType]; has {
+		if v, has := n.Indexes[idxType]; has {
+			if v.Uploaded && !u.Admin {
+				logger.Error("err@node_Index: (node.DeleteIndex) id=" + nid + ": " + errUploadedWriteOnce)
+				responder.RespondWithError(w, r, http.StatusUnauthorized, errUploadedWriteOnce)
+				return
+			}
 			if err = n.DeleteIndex(idxType); err != nil {
 				err_msg := "err@node_Index: (node.DeleteIndex) id=" + nid + ":" + err.Error()
 				logger.Error(err_msg)
@@ -156,8 +163,22 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		_, isUpload := query["upload"]
+		if isUpload {
+			if err = index.ValidateCustomName(idxType); err != nil {
+				logger.Error("err@node_Index: (index.ValidateCustomName) id=" + nid + ": " + err.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+
 		// does it already exist
-		if _, has := n.Indexes[idxType]; has {
+		if v, has := n.Indexes[idxType]; has {
+			if v.Uploaded && !u.Admin {
+				logger.Error("err@node_Index: (node.Indexes) id=" + nid + ": " + errUploadedWriteOnce)
+				responder.RespondWithError(w, r, http.StatusUnauthorized, errUploadedWriteOnce)
+				return
+			}
 			if idxType == "size" {
 				responder.RespondOK(w, r)
 				return
@@ -168,8 +189,6 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-
-		_, isUpload := query["upload"]
 
 		if !isUpload {
 			// check for invalid combinations
@@ -265,6 +284,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 
 			var files file.FormFiles
 			_, files, err = request.ParseMultipartForm(r)
+			defer file.RemoveAllFormFiles(files)
 			if err != nil {
 				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
 				return
@@ -276,6 +296,21 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
 				return
 			}
+
+			// the number of entries is taken from the file, every entry must lie within the data file
+			count, sum, verr := index.ValidateUploadedIndex(indexUpload.Path, n.File.Size)
+			if verr != nil {
+				logger.Error("err@node_Index: (index.ValidateUploadedIndex) id=" + nid + ": " + verr.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, "invalid index file: "+verr.Error())
+				return
+			}
+			if hasTotalUnits && totalUnits != count {
+				err = fmt.Errorf("totalUnits %d does not match the %d entries in the index file", totalUnits, count)
+				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+				return
+			}
+			totalUnits = count
+
 			// move index file
 			newIndexFilePath := n.IndexPath() + "/" + idxType + ".idx"
 			err = os.Rename(indexUpload.Path, newIndexFilePath)
@@ -291,6 +326,8 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				Format:      indexFormat,
 				CreatedOn:   time.Now(),
 				Locked:      nil,
+				Sha256:      sum,
+				Uploaded:    true,
 			}
 
 			n.SetIndexInfo(idxType, idxInfo)

@@ -79,6 +79,11 @@ func AsyncIndexer(idxType string, nid string, colNum int, r *http.Request) {
 		} else if _, reservedName := index.Indexers[newIndex]; reservedName || newIndex == "bai" {
 			err = fmt.Errorf("%s is a reserved index name and cannot be used to create a custom subset index.", newIndex)
 			return
+		} else if err = index.ValidateCustomName(newIndex); err != nil {
+			return
+		} else if existing, has := n.Indexes[newIndex]; has && existing.Uploaded {
+			err = fmt.Errorf("%s is an uploaded index and cannot be replaced by a subset index.", newIndex)
+			return
 		}
 		subsetName = newIndex
 

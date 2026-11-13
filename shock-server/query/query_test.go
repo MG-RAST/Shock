@@ -89,9 +89,19 @@ func TestCompileValues(t *testing.T) {
 			M{"$and": A{{k: M{"$gt": l("2020-01-01T00:00:00-05:00")}}, {k: M{"$lt": l("2020-01-02T10:30:00+02:00")}}}}},
 		{"Z date stays string", "[2020-01-01T00:00:00Z;2020-02-01]",
 			M{"$and": A{{k: M{"$gte": "2020-01-01T00:00:00Z"}}, {k: M{"$lte": d("2020-02-01")}}}}},
-		// CURRENT BEHAVIOUR (mirrored): an empty bound is the string "", not an open end.
-		{"empty upper bound", "[1;]", M{"$and": A{{k: M{"$gte": 1}}, {k: M{"$lte": ""}}}}},
-		{"empty lower bound", "[;5]", M{"$and": A{{k: M{"$gte": ""}}, {k: M{"$lte": 5}}}}},
+		// an empty bound is an open end (intended change: it was the string "")
+		{"empty upper bound", "[1;]", M{k: M{"$gte": 1}}},
+		{"empty lower bound", "[;5]", M{k: M{"$lte": 5}}},
+		{"empty upper bound exclusive", "]2020;[", M{k: M{"$gt": 2020}}},
+		{"empty lower bound exclusive", "];2020[", M{k: M{"$lt": 2020}}},
+		{"empty upper bound date", "[2020-01-01;]", M{k: M{"$gte": d("2020-01-01")}}},
+		{"empty lower bound string", "[;m]", M{k: M{"$lte": "m"}}},
+		{"empty upper bound float stays string", "[1.5;]", M{k: M{"$gte": "1.5"}}},
+		{"not empty upper bound", "![1;]", M{k: M{"$lt": 1}}},
+		{"not empty upper bound exclusive", "!]1;]", M{k: M{"$lte": 1}}},
+		{"not empty lower bound", "![;5]", M{k: M{"$gt": 5}}},
+		{"not empty lower bound exclusive", "![;5[", M{k: M{"$gte": 5}}},
+		{"greedy split empty upper", "[a;b;]", M{k: M{"$gte": "a;b"}}},
 		// CURRENT BEHAVIOUR (mirrored): the range splits at the last ';'.
 		{"greedy split", "[a;b;c]", M{"$and": A{{k: M{"$gte": "a;b"}}, {k: M{"$lte": "c"}}}}},
 		{"range beats wildcard", "[a*;b*]", M{"$and": A{{k: M{"$gte": "a*"}}, {k: M{"$lte": "b*"}}}}},
@@ -154,6 +164,9 @@ func TestCompileValueErrors(t *testing.T) {
 		{"nul in wildcard", "a\x00b*", "valid UTF-8 without NUL"},
 		{"invalid utf8 in wildcard", "*\xffab", "valid UTF-8 without NUL"},
 		{"invalid utf8 in negated wildcard", "!*a\xc3*", "valid UTF-8 without NUL"},
+		{"range without bounds", "[;]", "range without bounds"},
+		{"exclusive range without bounds", "];[", "range without bounds"},
+		{"not range without bounds", "![;]", "range without bounds"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -575,7 +588,7 @@ func TestMatchesParseOption(t *testing.T) {
 	values := []string{
 		"a", "!a", "abc def", "0", "-0", "1", "+1", "-12", "!7", "!-7", "007", "2147483648",
 		"null", "!null", "Null", "[1;2]", "]1;2[", "[1;2[", "]1;2]", "![1;2]", "!]1;2[",
-		"![a;b[", "!]a;b]", "[x;y;z]", "[;]", "[2020-01-01;2020-02-01]",
+		"![a;b[", "!]a;b]", "[x;y;z]", "[2020-01-01;2020-02-01]",
 		"[2020-01-01T01:02:03-07:00;2021-01-01T00:00:00+00:00]", "]1;2", "1;2]",
 		"abc*", "*abc", "*abc*", "!abc*", "!*abc", "!*abc*", "**", "!**", "ab cd*", "1*", "*1",
 		"!1*", "!!*", "!!a", "!!1", "a!", "!a!b",

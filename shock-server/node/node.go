@@ -67,6 +67,8 @@ type IdxInfo struct {
 	Format      string           `bson:"format" json:"-"`
 	CreatedOn   time.Time        `bson:"created_on" json:"created_on"`
 	Locked      *locker.LockInfo `bson:"-" json:"locked"`
+	Sha256      string           `bson:"sha256,omitempty" json:"sha256,omitempty"`     // sha256 of the index file, set for uploaded indexes
+	Uploaded    bool             `bson:"uploaded,omitempty" json:"uploaded,omitempty"` // uploaded by a client; only an admin may replace or delete it
 }
 
 // Subset is used to store information about a subset node's parent and its index.
