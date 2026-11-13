@@ -898,31 +898,30 @@ func handleIdxZipFile(fp *os.File, uuid string, funcName string) (err error) {
 	cacheindexpath := uuid2CachePath(uuid)
 	indexpath := uuid2Path(uuid)
 
-	indextemppath := fmt.Sprintf("%s/%s", conf.PATH_LOCAL, indexfile) // use the PATH_LOCAL to configure tmp dir
-
-	file, err := os.OpenFile(indextemppath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	file, err := os.CreateTemp(filepath.Join(conf.PATH_DATA, "temp"), "*.idx.zip")
 	if err != nil {
-		logger.Infof("(%s) attempting create index temp dir: %s FAILED", funcName, indextemppath)
+		logger.Infof("(%s) attempting create index temp file for %s FAILED", funcName, indexfile)
 		return
 	}
+	indextemppath := file.Name()
+	defer os.Remove(indextemppath)
 	defer file.Close()
 
-	if _, err := io.Copy(file, fp); err != nil {
-		logger.Debug(3, "(%s) error coipying file: %s [Err: %s]", funcName, indexfile, err.Error())
+	// copy from the start of fp, which the caller may have just written
+	if _, err = fp.Seek(0, io.SeekStart); err != nil {
+		err = fmt.Errorf("(%s) error rewinding %s: %s", funcName, indexfile, err.Error())
+		return
+	}
+	if _, err = io.Copy(file, fp); err != nil {
+		err = fmt.Errorf("(%s) error copying %s: %s", funcName, indexfile, err.Error())
+		return
 	}
 	file.Close()
 
-	_, err = Unzip(indexfile, cacheindexpath) // unzip into idx folder
+	_, err = Unzip(indextemppath, cacheindexpath) // unzip into idx folder
 	if err != nil {
 		// debug output
 		err = fmt.Errorf("(%s) error decompressing: %s", funcName, err.Error())
-		return
-	}
-	// remove the zip file
-	err = os.Remove(indextemppath)
-	if err != nil {
-		// debug output
-		err = fmt.Errorf("(%s) error removing temp file: %s", funcName, err.Error())
 		return
 	}
 
