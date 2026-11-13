@@ -504,13 +504,13 @@ func TestRemoveKeepsBusyRecentReferencedPinned(t *testing.T) {
 			e.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}, refErr: errors.New("no reachable servers")}
 		},
 		"pinned": func(e *env) {
-			if err := Pin(idA, "/somewhere/else.data"); err != nil {
+			if _, err := Pin(idA, "/somewhere/else.data"); err != nil {
 				e.t.Fatal(err)
 			}
 		},
 		"orphan pinned": func(e *env) {
 			delete(e.nodes, idA)
-			if err := Pin(idA, "/somewhere/else.data"); err != nil {
+			if _, err := Pin(idA, "/somewhere/else.data"); err != nil {
 				e.t.Fatal(err)
 			}
 		},
@@ -597,7 +597,7 @@ func TestRemoveNodeDir(t *testing.T) {
 	if inMap(idA) {
 		t.Error("entry still in CacheMap")
 	}
-	if err := Pin(idB, "/x"); err != nil {
+	if _, err := Pin(idB, "/x"); err != nil {
 		t.Fatal(err)
 	}
 	if err := RemoveNodeDir(idB); err != nil {
@@ -700,7 +700,7 @@ func TestUnpin(t *testing.T) {
 	if err := Unpin(idA, "/x"); err != nil { // no marker: nothing to do
 		t.Fatalf("Unpin without marker: %v", err)
 	}
-	if err := Pin(idA, "/x"); err != nil {
+	if _, err := Pin(idA, "/x"); err != nil {
 		t.Fatal(err)
 	}
 	// a marker written for another referrer is kept
@@ -746,5 +746,47 @@ func TestHoldsData(t *testing.T) {
 	}
 	if HoldsData("not-a-uuid") {
 		t.Error("non-uuid holds data")
+	}
+}
+
+// review 3, finding 1: a second Pin keeps the first one's marker; undoing the second never unpins
+func TestPinExclusive(t *testing.T) {
+	e := setup(t)
+	e.s3Copy(idA)
+	marker := filepath.Join(e.cacheDir(idA), idA+pinSuffix)
+	if IsPinned(idA) {
+		t.Fatal("pinned before Pin")
+	}
+	newly, err := Pin(idA, "/first")
+	if err != nil || !newly {
+		t.Fatalf("first Pin = %v, %v", newly, err)
+	}
+	newly, err = Pin(idA, "/second")
+	if err != nil || newly {
+		t.Fatalf("second Pin = %v, %v; want not newly pinned", newly, err)
+	}
+	if b, _ := ioutil.ReadFile(marker); string(b) != "/first\n/second\n" {
+		t.Errorf("marker %q", b)
+	}
+	// even if someone tried to undo either hand-over, the marker no longer matches a single referrer
+	if err := Unpin(idA, "/second"); err == nil {
+		t.Error("Unpin removed a marker shared by two referrers")
+	}
+	if err := Unpin(idA, "/first"); err == nil {
+		t.Error("Unpin removed a marker shared by two referrers")
+	}
+	e.want(marker, true)
+	if !IsPinned(idA) {
+		t.Error("IsPinned false with a marker")
+	}
+	if IsPinned("not-a-uuid") || IsPinned(idB) {
+		t.Error("IsPinned true without a marker")
+	}
+	// a pin into a missing cache dir fails and leaves nothing behind
+	if newly, err := Pin(idB, "/x"); err == nil || newly {
+		t.Errorf("Pin into a missing dir = %v, %v", newly, err)
+	}
+	if IsPinned(idB) {
+		t.Error("failed Pin left a marker")
 	}
 }

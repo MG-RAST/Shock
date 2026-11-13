@@ -241,13 +241,34 @@ func onlyDirs(dir string) bool {
 	return clean
 }
 
-// Pin marks the cache node dir of id as the target of the data symlink referrer of another node
-func Pin(id string, referrer string) (err error) {
+// Pin marks the cache node dir of id as the target of the data symlink referrer of another node.
+// The marker is created with O_EXCL: newly is true only if this call created it. If a marker exists
+// already (another hand-over pinned the dir) referrer is appended to it and newly is false; the
+// caller must then never Unpin, the earlier hand-over still needs the dir.
+func Pin(id string, referrer string) (newly bool, err error) {
 	dir, ok := NodeDir(id)
 	if !ok {
-		return fmt.Errorf("(Cache-->Pin) no cache node dir for %s", id)
+		return false, fmt.Errorf("(Cache-->Pin) no cache node dir for %s", id)
 	}
-	return ioutil.WriteFile(filepath.Join(dir, id+pinSuffix), []byte(referrer+"\n"), 0644)
+	marker := filepath.Join(dir, id+pinSuffix)
+	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err == nil {
+		newly = true
+	} else if os.IsExist(err) {
+		f, err = os.OpenFile(marker, os.O_WRONLY|os.O_APPEND, 0644)
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = f.WriteString(referrer + "\n")
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil && newly { // a marker this call created but could not fill: the caller aborts
+		os.Remove(marker)
+		newly = false
+	}
+	return
 }
 
 // Unpin removes the pin marker of id if it was written for referrer (a takeover that was undone)
@@ -292,9 +313,17 @@ func HoldsData(id string) bool {
 	return false
 }
 
+// isPinned reports whether the pin marker exists; a marker that cannot be checked counts as present
 func isPinned(cacheNodeDir string, id string) bool {
 	_, err := os.Lstat(filepath.Join(cacheNodeDir, id+pinSuffix))
-	return err == nil
+	return err == nil || !os.IsNotExist(err)
+}
+
+// IsPinned reports whether the cache node dir of id is pinned: it holds the target of another
+// node's data symlink, and nothing may be written into it or removed from it.
+func IsPinned(id string) bool {
+	dir, ok := NodeDir(id)
+	return ok && isPinned(dir, id)
 }
 
 // Forget removes ID from the CacheMap without touching the disk

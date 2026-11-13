@@ -202,6 +202,11 @@ func GetFileHandle(filepath string) (f *os.File, err error) {
 	logger.Errorf("(%s) Updating cache for %s [logger]", fn, uuid)
 	cache.Touch(uuid)
 
+	// a pinned cache dir holds another node's data file: a download would overwrite it in place
+	if err = refusePinnedDownload(fn, uuid, filepath); err != nil {
+		return
+	}
+
 	// create the directory infrastructure for node and index
 	err = nodeInstance.Mkdir()
 	if err != nil {
@@ -437,6 +442,11 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	// update cache LRU info
 	logger.Errorf("(%s) Updating cache for %s [logger]", fn, uuid)
 	cache.Touch(uuid)
+
+	// a pinned cache dir holds another node's data file: a download would overwrite it in place
+	if err = refusePinnedDownload(fn, uuid, filepath); err != nil {
+		return
+	}
 
 	// create the directory infrastructure for node and index
 	err = nodeInstance.Mkdir()
@@ -703,32 +713,37 @@ func S3Import(uuid string, nodeInstance *Node, location *conf.LocationConfig, fi
 	lock_file := conf.PATH_CACHE + "/" + uuid + ".s3.import"
 	_, lock_err := os.Stat(lock_file)
 
-	// if lockfile wait till removed and return, otherwise create and proceed with import
+	// if lockfile wait till removed and verify what the other import left, otherwise create and proceed with import
 	if lock_err == nil {
 
-		wait_max_minutes := 5
 		counter := 0
 		waited_too_long := false
 		for {
-			_, lock_err := os.Stat(lock_file)
+			_, lock_err = os.Stat(lock_file)
 
-			if counter >= wait_max_minutes {
+			if counter >= s3ImportLockWaits {
 				log.Printf("(S3Import) [%v] reached max wait %v [%v]\n", uuid, counter, waited_too_long)
 				waited_too_long = true
 			}
 
-			if os.IsNotExist(err) || waited_too_long {
+			if os.IsNotExist(lock_err) || waited_too_long {
 				log.Printf("(S3Import) [%v] either no lock file [%v] or waited too long [%v]\n", uuid, lock_err, waited_too_long)
 				break
 			} else {
-				log.Printf("(S3Import) [%v] Waiting for 300s", uuid)
-				time.Sleep(300 * time.Second)
+				log.Printf("(S3Import) [%v] Waiting for %v", uuid, s3ImportLockInterval)
+				time.Sleep(s3ImportLockInterval)
 				counter = counter + 1
 			}
 
 		}
 
-		return
+		if !os.IsNotExist(lock_err) {
+			err = fmt.Errorf("(%s) [%s] another import holds %s (waited %v)", functionName, uuid, lock_file, time.Duration(counter)*s3ImportLockInterval)
+			log.Printf("%s\n", err.Error())
+			return
+		}
+		// the other import is done; its result is checked like our own (FMOpen compares the md5)
+		return s3ImportMD5(functionName, uuid, filepath)
 	}
 
 	lf, err := os.Create(lock_file)
@@ -776,8 +791,19 @@ func S3Import(uuid string, nodeInstance *Node, location *conf.LocationConfig, fi
 	if err != nil {
 		log.Printf("(%s) Error %v removing lock file %v\n", functionName, err, lock_file)
 	}
-	cmd = exec.Command("md5sum", filepath)
-	out, err = cmd.Output()
+	return s3ImportMD5(functionName, uuid, filepath)
+}
+
+// how long S3Import waits for another import's lock file (variables for the tests)
+var (
+	s3ImportLockInterval = 300 * time.Second
+	s3ImportLockWaits    = 5
+)
+
+// s3ImportMD5 computes the md5 of the imported file; an error if there is none
+func s3ImportMD5(functionName string, uuid string, filepath string) (err error, md5sum string) {
+	cmd := exec.Command("md5sum", filepath)
+	out, err := cmd.Output()
 	if err != nil {
 		log.Printf("(%s) Error compute md5 sum for %s : %v", functionName, uuid, err)
 		log.Printf("(%s) Command %s", functionName, cmd)

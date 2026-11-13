@@ -28,7 +28,7 @@ func TestPinCacheForTakeover(t *testing.T) {
 
 	pinned := func(f string) bool {
 		t.Helper()
-		p, err := a.pinCacheFor(f, moved)
+		p, _, err := a.pinCacheFor(f, moved)
 		if err != nil {
 			t.Fatalf("pinCacheFor(%s): %v", f, err)
 		}
@@ -78,7 +78,7 @@ func TestPinCacheForFailure(t *testing.T) {
 	os.Symlink(filepath.Join(cacheDir, testUUID+".data"), link)
 	os.Chmod(cacheDir, 0555)
 	defer os.Chmod(cacheDir, 0755)
-	if p, err := a.pinCacheFor(link, "/x"); err == nil || p {
+	if p, _, err := a.pinCacheFor(link, "/x"); err == nil || p {
 		t.Errorf("pinCacheFor on a read-only cache dir = %v, %v; want an error", p, err)
 	}
 }

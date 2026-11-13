@@ -117,8 +117,16 @@ func (n *NodeLock) unlock() {
 }
 
 func (l *NodeLocker) LockNode(id string) (err error) {
-	l.Add(id)
-	err = l.nodes[id].lock() // here is where we wait
+	// look up or create the entry under the mutex (the map is written by Remove, TryLockNode, ...);
+	// wait on the entry itself outside of it
+	l.Lock()
+	n, ok := l.nodes[id]
+	if !ok {
+		n = NewNodeLock(id)
+		l.nodes[id] = n
+	}
+	l.Unlock()
+	err = n.lock() // here is where we wait
 	return
 }
 

@@ -77,20 +77,38 @@ func cacheLockTransit(id string) (unlock func(), ok bool) {
 }
 
 // pinCacheFor pins this node's cache node dir if dataFile (the data file a copy node is about to
-// take over as referrer) is a symlink into it. It reports whether it pinned; err != nil means the
+// take over as referrer) is a symlink into it. pinned reports whether the dir is pinned now; newly
+// whether this call created the marker (only then may an undo remove it). err != nil means the
 // cache dir is needed but could not be pinned, and the caller must not go on.
-func (node *Node) pinCacheFor(dataFile string, referrer string) (pinned bool, err error) {
+func (node *Node) pinCacheFor(dataFile string, referrer string) (pinned bool, newly bool, err error) {
 	cacheNodeDir, ok := cache.NodeDir(node.Id)
 	if !ok || dataFile == "" || !cache.LinksInto(dataFile, cacheNodeDir) {
-		return false, nil
+		return false, false, nil
 	}
-	if err = cache.Pin(node.Id, referrer); err != nil {
+	if newly, err = cache.Pin(node.Id, referrer); err != nil {
 		err = fmt.Errorf("(Node->pinCacheFor) %s points into %s which cannot be pinned: %s", dataFile, cacheNodeDir, err.Error())
 		logger.Errorf("%s", err.Error())
-		return false, err
+		return false, false, err
+	}
+	if !newly {
+		logger.Infof("(Node->pinCacheFor) %s was pinned already, %s added as referrer", cacheNodeDir, referrer)
 	}
 	logger.Infof("(Node->pinCacheFor) %s points into %s and is taken over by %s, keeping that cache dir", dataFile, cacheNodeDir, referrer)
-	return true, nil
+	return true, newly, nil
+}
+
+// refusePinnedDownload returns an error if the cache node dir of uuid is pinned. A pinned dir holds
+// the file another node's data symlink points at (a hand-over whose node delete failed); every
+// download writes into the cache node dir in place (handleDataFile, ShockImport in cache mode,
+// shockS3) and would truncate that file.
+func refusePinnedDownload(fn string, uuid string, filepath string) error {
+	if !cache.IsPinned(uuid) {
+		return nil
+	}
+	dir, _ := cache.NodeDir(uuid)
+	err := fmt.Errorf("(%s) %s is missing and the cache dir %s of node %s is pinned (it holds the data file another node took over); not downloading into it", fn, filepath, dir, uuid)
+	logger.Errorf("%s", err.Error())
+	return err
 }
 
 // removeCacheDir removes the cache node dir of a deleted node; a running download leaves it to the cache reaper
@@ -192,23 +210,31 @@ func (node *Node) handOverDataFile(dataFile string, copies Nodes) (unlock func()
 
 	newDataFile := fmt.Sprintf("%s/%s.data", getPath(copies[0].Id), copies[0].Id)
 	// pin just before the move: nothing above can leave a pin behind
-	if pinned, err = node.pinCacheFor(dataFile, newDataFile); err != nil {
+	var newlyPinned bool
+	if pinned, newlyPinned, err = node.pinCacheFor(dataFile, newDataFile); err != nil {
 		return
 	}
 	unpin := func() {
-		if !pinned {
+		if !newlyPinned { // a marker that existed before belongs to an earlier hand-over: never remove it
 			return
 		}
 		if uerr := cache.Unpin(node.Id, newDataFile); uerr != nil {
 			logger.Errorf("(Node->handOverDataFile) %s: cannot remove the pin: %s", node.Id, uerr.Error())
 			return
 		}
-		pinned = false
+		pinned, newlyPinned = false, false
 	}
 
 	copied := false
+	_, lerr := os.Lstat(newDataFile)
+	preExisting := lerr == nil
 	if rerr := os.Rename(dataFile, newDataFile); rerr != nil {
 		if _, cerr := util.CopyFile(dataFile, newDataFile); cerr != nil {
+			if !preExisting { // do not leave a partial copy behind
+				if rmerr := os.Remove(newDataFile); rmerr != nil && !os.IsNotExist(rmerr) {
+					logger.Errorf("(Node->handOverDataFile) cannot remove the partial copy %s: %s", newDataFile, rmerr.Error())
+				}
+			}
 			unpin()
 			err = errors.New("This node has a data file linked to another node and the data file could not be copied elsewhere to allow for node deletion.")
 			return
@@ -235,7 +261,27 @@ func (node *Node) handOverDataFile(dataFile string, copies Nodes) (unlock func()
 		}
 		c.File.Path = oldPath
 		err = fmt.Errorf("(Node->handOverDataFile) cannot save copy node %s while handing over the data file of %s: %s", c.Id, node.Id, serr.Error())
-		// undo: move the data file back first; only then point the saved copies back at it
+		// undo: point the saved copies back at the data file first; the file goes back only if all of
+		// them were restored. A copy that still says "" or newDataFile needs the file where it is now.
+		restored := true
+		for j := len(done) - 1; j >= 0; j-- {
+			done[j].n.File.Path = done[j].path
+			if rerr := saveNode(done[j].n); rerr != nil {
+				restored = false
+				logger.Errorf("(Node->handOverDataFile) cannot restore file.path %q of copy node %s: %s", done[j].path, done[j].n.Id, rerr.Error())
+				err = fmt.Errorf("%s; copy node %s could not be restored (file.path %q)", err.Error(), done[j].n.Id, done[j].path)
+			}
+		}
+		if !restored {
+			// the copies not restored point at newDataFile (or own it); the restored ones point at
+			// dataFile and make the next Delete restore it or abort
+			err = fmt.Errorf("%s; the data file stays at %s", err.Error(), newDataFile)
+			if pinned {
+				err = fmt.Errorf("%s and the cache dir of %s stays pinned", err.Error(), node.Id)
+			}
+			logger.Errorf("%s", err.Error())
+			return
+		}
 		var uerr error
 		if copied {
 			uerr = os.Remove(newDataFile)
@@ -243,16 +289,13 @@ func (node *Node) handOverDataFile(dataFile string, copies Nodes) (unlock func()
 			uerr = os.Rename(newDataFile, dataFile)
 		}
 		if uerr != nil {
-			// the file stays with the first copy; the copies already saved point at it
-			err = fmt.Errorf("%s; the data file could not be moved back (%s) and stays at %s", err.Error(), uerr.Error(), newDataFile)
-			logger.Errorf("%s", err.Error())
-			return
-		}
-		for j := len(done) - 1; j >= 0; j-- {
-			done[j].n.File.Path = done[j].path
-			if rerr := saveNode(done[j].n); rerr != nil {
-				logger.Errorf("(Node->handOverDataFile) cannot restore file.path %q of copy node %s: %s", done[j].path, done[j].n.Id, rerr.Error())
-				err = fmt.Errorf("%s; copy node %s could not be restored (file.path %q)", err.Error(), done[j].n.Id, done[j].path)
+			if copied { // the original never moved: the copies, all restored, use it
+				logger.Errorf("(Node->handOverDataFile) cannot remove the copy %s: %s", newDataFile, uerr.Error())
+			} else {
+				// the copies were restored but the file could not follow; keep the pin (the symlink at newDataFile needs the cache dir)
+				err = fmt.Errorf("%s; the copy nodes were restored but the data file could not be moved back (%s) and stays at %s", err.Error(), uerr.Error(), newDataFile)
+				logger.Errorf("%s", err.Error())
+				return
 			}
 		}
 		unpin()

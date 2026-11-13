@@ -332,14 +332,8 @@ func (node *Node) DynamicIndex(name string) (idx index.Index, err error) {
 // DeleteFiles delete the files on disk while keeping information in Mongo
 // FMopen will stage back the files from external Locations if requested
 // data for nodes will subsequently be cached in PATH_CACHE not stored in PATH_DATA
+// The caller (ExpireNodeFiles) holds the node lock; locking again here would wait 30 minutes and time out.
 func (node *Node) deleteFiles() (err error) {
-	// lock node
-	err = locker.NodeLockMgr.LockNode(node.Id)
-	if err != nil {
-		return
-	}
-	defer locker.NodeLockMgr.Remove(node.Id)
-
 	// Check to see if this node has a data file and if it's referenced by another node.
 	// If it is, we will move the data file to the first node we find, and point all other nodes to that node's path
 	dataFilePath := fmt.Sprintf("%s/%s.data", getPath(node.Id), node.Id)
@@ -429,7 +423,11 @@ func (node *Node) Delete() (deleted bool, err error) {
 
 	err = deleteNodes(bson.M{"id": node.Id})
 	if err != nil {
-		logger.Debug(2, "(Node->Delete) we failed to delete %s from Mongo database", node.Id, err.Error())
+		logger.Debug(2, "(Node->Delete) we failed to delete %s from Mongo database: %s", node.Id, err.Error())
+		if len(copiedNodes) != 0 {
+			// the copies own the data file now; a pinned cache dir is refused to downloads (FMOpen)
+			logger.Errorf("(Node->Delete) the data file of %s was handed over to %s but the node could not be deleted: %s", node.Id, copiedNodes[0].Id, err.Error())
+		}
 		return
 	}
 	err = node.Rmdir()

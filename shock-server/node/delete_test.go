@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"gopkg.in/mgo.v2"
 	"gopkg.in/mgo.v2/bson"
 )
@@ -29,6 +31,7 @@ type fakeDB struct {
 	open     func(path string) (*os.File, error)
 	saves    []string
 	deleted  []string
+	delErr   error // returned once by the node delete
 }
 
 func newFakeDB(t *testing.T) *fakeDB {
@@ -66,6 +69,10 @@ func newFakeDB(t *testing.T) *fakeDB {
 		return len(*results), nil
 	}
 	deleteNodes = func(q bson.M) error {
+		if err := f.delErr; err != nil {
+			f.delErr = nil
+			return err
+		}
 		id := q["id"].(string)
 		f.deleted = append(f.deleted, id)
 		delete(f.nodes, id)
@@ -91,6 +98,19 @@ func newFakeDB(t *testing.T) *fakeDB {
 	lockNode = func(id string) error { return f.lockErr[id] }
 	unlockNode = func(id string) {}
 	return f
+}
+
+// realOpen makes restores (and the tests) go through the real FMOpen, loading nodes from the fake DB
+func (f *fakeDB) realOpen() {
+	conf.TransitMap = map[string]bool{}
+	loadNode = func(id string) (*Node, error) {
+		n, ok := f.nodes[id]
+		if !ok {
+			return nil, mgo.ErrNotFound
+		}
+		return &n, nil
+	}
+	f.open = FMOpen
 }
 
 func (f *fakeDB) add(n Node) *Node {
@@ -400,17 +420,219 @@ func TestDeleteSaveFailureMoveBackFails(t *testing.T) {
 	}
 	defer os.Chmod(getPath(testUUID), 0755)
 	_, err := a.Delete()
-	wantErr(t, "Delete", err, "could not be moved back")
-	// the first copy keeps the file and its saved file.path; the pin stays
-	if linkTarget(dataFile(copyUUID)) != cacheFile(testUUID) || f.nodes[copyUUID].File.Path != "" {
-		t.Errorf("first copy: %s %q", linkTarget(dataFile(copyUUID)), f.nodes[copyUUID].File.Path)
+	wantErr(t, "Delete", err, "the copy nodes were restored but the data file could not be moved back")
+	os.Chmod(getPath(testUUID), 0755)
+	// the copies point at the old path again; the file (symlink) stays with the first copy; the pin stays
+	for _, id := range []string{copyUUID, copy2UUID} {
+		if f.nodes[id].File.Path != dataFile(testUUID) {
+			t.Errorf("%s file.path %q", id, f.nodes[id].File.Path)
+		}
+	}
+	if linkTarget(dataFile(copyUUID)) != cacheFile(testUUID) || content(cacheFile(testUUID)) != "x" {
+		t.Errorf("first copy: %s", linkTarget(dataFile(copyUUID)))
 	}
 	if !present(filepath.Join(cacheDir(testUUID), testUUID+".pinned")) {
-		t.Error("pin removed while the copy uses the cache dir")
+		t.Error("pin removed while the moved symlink uses the cache dir")
 	}
 	if _, ok := f.nodes[testUUID]; !ok {
 		t.Error("node deleted")
 	}
+	// a retried Delete finds the copies, cannot restore into the pinned dir and changes nothing
+	f.realOpen()
+	f.saveHook = nil
+	f.saves = nil
+	deleted, err := a.Delete()
+	if deleted {
+		t.Fatal("deleted")
+	}
+	wantErr(t, "Delete retry", err, "is pinned")
+	if len(f.saves)+len(f.deleted) != 0 || content(cacheFile(testUUID)) != "x" {
+		t.Errorf("retry changed something: saves %v deleted %v", f.saves, f.deleted)
+	}
+}
+
+// review 3, finding 2: when restoring copies[0] fails the file must stay with it (not move back)
+func TestDeleteUndoRestoreFailsKeepsFile(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	f := newFakeDB(t)
+	a := f.add(Node{Id: testUUID})
+	f.add(copyOf(copyUUID, testUUID))
+	f.add(copyOf(copy2UUID, testUUID))
+	s3Layout(t, testUUID, "x")
+	os.MkdirAll(getPath(copyUUID), 0755)
+	f.saveHook = func(n *Node) error {
+		if n.Id == copy2UUID || n.File.Path == dataFile(testUUID) { // the hand-over of copy2 and every restore fail
+			return errors.New("no reachable servers")
+		}
+		return nil
+	}
+	_, err := a.Delete()
+	wantErr(t, "Delete", err, "copy node "+copyUUID+" could not be restored")
+	wantErr(t, "Delete", err, "the data file stays at "+dataFile(copyUUID)+" and the cache dir of "+testUUID+" stays pinned")
+	// copies[0] still says "" and still has its data file
+	if f.nodes[copyUUID].File.Path != "" || linkTarget(dataFile(copyUUID)) != cacheFile(testUUID) || content(dataFile(copyUUID)) != "x" {
+		t.Errorf("first copy: %q %s", f.nodes[copyUUID].File.Path, linkTarget(dataFile(copyUUID)))
+	}
+	if f.nodes[copy2UUID].File.Path != dataFile(testUUID) || present(dataFile(testUUID)) {
+		t.Errorf("second copy %q / data file of A present=%v", f.nodes[copy2UUID].File.Path, present(dataFile(testUUID)))
+	}
+	if !present(filepath.Join(cacheDir(testUUID), testUUID+".pinned")) {
+		t.Error("pin removed")
+	}
+	// the next Delete finds copy2 only, cannot restore into the pinned dir and aborts
+	f.realOpen()
+	f.saveHook = nil
+	f.saves = nil
+	deleted, err := a.Delete()
+	if deleted {
+		t.Fatal("deleted while a copy points at the missing data file")
+	}
+	wantErr(t, "Delete retry", err, "is pinned")
+	if len(f.saves)+len(f.deleted) != 0 || content(dataFile(copyUUID)) != "x" || f.nodes[copyUUID].File.Path != "" {
+		t.Errorf("retry changed something: saves %v deleted %v", f.saves, f.deleted)
+	}
+}
+
+// review 3, finding 1: the hand-over worked, the node delete failed; A lives on with a pinned cache dir
+func TestDeleteDBFailureAfterHandOver(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	f := newFakeDB(t)
+	a := f.add(Node{Id: testUUID, Locations: []Location{{ID: "anls3_mgrast", Stored: true}}})
+	f.add(copyOf(copyUUID, testUUID))
+	s3Layout(t, testUUID, "c0 data")
+	os.MkdirAll(getPath(copyUUID), 0755)
+	f.delErr = errors.New("no reachable servers")
+	deleted, err := a.Delete()
+	if deleted {
+		t.Fatal("deleted")
+	}
+	wantErr(t, "Delete", err, "no reachable servers")
+	if _, ok := f.nodes[testUUID]; !ok || present(dataFile(testUUID)) || !cache.IsPinned(testUUID) {
+		t.Fatal("setup: expected A alive, data file handed over, cache dir pinned")
+	}
+	// a GET of A must not download into the pinned dir (it would truncate the copy's file in place)
+	f.realOpen()
+	fh, err := FMOpen(dataFile(testUUID))
+	if fh != nil {
+		fh.Close()
+		t.Error("file handle returned")
+	}
+	wantErr(t, "FMOpen", err, "is pinned")
+	fh, err = GetFileHandle(getPath(testUUID) + "/" + testUUID + ".subset.idx")
+	if fh != nil {
+		fh.Close()
+		t.Error("file handle returned")
+	}
+	wantErr(t, "GetFileHandle", err, "is pinned")
+	if content(dataFile(copyUUID)) != "c0 data" || conf.TransitMap[testUUID] {
+		t.Errorf("copy data %q, transit %v", content(dataFile(copyUUID)), conf.TransitMap)
+	}
+	// a retried Delete finds no copies any more, deletes A and keeps the pinned cache dir
+	deleted, err = a.Delete()
+	if err != nil || !deleted {
+		t.Fatalf("Delete retry = %v, %v", deleted, err)
+	}
+	if len(f.opened) != 0 { // no restore attempt
+		t.Errorf("opened %v", f.opened)
+	}
+	if content(dataFile(copyUUID)) != "c0 data" || !cache.IsPinned(testUUID) {
+		t.Error("copy data or pin lost")
+	}
+}
+
+// review 3, finding 1: a marker that was there before the hand-over is never removed by its undo
+func TestDeleteUndoKeepsEarlierPin(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	f := newFakeDB(t)
+	a := f.add(Node{Id: testUUID})
+	f.add(copyOf(copyUUID, testUUID))
+	s3Layout(t, testUUID, "x")
+	os.MkdirAll(getPath(copyUUID), 0755)
+	marker := filepath.Join(cacheDir(testUUID), testUUID+".pinned")
+	mustWrite(t, marker, "/earlier/referrer.data\n")
+	f.saveHook = func(n *Node) error {
+		if n.File.Path == "" {
+			return errors.New("no reachable servers")
+		}
+		return nil
+	}
+	_, err := a.Delete()
+	wantErr(t, "Delete", err, "the hand-over was undone")
+	if linkTarget(dataFile(testUUID)) != cacheFile(testUUID) {
+		t.Error("data file not moved back")
+	}
+	if got := content(marker); got != "/earlier/referrer.data\n"+dataFile(copyUUID)+"\n" {
+		t.Errorf("earlier pin removed or changed: %q", got)
+	}
+}
+
+// review 3, minor: a failed CopyFile fallback leaves no partial file at the first copy
+func TestDeleteCopyFallbackFailureCleansUp(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	f := newFakeDB(t)
+	a := f.add(Node{Id: testUUID})
+	f.add(copyOf(copyUUID, testUUID))
+	os.MkdirAll(getPath(copyUUID), 0755)
+	// the "data file" is a directory: CopyFile creates the target, then the read fails
+	os.MkdirAll(dataFile(testUUID), 0755)
+	os.Chmod(getPath(testUUID), 0555) // the rename fails
+	defer os.Chmod(getPath(testUUID), 0755)
+	_, err := a.Delete()
+	wantErr(t, "Delete", err, "could not be copied elsewhere")
+	if present(dataFile(copyUUID)) {
+		t.Error("partial copy left behind")
+	}
+	if len(f.saves)+len(f.deleted) != 0 {
+		t.Errorf("saves %v deleted %v", f.saves, f.deleted)
+	}
+}
+
+// review 3, finding 3: ExpireNodeFiles holds the node lock; deleteFiles must not lock it again
+func TestExpireNodeFilesNoSelfDeadlock(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	saved := []interface{}{conf.NODE_DATA_REMOVAL, conf.MIN_REPLICA_COUNT, conf.LocationsMap}
+	defer func() {
+		conf.NODE_DATA_REMOVAL = saved[0].(bool)
+		conf.MIN_REPLICA_COUNT = saved[1].(int)
+		conf.LocationsMap = saved[2].(map[string]*conf.LocationConfig)
+	}()
+	conf.NODE_DATA_REMOVAL = true
+	conf.MIN_REPLICA_COUNT = 1
+	conf.LocationsMap = map[string]*conf.LocationConfig{"anls3_mgrast": {ID: "anls3_mgrast", Type: "S3", Persistent: true}}
+	f := newFakeDB(t)
+	a := f.add(Node{Id: testUUID, Locations: []Location{{ID: "anls3_mgrast", Stored: true}}})
+	f.add(copyOf(copyUUID, testUUID))
+	masterLayout(t, testUUID, "x")
+	os.MkdirAll(getPath(copyUUID), 0755)
+	type result struct {
+		deleted bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() { d, err := a.ExpireNodeFiles(); done <- result{d, err} }()
+	select {
+	case r := <-done:
+		if r.err != nil || !r.deleted {
+			t.Fatalf("ExpireNodeFiles = %v, %v", r.deleted, r.err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("ExpireNodeFiles blocked on its own node lock")
+	}
+	if content(dataFile(copyUUID)) != "x" || f.nodes[copyUUID].File.Path != "" {
+		t.Errorf("data file not handed over: saves %v", f.saves)
+	}
+	if !locker.NodeLockMgr.TryLockNode(testUUID) {
+		t.Error("node lock still held")
+	}
+	locker.NodeLockMgr.UnlockNode(testUUID)
 }
 
 func TestDeletePinAfterCopyLock(t *testing.T) {
@@ -589,4 +811,47 @@ func TestS3ImportNoMD5(t *testing.T) {
 	if present(conf.PATH_CACHE + "/" + testUUID + ".s3.import") {
 		t.Error("lock file left behind")
 	}
+}
+
+// review 3, finding 5: the lock-file branch waited on the wrong variable and returned success without an md5
+func TestS3ImportWaitsForLockFile(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	oldInterval, oldWaits := s3ImportLockInterval, s3ImportLockWaits
+	defer func() { s3ImportLockInterval, s3ImportLockWaits = oldInterval, oldWaits }()
+	s3ImportLockInterval, s3ImportLockWaits = 20*time.Millisecond, 5
+	bin := filepath.Join(root, "bin")
+	os.MkdirAll(bin, 0755)
+	mustWrite(t, filepath.Join(bin, "shockS3"), "#!/bin/sh\necho must not run >&2\nexit 1\n")
+	os.Chmod(filepath.Join(bin, "shockS3"), 0755)
+	oldPath := os.Getenv("PATH")
+	defer os.Setenv("PATH", oldPath)
+	os.Setenv("PATH", bin+":"+oldPath)
+	loc := &conf.LocationConfig{ID: "anls3_mgrast", Type: "S3", Bucket: "b"}
+	n := &Node{Id: testUUID}
+	lock := conf.PATH_CACHE + "/" + testUUID + ".s3.import"
+
+	// the lock never goes away: an error after the waits, not (nil, "")
+	mustWrite(t, lock, "")
+	start := time.Now()
+	err, sum := S3Import(testUUID, n, loc, dataFile(testUUID))
+	wantErr(t, "S3Import stuck lock", err, "another import holds "+lock)
+	if sum != "" || time.Since(start) > 5*time.Second {
+		t.Errorf("md5 %q after %v", sum, time.Since(start))
+	}
+
+	// the other import finishes: what it left is md5-checked (FMOpen compares it with the node's md5)
+	masterLayout(t, testUUID, "x")
+	go func() { time.Sleep(50 * time.Millisecond); os.Remove(lock) }()
+	err, sum = S3Import(testUUID, n, loc, dataFile(testUUID))
+	if err != nil || sum != "9dd4e461268c8034f5c8564e155c67a6" {
+		t.Errorf("S3Import after the lock = %v, %q", err, sum)
+	}
+
+	// the other import failed and left nothing: an error
+	os.Remove(dataFile(testUUID))
+	mustWrite(t, lock, "")
+	go func() { time.Sleep(50 * time.Millisecond); os.Remove(lock) }()
+	err, _ = S3Import(testUUID, n, loc, dataFile(testUUID))
+	wantErr(t, "S3Import nothing imported", err, "no md5 sum for "+testUUID)
 }
