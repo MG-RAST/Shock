@@ -141,7 +141,7 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		err_msg := "err@node_Update: (node.Update) id=" + id + ": " + err.Error()
 		logger.Error(err_msg)
-		responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+		responder.RespondWithError(w, r, copySourceErrorStatus(err, http.StatusBadRequest), err_msg)
 		return
 	}
 	responder.RespondWithData(w, r, n)

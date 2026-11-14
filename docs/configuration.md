@@ -142,7 +142,9 @@ name=unique:true,dropDups:true,sparse:false
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | cache_path | string | "" | Path to cache directory. If set, the system will function as a cache |
-| cache_ttl | string | "" (reaper off) | Time without access after which the cached copy of a node's data file is evicted (data symlink and cache file only; idx/ and .bson stay). Only if the node exists, has md5 and a stored Persistent location FMOpen can fetch from (S3, Azure, Shock), no other node references its data file, and the node is not locked, in transit or pinned. Orphan cache dirs are never deleted by the reaper. Formats: `30M` (minutes), `24H` (hours), `7D` (days); a plain number (`1`) means hours |
+| cache_ttl | string | "24H" | Time without access after which the cached copy of a node's data file is evicted (data symlink and cache file only; idx/ and .bson stay). Only if the node exists, has md5 and a stored Persistent location FMOpen can fetch from (S3, Azure, Shock), no other node references its data file, and the node is not locked, in transit or pinned. Orphan cache dirs are never deleted by the reaper. Formats: `30M` (minutes), `24H` (hours), `7D` (days); a plain number (`1`) means hours. With `cache_path` set, an empty or invalid value stops the server at startup. The reaper runs every `min(cache_ttl/4, expire_wait minutes)`, at least once a minute |
+| cache_high_watermark | int | 95 | Disk usage (percent, as `df` reports it) of the filesystem holding `cache_path` at which the reaper, after the TTL pass, evicts cached copies before their TTL: least recently used first (creation time if never read), each tried once per pass, with every condition of `cache_ttl` except the age, and never a copy used within the last hour. It stops as soon as usage falls below `cache_low_watermark` and logs a warning if it could not get there. Linux only; elsewhere the check is off |
+| cache_low_watermark | int | 90 | Disk usage (percent) at which eviction for space stops. With `cache_path` set the server refuses to start unless 1 <= low < high <= 100 |
 | auto_upload | bool | false | Automatically upload files to the default remote location after creation |
 | default_location | string | "" | Location ID (from Locations.yaml) used as the target for auto-upload |
 | upload_workers | int | 3 | Number of concurrent upload workers for auto-upload |
@@ -412,6 +414,15 @@ When a node is requested and not found locally, Shock will:
 
 Cached items are kept in the cache hierarchy for a configurable time period (default is 24 hours).
 
+When the filesystem holding the cache fills up to `cache_high_watermark` (default 95%), the reaper also evicts cached copies that have not reached their TTL, least recently used first, until usage is below `cache_low_watermark` (default 90%). Copies used within the last hour, and copies the TTL reaper would keep (no md5 or fetchable location, referenced by another node, locked, in transit or pinned), are never evicted.
+
+Requests that need the data file of a node whose cached copy was evicted:
+
+- `copy_data` and `parent_node` (POST and PUT) lock the node that owns the data file and download it again before the new node is saved. If it cannot be downloaded (no fetchable location, or the cache dir is pinned), the request fails with 503 and no node is created; a source node that is gone gives 404 (POST with an unknown id still answers 400 "not found").
+- `DELETE` of a node whose data file is used by copy nodes does not download anything. If the data file is missing (e.g. evicted), the delete is refused with 409 and the message names the nodes using it; read the node once (`GET /node/<id>?download`) to restore the file, then retry the delete.
+
+Upgrade note: deploy the new binary before adding `cache_high_watermark`/`cache_low_watermark` to the configuration; also make sure `cache_ttl` is valid (or unset, for the 24H default) where `cache_path` is set, as the new binary refuses to start otherwise.
+
 ## Restore Functionality
 
 Shock supports restoring data from archive locations like tape storage. This is controlled by the following node properties:
@@ -463,6 +474,9 @@ node_data_removal = true
 ```ini
 [Cache]
 cache_path = /usr/local/shock/cache
+cache_ttl = 24H
+cache_high_watermark = 95
+cache_low_watermark = 90
 ```
 
 ### Running Shock Server

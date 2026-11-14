@@ -434,3 +434,41 @@ func TestNodeLockerLockNodeWhileMapChanges(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A waiter for a lock that is unlocked and then removed (Node.Delete) gets
+// it; its unlock does not block on the next lock of the same id, nor does an
+// unlock of a lock that is free.
+func TestNodeLockerUnlockAfterRemove(t *testing.T) {
+	l := locker.NewNodeLocker()
+	id := "test_node_removed"
+	assert.NoError(t, l.LockNode(id))
+	got := make(chan error, 1)
+	go func() { got <- l.LockNode(id) }()
+	time.Sleep(100 * time.Millisecond)
+	l.UnlockNode(id)
+	l.Remove(id)
+	select {
+	case err := <-got:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("waiter did not get the lock")
+	}
+
+	// a new lock for the id, free; the waiter unlocks after Remove
+	assert.True(t, l.TryLockNode(id))
+	l.UnlockNode(id)
+	done := make(chan struct{})
+	go func() {
+		l.UnlockNode(id) // the waiter's unlock lands on the free new lock
+		l.UnlockNode(id)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("unlock of a free lock blocked")
+	}
+	assert.True(t, l.TryLockNode(id), "lock still usable")
+	assert.False(t, l.TryLockNode(id), "and exclusive")
+	l.UnlockNode(id)
+}

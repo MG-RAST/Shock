@@ -40,11 +40,11 @@ func (s *guardStore) Load(id string) (*Node, error) {
 }
 
 func (s *guardStore) Find(q db.M, results *Nodes, order string, page *Page) (int, error) {
-	s.queries++
 	re := regexp.MustCompile(q["file.path"].(db.M)["$regex"].(string))
 	not := q["id"].(db.M)["$ne"].(string)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.queries++
 	*results = Nodes{}
 	for id, n := range s.nodes {
 		if id != not && re.MatchString(n.File.Path) {

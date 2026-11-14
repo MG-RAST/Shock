@@ -262,7 +262,7 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 	// update saves node
 	err = node.Update(params, files, false)
 	if err != nil {
-		err = fmt.Errorf("(node.Update) %s", err.Error())
+		err = fmt.Errorf("(node.Update) %w", err)
 		node.Rmdir()
 	}
 
@@ -572,19 +572,6 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 	return pinned, nil
 }
 
-// restoreDataFile downloads the missing data file of node through FMOpen.
-func (node *Node) restoreDataFile(dataFilePath string) error {
-	f, err := FMOpen(dataFilePath)
-	if err != nil {
-		return err
-	}
-	f.Close()
-	if !dataFileExists(dataFilePath) {
-		return fmt.Errorf("%s still missing after the download", dataFilePath)
-	}
-	return nil
-}
-
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
@@ -592,16 +579,26 @@ func (node *Node) restoreDataFile(dataFilePath string) error {
 // ExpireNode -- delete the node from Mongo and Disk
 //
 // Nodes whose file.path names the data file of node (copy and subset nodes)
-// take the data file over first. If it is missing (evicted from the cache) it
-// is downloaded again through FMOpen; if that fails the node is not deleted.
-// The cache dir is removed only if the node owned it (see ownsCacheDir).
+// take the data file over first. If node has a file and its data file is
+// missing (evicted from the cache, also a dangling link), nothing is changed
+// and an error wrapping ErrDataFileMissing is returned: Delete does not
+// download; reading the node once restores the file. The cache dir is removed
+// only if the node owned it (see ownsCacheDir).
+//
+// The node lock is released when Delete returns, and its entry is dropped
+// from the lock manager only if the node was deleted.
 func (node *Node) Delete() (deleted bool, err error) {
 	// lock node
 	err = locker.NodeLockMgr.LockNode(node.Id)
 	if err != nil {
 		return
 	}
-	defer locker.NodeLockMgr.Remove(node.Id)
+	defer func() {
+		locker.NodeLockMgr.UnlockNode(node.Id)
+		if deleted {
+			locker.NodeLockMgr.Remove(node.Id)
+		}
+	}()
 
 	// check to make sure this node isn't referenced by a vnode
 	virtualNodes := Nodes{}
@@ -628,13 +625,15 @@ func (node *Node) Delete() (deleted bool, err error) {
 	}
 	pinned := false
 	if len(copiedNodes) != 0 {
-		// the data file may have been evicted from the cache: download it
-		// again, or keep the node, since the copy nodes would lose their data
+		// the data file may have been evicted from the cache: keep the node,
+		// since the copy nodes would lose their data
 		if !dataFileExists(dataFilePath) && node.HasFile() {
-			if rerr := node.restoreDataFile(dataFilePath); rerr != nil {
-				err = fmt.Errorf("(Node->Delete) node %s not deleted: node %s uses its data file, which is missing and could not be restored: %s", node.Id, copiedNodes[0].Id, rerr.Error())
-				return
+			ids := make([]string, 0, len(copiedNodes))
+			for _, c := range copiedNodes {
+				ids = append(ids, c.Id)
 			}
+			err = fmt.Errorf("(Node->Delete) %w: node %s not deleted: data file %s missing (evicted?), used by %d node(s) [%s]; read it once (GET ?download) and retry", ErrDataFileMissing, node.Id, dataFilePath, len(ids), strings.Join(ids, ","))
+			return
 		}
 		if dataFileExists(dataFilePath) {
 			if pinned, err = node.handOverDataFile("Delete", dataFilePath, copiedNodes); err != nil {
@@ -685,7 +684,7 @@ func (n *Node) ExpireNodeFiles() (deleted bool, err error) {
 	if err != nil {
 		return
 	}
-	defer locker.NodeLockMgr.Remove(n.Id)
+	defer locker.NodeLockMgr.UnlockNode(n.Id)
 
 	// leave if we are not set up to remove NodeFiles
 	if conf.NODE_DATA_REMOVAL == false {

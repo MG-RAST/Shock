@@ -110,7 +110,16 @@ func (n *NodeLock) unlock() {
 	}
 	n.IsLocked = false
 	n.Updated = time.Now()
-	n.writeLock <- 1 // Release the ticket
+	// Release the ticket. A lock that is free already (e.g. a new lock for the
+	// id after Remove, unlocked by the holder of the removed one) keeps its
+	// ticket; waiting here would block the whole lock manager.
+	select {
+	case n.writeLock <- 1:
+	default:
+		if logger.Log != nil {
+			logger.Errorf("(NodeLock) unlock of node %s that is not locked", n.Id)
+		}
+	}
 	if lockDebug {
 		fmt.Printf("end NodeLock.unlock gid=%d node=%s\n", getGID(), n.Id)
 	}

@@ -91,7 +91,7 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 		if cn_err != nil {
 			err_msg := "err@node_Create: (node.CreateNodeUpload) " + cn_err.Error()
 			logger.Error(err_msg)
-			responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+			responder.RespondWithError(w, r, copySourceErrorStatus(cn_err, http.StatusInternalServerError), err_msg)
 			return
 		}
 		if n == nil {
@@ -242,10 +242,24 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		err_msg := "err@node_Create: (node.CreateNodeUpload) " + err.Error()
 		logger.Error(err_msg)
-		responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+		responder.RespondWithError(w, r, copySourceErrorStatus(err, http.StatusBadRequest), err_msg)
 		return
 	}
 	responder.RespondWithData(w, r, n)
+}
+
+// copySourceErrorStatus returns the HTTP status for an error of creating or
+// updating a copy or subset node from its source: 404 if the source is gone,
+// 503 if its data file cannot be restored or its owner cannot be locked, and
+// otherwise def.
+func copySourceErrorStatus(err error, def int) int {
+	switch {
+	case errors.Is(err, node.ErrSourceNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, node.ErrSourceDataUnavailable), errors.Is(err, node.ErrSourceBusy):
+		return http.StatusServiceUnavailable
+	}
+	return def
 }
 
 // ownerUsername matches the usernames accepted by the owner parameter.

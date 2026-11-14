@@ -1,8 +1,8 @@
 package cache
 
 import (
-	"regexp"
-	"strconv"
+	"fmt"
+	"sort"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -13,14 +13,25 @@ var (
 	CacheReaper *CacheCleanup
 	// TTLRegex matches a cache TTL: a number with unit M, H or D, or a plain
 	// number of hours (the format of cache_ttl in older configurations).
-	TTLRegex = regexp.MustCompile(`^(\d+)(M|H|D)?$`)
+	TTLRegex = conf.TTLRegex
 
 	// EvictionGuard decides what the reaper does with the expired cache entry
 	// of node id; the node package installs it (node.InitReaper). With GuardEvict
 	// the node is reserved for the eviction until release is called; with
 	// GuardSkip and GuardDrop release is nil. Without a guard the reaper evicts nothing.
 	EvictionGuard func(id string) (d Decision, release func())
+
+	// diskUsage returns the usage of the filesystem holding path in percent
+	// (see usagePercent); replaced in tests.
+	diskUsage = DiskUsage
 )
+
+// SpaceMinAge is the minimum time since the last access (or, without one,
+// since the copy was written) before a cached copy may be evicted for space.
+// Copies used within it stay even above the high watermark, so that a cache
+// filesystem kept full by other data does not evict and download the same
+// copies over and over.
+const SpaceMinAge = time.Hour
 
 // Decision is the answer of the EvictionGuard.
 type Decision int
@@ -35,9 +46,14 @@ const (
 	GuardEvict
 )
 
-// CacheCleanup handles periodic cleanup of expired cache items
+// CacheCleanup handles periodic cleanup of expired cache items and, when the
+// cache filesystem is at or above the high watermark (percent), evicts least
+// recently used copies until usage is below the low watermark. high <= 0
+// disables the eviction for space.
 type CacheCleanup struct {
-	ttl time.Duration
+	ttl       time.Duration
+	high, low int
+	interval  time.Duration
 }
 
 // InitCacheReaper initializes the cache reaper if TTL is configured
@@ -58,24 +74,43 @@ func InitCacheReaper() {
 		return
 	}
 
-	CacheReaper = &CacheCleanup{
-		ttl: ttl,
+	cr := &CacheCleanup{
+		ttl:      ttl,
+		high:     conf.CACHE_HIGH_WATERMARK,
+		low:      conf.CACHE_LOW_WATERMARK,
+		interval: reaperInterval(ttl, conf.EXPIRE_WAIT),
 	}
+	if pct, err := diskUsage(conf.PATH_CACHE); err != nil {
+		logger.Errorf("(InitCacheReaper) eviction for space disabled, cannot measure the usage of %s: %s", conf.PATH_CACHE, err.Error())
+		cr.high = 0
+	} else {
+		logger.Infof("(InitCacheReaper) cache filesystem of %s at %d%% (high watermark %d%%, low %d%%)", conf.PATH_CACHE, pct, cr.high, cr.low)
+	}
+	CacheReaper = cr
 
-	logger.Infof("(InitCacheReaper) CacheReaper initialized with TTL: %s", ttl)
+	logger.Infof("(InitCacheReaper) CacheReaper initialized with TTL: %s, interval: %s", ttl, cr.interval)
+}
+
+// reaperInterval returns the time between two reaper passes: TTL/4, but at
+// most expireWait minutes (when positive) so that the space check runs at
+// least that often, and at least a minute.
+func reaperInterval(ttl time.Duration, expireWait int) time.Duration {
+	wait := ttl / 4
+	if max := time.Duration(expireWait) * time.Minute; max > 0 && wait > max {
+		wait = max
+	}
+	if wait < time.Minute {
+		wait = time.Minute
+	}
+	return wait
 }
 
 // Handle runs the cache cleanup loop
 func (cr *CacheCleanup) Handle() {
-	// Run cleanup every TTL/4 interval
-	waitDuration := cr.ttl / 4
-	if waitDuration < time.Minute {
-		waitDuration = time.Minute
-	}
-
 	for {
-		time.Sleep(waitDuration)
+		time.Sleep(cr.interval)
 		cr.cleanExpiredCache()
+		cr.evictForSpace()
 	}
 }
 
@@ -140,27 +175,136 @@ func (cr *CacheCleanup) cleanExpiredCache() {
 	}
 }
 
-// ParseTTL parses a TTL string like "24H", "7D", "30M" into a time.Duration;
-// a plain number ("1") means hours.
-func ParseTTL(ttlStr string) time.Duration {
-	matches := TTLRegex.FindStringSubmatch(ttlStr)
-	if matches == nil {
-		return 0
+// lastUse returns the time of the last access of the CacheMap entry of uuid
+// (the creation time without one) and whether the entry exists.
+func lastUse(uuid string) (t time.Time, size int64, ok bool) {
+	CacheMapLock.RLock()
+	defer CacheMapLock.RUnlock()
+	item, ok := CacheMap[uuid]
+	if !ok {
+		return
 	}
+	t = item.Access
+	if t.IsZero() {
+		t = item.CreatedOn
+	}
+	return t, item.Size, true
+}
 
-	value, err := strconv.Atoi(matches[1])
+// evictForSpace evicts cached copies, least recently used first, while the
+// cache filesystem is at or above the high watermark, until usage is below
+// the low watermark. The TTL does not apply, every other rule of the
+// EvictionGuard does, and copies used within SpaceMinAge are kept. Each
+// CacheMap entry is tried at most once per pass; usage is measured again
+// after every eviction.
+func (cr *CacheCleanup) evictForSpace() {
+	if cr.high <= 0 || EvictionGuard == nil {
+		return
+	}
+	before, err := diskUsage(conf.PATH_CACHE)
 	if err != nil {
-		return 0
+		logger.Errorf("(CacheReaper) cannot measure the usage of %s: %s", conf.PATH_CACHE, err.Error())
+		return
+	}
+	if before < cr.high {
+		return
 	}
 
-	switch matches[2] {
-	case "M":
-		return time.Duration(value) * time.Minute
-	case "H", "":
-		return time.Duration(value) * time.Hour
-	case "D":
-		return time.Duration(value) * 24 * time.Hour
-	default:
-		return 0
+	type candidate struct {
+		uuid string
+		used time.Time
 	}
+	CacheMapLock.RLock()
+	candidates := make([]candidate, 0, len(CacheMap))
+	for uuid, item := range CacheMap {
+		used := item.Access
+		if used.IsZero() {
+			used = item.CreatedOn
+		}
+		candidates = append(candidates, candidate{uuid, used})
+	}
+	CacheMapLock.RUnlock()
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].used.Before(candidates[j].used) })
+
+	pct := before
+	evicted, freed := 0, int64(0)
+	skips := map[string]int{}
+	for _, c := range candidates {
+		if pct < cr.low {
+			break
+		}
+		used, size, ok := lastUse(c.uuid)
+		if !ok {
+			skips["gone"]++
+			continue
+		}
+		if time.Since(used) < SpaceMinAge {
+			skips["recently used"]++
+			continue
+		}
+		d, release := EvictionGuard(c.uuid)
+		switch d {
+		case GuardDrop:
+			skips["not evictable"]++
+			Forget(c.uuid)
+			continue
+		case GuardEvict:
+		default:
+			skips["busy"]++
+			continue
+		}
+		// a read may have touched the entry while the guard checked the node
+		if used, _, ok = lastUse(c.uuid); ok && time.Since(used) < SpaceMinAge {
+			skips["recently used"]++
+			release()
+			continue
+		}
+		done, eerr := Evict(c.uuid)
+		release()
+		if eerr != nil {
+			logger.Errorf("(CacheReaper) Failed to evict %s for space: %s", c.uuid, eerr.Error())
+			skips["error"]++
+			continue
+		}
+		if !done {
+			skips["not a cached copy"]++
+			continue
+		}
+		evicted++
+		freed += size
+		if pct, err = diskUsage(conf.PATH_CACHE); err != nil {
+			logger.Errorf("(CacheReaper) cannot measure the usage of %s: %s", conf.PATH_CACHE, err.Error())
+			break
+		}
+	}
+	logger.Infof("(CacheReaper) cache filesystem at %d%% (high watermark %d%%): evicted %d cached copies (%d bytes), usage now %d%%, skipped %s", before, cr.high, evicted, freed, pct, formatSkips(skips))
+	if err == nil && pct >= cr.low {
+		logger.Warningf("(CacheReaper) cache filesystem of %s still at %d%% (low watermark %d%%) with no evictable cached copy left", conf.PATH_CACHE, pct, cr.low)
+	}
+}
+
+// formatSkips formats the skip counts by reason in a stable order.
+func formatSkips(skips map[string]int) string {
+	if len(skips) == 0 {
+		return "none"
+	}
+	reasons := make([]string, 0, len(skips))
+	for r := range skips {
+		reasons = append(reasons, r)
+	}
+	sort.Strings(reasons)
+	out := ""
+	for i, r := range reasons {
+		if i > 0 {
+			out += ", "
+		}
+		out += fmt.Sprintf("%s: %d", r, skips[r])
+	}
+	return out
+}
+
+// ParseTTL parses a TTL string like "24H", "7D", "30M" into a time.Duration;
+// a plain number ("1") means hours (see conf.ParseTTL).
+func ParseTTL(ttlStr string) time.Duration {
+	return conf.ParseTTL(ttlStr)
 }

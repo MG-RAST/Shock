@@ -199,9 +199,24 @@ func evict(t *testing.T, dataDir, cacheDir, id string) {
 	prB4Fatal(t, assert.NoError(t, os.Remove(filepath.Join(prB4NodeDir(cacheDir, id), id+".data"))))
 }
 
+// assertDeleteRefusedDataMissing checks that DELETE of id is refused with 409
+// because its data file, used by copy nodes, is missing.
+func assertDeleteRefusedDataMissing(t *testing.T, id string) {
+	t.Helper()
+	rep := nodesB4Do(t, "DELETE", "/node/"+id, user1Auth, nil, nil)
+	assert.Equal(t, http.StatusConflict, rep.HTTP, "delete refused")
+	assert.Equal(t, http.StatusConflict, rep.Status)
+	if assert.Len(t, rep.Errors, 1) {
+		assert.Contains(t, rep.Errors[0], "node "+id+" not deleted: data file ")
+		assert.Contains(t, rep.Errors[0], "missing (evicted?), used by 1 node(s)")
+		assert.Contains(t, rep.Errors[0], "read it once (GET ?download) and retry")
+	}
+}
+
 // The data file of a node with a copy node was evicted and cannot be fetched
-// again (the node has no location): the delete is refused before anything
-// changes, the server keeps serving requests.
+// again (the node has no location): the delete is refused with 409 before
+// anything changes (Delete does not download), the server keeps serving
+// requests.
 func TestNodeDeleteRefusedWhenEvictedDataOfCopyCannotBeRestored(t *testing.T) {
 	dataDir, cacheDir := cacheDirs(t)
 	src := newCacheNode(t, dataDir, "src.txt", []byte("evicted, not refetchable"))
@@ -210,7 +225,7 @@ func TestNodeDeleteRefusedWhenEvictedDataOfCopyCannotBeRestored(t *testing.T) {
 	cleanupNode(t, user1Auth, cp)
 	evict(t, dataDir, cacheDir, src)
 
-	assert.NotEqual(t, http.StatusOK, deleteStatus(t, user1Auth, src), "delete refused")
+	assertDeleteRefusedDataMissing(t, src)
 	sr := parseStandardResponse(t, doRequest(t, "GET", "/node/"+src, user1Auth, nil, ""))
 	assert.Equal(t, http.StatusOK, sr.Status, "node still in the database")
 	assert.True(t, pathExists(prB4NodeDir(dataDir, src)), "data node dir kept")
@@ -245,4 +260,52 @@ func TestNodeDeleteLeavesCacheDirTakenOverWithoutPin(t *testing.T) {
 	status, body := download(t, user1Auth, other)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, content, body, "other node still readable")
+}
+
+// A node with a copy node whose data file is missing outside the cache (e.g.
+// removed by hand) is not deleted either: 409, nothing changes.
+func TestNodeDeleteRefusedWhenDataOfCopyMissing(t *testing.T) {
+	dataDir, _ := cacheDirs(t)
+	src := newCacheNode(t, dataDir, "src.txt", []byte("data file removed"))
+	cp := prB4Create(t, user1Auth, "", nil, nil, map[string]string{"copy_data": src})
+	cleanupNode(t, user1Auth, cp)
+	srcData := filepath.Join(prB4NodeDir(dataDir, src), src+".data")
+	prB4Fatal(t, assert.NoError(t, os.Remove(srcData)))
+
+	assertDeleteRefusedDataMissing(t, src)
+	sr := parseStandardResponse(t, doRequest(t, "GET", "/node/"+src, user1Auth, nil, ""))
+	assert.Equal(t, http.StatusOK, sr.Status, "node still in the database")
+	assert.True(t, pathExists(prB4NodeDir(dataDir, src)), "data node dir kept")
+	assert.False(t, pathExists(filepath.Join(prB4NodeDir(dataDir, cp), cp+".data")), "nothing handed over")
+}
+
+// POST copy_data from a node whose cached copy was evicted and cannot be
+// fetched again: 503, no node is created; the source stays readable once its
+// data file is back.
+func TestCopyDataFromEvictedNotRefetchable(t *testing.T) {
+	dataDir, cacheDir := cacheDirs(t)
+	content := []byte("evicted source of a copy")
+	src := newCacheNode(t, dataDir, "src.txt", content)
+	nodeCache := moveToCache(t, dataDir, cacheDir, src)
+	saved, err := os.ReadFile(filepath.Join(nodeCache, src+".data"))
+	prB4Fatal(t, assert.NoError(t, err))
+	evict(t, dataDir, cacheDir, src)
+
+	tag := nodesB4Tag(t)
+	rep := nodesB4Create(t, [][2]string{{"copy_data", src}, {"attributes_str", `{"b4q":"` + tag + `"}`}}, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, rep.HTTP)
+	assert.Equal(t, http.StatusServiceUnavailable, rep.Status)
+	if assert.Len(t, rep.Errors, 1) {
+		assert.Contains(t, rep.Errors[0], "copy not created: data file of "+src+" missing locally and not restorable")
+	}
+	assert.Equal(t, "0", nodesB4QueryCount(t, tag), "no copy node created")
+
+	// with the data file back the copy works
+	srcData := filepath.Join(prB4NodeDir(dataDir, src), src+".data")
+	prB4Fatal(t, assert.NoError(t, os.WriteFile(srcData, saved, 0600)))
+	rep = nodesB4Create(t, [][2]string{{"copy_data", src}, {"attributes_str", `{"b4q":"` + tag + `"}`}}, nil)
+	prB4Fatal(t, assert.Equal(t, http.StatusOK, rep.Status))
+	code, body := nodesB4Download(t, nodesB4ID(t, rep))
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, content, body)
 }

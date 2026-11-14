@@ -162,49 +162,65 @@ func deleteNode(t *testing.T, id string) (bool, error) {
 	return n.Delete()
 }
 
-// Finding 1: the data file of the deleted node was evicted; it is downloaded
-// again and handed over to the copy node before the node is deleted.
-func TestDeleteRestoresEvictedDataForCopy(t *testing.T) {
-	s := useDelStore(t, http.StatusOK, delContent)
-	a, b := "d1e2f3-restore-src", "d1e2f3-restore-cpy"
-	s.addNode(t, a, "")
-	s.addCopy(t, b, a)
-	mustOK(t, os.MkdirAll(uuid2CachePath(a), 0700)) // evicted: empty cache dir
-	t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
-
-	deleted, err := deleteNode(t, a)
-	mustOK(t, err)
-	assert.True(t, deleted)
-	assert.False(t, s.has(a))
-	assert.Equal(t, "", s.path(b), "copy node uses its own data path now")
-	assert.True(t, cache.LinksInto(dataPath(b), a), "copy node took over the restored link")
-	assert.Equal(t, delContent, readData(t, dataPath(b)))
-	assert.True(t, cache.Pinned(a), "cache dir pinned for the copy node")
-	assert.NoDirExists(t, uuid2Path(a))
-}
-
-// Finding 1: if the restore fails the node is not deleted and nothing changes.
-func TestDeleteRefusedWhenRestoreFails(t *testing.T) {
-	s := useDelStore(t, http.StatusNotFound, "gone")
-	a, b := "d1e2f3-norestore-src", "d1e2f3-norestore-cpy"
-	s.addNode(t, a, "")
-	s.addCopy(t, b, a)
-
-	deleted, err := deleteNode(t, a)
-	assert.False(t, deleted)
-	if assert.Error(t, err) {
-		assert.Contains(t, err.Error(), "could not be restored")
+// noOpenData makes a download through openData fail the test.
+func noOpenData(t *testing.T) {
+	t.Helper()
+	prev := openData
+	openData = func(p string) (*os.File, error) {
+		t.Errorf("openData(%s) called", p)
+		return nil, errors.New("openData must not be called")
 	}
-	assert.True(t, s.has(a), "node kept")
-	assert.Equal(t, dataPath(a), s.path(b), "copy node unchanged")
-	assert.DirExists(t, uuid2Path(a))
-	assert.False(t, cache.Pinned(a))
-	assert.True(t, lockFree(b))
+	t.Cleanup(func() { openData = prev })
 }
 
-// A copy of a node without a file has nothing to restore.
+// Delete does not download: if the node has a file that other nodes use and
+// its data file is missing (evicted, also a dangling link), it is refused with
+// ErrDataFileMissing (HTTP 409) before anything changes.
+func TestDeleteWithCopiesRefusedWhenDataMissing(t *testing.T) {
+	for _, state := range []string{"no cache dir", "empty cache dir", "dangling link"} {
+		t.Run(state, func(t *testing.T) {
+			s := useDelStore(t, http.StatusOK, delContent)
+			noOpenData(t)
+			a, b, c := "d1e2f3-missing-src", "d1e2f3-missing-cp1", "d1e2f3-missing-cp2"
+			s.addNode(t, a, "")
+			s.addCopy(t, b, a)
+			s.addCopy(t, c, a)
+			switch state {
+			case "empty cache dir":
+				mustOK(t, os.MkdirAll(uuid2CachePath(a), 0700))
+			case "dangling link":
+				mustOK(t, os.MkdirAll(uuid2CachePath(a), 0700))
+				mustOK(t, os.Symlink(cachePath(a), dataPath(a)))
+			}
+			t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
+
+			deleted, err := deleteNode(t, a)
+			assert.False(t, deleted)
+			if assert.ErrorIs(t, err, ErrDataFileMissing) {
+				assert.Contains(t, err.Error(), "node "+a+" not deleted: data file "+dataPath(a)+" missing (evicted?), used by 2 node(s) ["+b+","+c+"]; read it once (GET ?download) and retry")
+			}
+			assert.True(t, s.has(a), "node kept")
+			assert.DirExists(t, uuid2Path(a))
+			for _, id := range []string{b, c} {
+				assert.Equal(t, dataPath(a), s.path(id), "copy node unchanged: "+id)
+				_, lerr := os.Lstat(dataPath(id))
+				assert.True(t, os.IsNotExist(lerr), "nothing handed over: "+id)
+				assert.True(t, lockFree(id))
+			}
+			if state == "dangling link" {
+				assert.True(t, cache.LinksInto(dataPath(a), a), "dangling link left alone")
+			}
+			assert.False(t, cache.Pinned(a), "nothing pinned")
+			assert.True(t, lockFree(a), "node lock released")
+		})
+	}
+}
+
+// A node without a file is deleted although a copy node references its
+// (missing) data file.
 func TestDeleteNodeWithoutFileWithCopy(t *testing.T) {
 	s := useDelStore(t, http.StatusNotFound, "")
+	noOpenData(t)
 	a, b := "d1e2f3-nofile-src", "d1e2f3-nofile-cpy"
 	n := s.addNode(t, a, "")
 	n.File.Size, n.File.Checksum = 0, nil
@@ -214,6 +230,8 @@ func TestDeleteNodeWithoutFileWithCopy(t *testing.T) {
 	deleted, err := deleteNode(t, a)
 	assert.NoError(t, err)
 	assert.True(t, deleted)
+	assert.False(t, s.has(a))
+	assert.Equal(t, dataPath(a), s.path(b), "copy node unchanged")
 }
 
 // The reference lookup (a suffix regex, a scan of the file.path index) timing
@@ -470,8 +488,8 @@ func assertLeftWithCopy(t *testing.T, s *delStore, a, b string) {
 
 // Review item 2: if a restore save fails after a failed hand-over, the data
 // file is not moved back (copies[0] may be at file.path "") and the pin stays.
-// A retried Delete finds the copy restored to a's path, cannot restore the
-// data file (pinned) and aborts.
+// A retried Delete finds the copy restored to a's path and a's data file
+// missing, and aborts.
 func TestDeleteRestoreFailureLeavesFileWithCopy(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -500,12 +518,11 @@ func TestDeleteRestoreFailureLeavesFileWithCopy(t *testing.T) {
 			assertLeftWithCopy(t, s, a, b)
 			assert.True(t, lockFree(b) && lockFree(c))
 
-			// retry with a working database: aborts, nothing is lost
+			// retry with a working database: aborts without a download, nothing is lost
+			noOpenData(t)
 			deleted, err = deleteNode(t, a)
 			assert.False(t, deleted)
-			if assert.Error(t, err) {
-				assert.Contains(t, err.Error(), "could not be restored")
-			}
+			assert.ErrorIs(t, err, ErrDataFileMissing)
 			assertLeftWithCopy(t, s, a, b)
 		})
 	}

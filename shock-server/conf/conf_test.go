@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/stretchr/testify/assert"
@@ -252,8 +253,10 @@ func TestParseConfiguration(t *testing.T) {
 	originalPathLocal := conf.PATH_LOCAL
 	originalPathPidfile := conf.PATH_PIDFILE
 	originalPathCache := conf.PATH_CACHE
+	originalCacheTTL, originalHigh, originalLow := conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK
 
 	defer func() {
+		conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK = originalCacheTTL, originalHigh, originalLow
 		conf.ADMIN_USERS = originalAdminUsers
 		conf.AUTH_OAUTH_URL_STR = originalAuthOAuthURLStr
 		conf.AUTH_OAUTH_BEARER_STR = originalAuthOAuthBearerStr
@@ -282,6 +285,7 @@ func TestParseConfiguration(t *testing.T) {
 	conf.PATH_LOCAL = "/path/to/local/"
 	conf.PATH_PIDFILE = "/path/to/pidfile/"
 	conf.PATH_CACHE = "/path/to/cache/"
+	conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK = "24H", 95, 90
 
 	// Parse the configuration
 	err := conf.ParseConfiguration()
@@ -587,4 +591,68 @@ func TestDelegatesDefault(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	assert.NoError(t, err, string(out))
 	assert.Contains(t, string(out), "--- PASS: TestDelegatesDefault")
+}
+
+// TestCacheSettings checks the [Cache] defaults (cache_ttl 24H, watermarks
+// 95/90) and that a configuration with cache_path is rejected for an invalid
+// TTL or watermarks; without cache_path they are not checked.
+func TestCacheSettings(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	resetConfig(t)
+
+	load := func(content string) error {
+		path := filepath.Join(t.TempDir(), "shock-server.conf")
+		if err := os.WriteFile(path, []byte("[Log]\nlogoutput=console\n"+content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := conf.ReadINI(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = conf.GetConfiguration(c); err != nil {
+			return err
+		}
+		return conf.ParseConfiguration()
+	}
+
+	_, err := conf.GetConfiguration(conf.NewINI())
+	assert.NoError(t, err)
+	assert.Equal(t, "24H", conf.CACHE_TTL)
+	assert.Equal(t, 95, conf.CACHE_HIGH_WATERMARK)
+	assert.Equal(t, 90, conf.CACHE_LOW_WATERMARK)
+
+	cache := "[Cache]\ncache_path=" + t.TempDir() + "\n"
+	assert.NoError(t, load(cache))
+	assert.NoError(t, load(cache+"cache_ttl=1\ncache_high_watermark=100\ncache_low_watermark=1\n"))
+	assert.Equal(t, 100, conf.CACHE_HIGH_WATERMARK)
+	assert.Equal(t, 1, conf.CACHE_LOW_WATERMARK)
+
+	for _, bad := range []struct{ content, msg string }{
+		{"cache_ttl=24S\n", "cache_ttl"},
+		{"cache_ttl=0H\n", "cache_ttl"},
+		{"cache_ttl=\n", "cache_ttl"},
+		{"cache_high_watermark=90\ncache_low_watermark=90\n", "watermarks"},
+		{"cache_high_watermark=80\ncache_low_watermark=90\n", "watermarks"},
+		{"cache_high_watermark=101\n", "watermarks"},
+		{"cache_low_watermark=0\n", "watermarks"},
+	} {
+		err := load(cache + bad.content)
+		if assert.Error(t, err, bad.content) {
+			assert.Contains(t, err.Error(), bad.msg, bad.content)
+		}
+	}
+
+	// without cache_path the cache settings are not used and not checked
+	assert.NoError(t, load("[Cache]\ncache_ttl=24S\ncache_low_watermark=0\n"))
+}
+
+func TestParseTTL(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		"30M": 30 * time.Minute, "24H": 24 * time.Hour, "7D": 7 * 24 * time.Hour, "1": time.Hour,
+		"": 0, "24h": 0, "-1H": 0, "1.5H": 0, "24S": 0,
+	} {
+		assert.Equal(t, want, conf.ParseTTL(in), in)
+	}
 }
