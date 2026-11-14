@@ -71,7 +71,7 @@ func (cr *NodeController) Create(ctx context.Context) error {
 		if cn_err != nil {
 			err_msg := "err@node_Create: (node.CreateNodeUpload) " + cn_err.Error()
 			logger.Error(err_msg)
-			return responder.RespondWithError(ctx, http.StatusInternalServerError, err_msg)
+			return responder.RespondWithError(ctx, copyErrorStatus(cn_err, http.StatusInternalServerError), err_msg)
 		}
 		if n == nil {
 			// Not sure how you could get an empty node with no error
@@ -178,7 +178,7 @@ func (cr *NodeController) Create(ctx context.Context) error {
 	if err != nil {
 		err_msg := "err@node_Create: (node.CreateNodeUpload) " + err.Error()
 		logger.Error(err_msg)
-		return responder.RespondWithError(ctx, http.StatusBadRequest, err_msg)
+		return responder.RespondWithError(ctx, copyErrorStatus(err, http.StatusBadRequest), err_msg)
 	}
 	return responder.RespondWithData(ctx, n)
 }

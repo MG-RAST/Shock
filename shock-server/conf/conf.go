@@ -193,6 +193,10 @@ var (
 	NODE_MIGRATION    bool   // if true shock server will attempt to migrate data to remote Locations (see locations.yaml)
 	NODE_DATA_REMOVAL bool   // if true shock server will attempt to remove local if at least MIN_REPLICA_COUNT copies exist
 
+	// eviction for space: usage of the cache_path filesystem in percent (df Use%)
+	CACHE_HIGH_WATERMARK int // the reaper evicts least recently used cache copies at or above this
+	CACHE_LOW_WATERMARK  int // and stops below this
+
 	// internal config control
 	FAKE_VAR = false
 )
@@ -344,7 +348,7 @@ func Print() {
 	fmt.Printf("##### Max Revisions #####\nmax_revisions:\t%d\n\n", MAX_REVISIONS)
 	fmt.Printf("##### Node migration #####\nnode_migration::\t%t\n\n", NODE_MIGRATION)
 	fmt.Printf("##### Node file deletion (after migration) #####\nnode_data_removal::\t%t\n\n", NODE_DATA_REMOVAL)
-	fmt.Printf("##### Cache file TTL #####\ncache_ttl::\t%b\n\n", CACHE_TTL)
+	fmt.Printf("##### Cache file TTL #####\ncache_ttl:\t%d hours\ncache_high_watermark:\t%d%%\ncache_low_watermark:\t%d%%\n\n", CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK)
 	fmt.Printf("API_PORT: %d\n", API_PORT)
 }
 
@@ -437,6 +441,8 @@ func getConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	c_store.AddString(&HOST_MODE, "master", "Cache", "host_mode", "", "Run shock as master or cache, default is master, if this is set to cache the system will function as a cache and imports remote data into the specified cache directory")
 	c_store.AddString(&PATH_CACHE, "", "Cache", "cache_path", "", "cache directory path, default is nil, if this is set the system will function as a cache")
 	c_store.AddInt(&CACHE_TTL, 24.0, "Cache", "cache_ttl", "", "ttl in hours for cache items")
+	c_store.AddInt(&CACHE_HIGH_WATERMARK, 95, "Cache", "cache_high_watermark", "", "usage of the cache_path filesystem in percent (as df shows it) at which the reaper evicts least recently used cache copies; copies accessed within the last hour are kept")
+	c_store.AddInt(&CACHE_LOW_WATERMARK, 90, "Cache", "cache_low_watermark", "", "usage of the cache_path filesystem in percent below which the reaper stops evicting for space")
 
 	// migrate
 	c_store.AddInt(&MIN_REPLICA_COUNT, 2, "Migrate", "min_replica_count", "", "minimum number of locations required before enabling local Node file deletion")
@@ -502,7 +508,25 @@ func parseConfiguration() (err error) {
 	PATH_PIDFILE = cleanPath(PATH_PIDFILE)
 	PATH_CACHE = cleanPath(PATH_CACHE)
 
+	if err = validateCache(); err != nil {
+		return
+	}
+
 	return
+}
+
+// validateCache checks the cache settings when a cache_path is set
+func validateCache() error {
+	if PATH_CACHE == "" {
+		return nil
+	}
+	if CACHE_TTL < 1 {
+		return fmt.Errorf("cache_ttl must be at least 1 (hours), got %d", CACHE_TTL)
+	}
+	if !(1 <= CACHE_LOW_WATERMARK && CACHE_LOW_WATERMARK < CACHE_HIGH_WATERMARK && CACHE_HIGH_WATERMARK <= 100) {
+		return fmt.Errorf("cache watermarks must satisfy 1 <= cache_low_watermark < cache_high_watermark <= 100, got low=%d high=%d", CACHE_LOW_WATERMARK, CACHE_HIGH_WATERMARK)
+	}
+	return nil
 }
 
 func cleanPath(p string) string {

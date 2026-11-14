@@ -20,6 +20,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/file/index"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/user"
+	"gopkg.in/mgo.v2"
 	"gopkg.in/mgo.v2/bson"
 )
 
@@ -143,7 +144,11 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 
 	if copy_data_id, hasCopyData := params["copy_data"]; hasCopyData {
 		var copy_data_node *Node
-		copy_data_node, err = Load(copy_data_id)
+		copy_data_node, err = loadNode(copy_data_id)
+		if err == mgo.ErrNotFound {
+			err = sourceLoadError(copy_data_id, err)
+			return
+		}
 		if err != nil {
 			return
 		}
@@ -160,7 +165,11 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 
 	if parentNode_id, hasParentNode := params["parent_node"]; hasParentNode {
 		var parentNode *Node
-		parentNode, err = Load(parentNode_id)
+		parentNode, err = loadNode(parentNode_id)
+		if err == mgo.ErrNotFound {
+			err = sourceLoadError(parentNode_id, err)
+			return
+		}
 		if err != nil {
 			return
 		}
@@ -189,7 +198,7 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 	// update saves node
 	err = node.Update(params, files, false)
 	if err != nil {
-		err = fmt.Errorf("(node.Update) %s", err.Error())
+		err = fmt.Errorf("(node.Update) %w", err)
 		node.Rmdir()
 	}
 
@@ -347,11 +356,9 @@ func (node *Node) deleteFiles() (err error) {
 			logger.Infof("(Node->DeleteFiles) %s is a symlink into the cache dir of %s, nothing to free, leaving it", dataFilePath, node.Id)
 			return nil
 		}
-		if err = node.restoreDataFile(dataFilePath, len(copiedNodes)); err != nil {
-			return
-		}
-		if node.dataLinksIntoOwnCache(dataFilePath) { // the restore put it into the cache
-			logger.Infof("(Node->DeleteFiles) restored %s is a symlink into the cache dir of %s, nothing to free, leaving it", dataFilePath, node.Id)
+		// a missing data file takes no space: nothing to free, nothing to hand over
+		if _, serr := os.Stat(dataFilePath); os.IsNotExist(serr) {
+			logger.Infof("(Node->DeleteFiles) %s does not exist, nothing to free", dataFilePath)
 			return nil
 		}
 		unlock, _, herr := node.handOverDataFile(dataFilePath, copiedNodes)
@@ -383,7 +390,13 @@ func (node *Node) Delete() (deleted bool, err error) {
 	if err != nil {
 		return
 	}
-	defer locker.NodeLockMgr.Remove(node.Id)
+	// release the lock for its waiters; the entry of a deleted node is dropped after that
+	defer func() {
+		locker.NodeLockMgr.UnlockNode(node.Id)
+		if deleted {
+			locker.NodeLockMgr.Remove(node.Id)
+		}
+	}()
 
 	// check to make sure this node isn't referenced by a vnode
 	virtualNodes := Nodes{}
@@ -406,11 +419,26 @@ func (node *Node) Delete() (deleted bool, err error) {
 	// decided before anything moves: the cache dir goes with the node only if it is the node's own cache copy
 	removeCache := node.ownsCacheDir(dataFilePath)
 	keepCacheDir := false
-	if len(copiedNodes) != 0 {
-		// the copies must not lose the data: restore a missing data file first, or do not delete
-		if err = node.restoreDataFile(dataFilePath, len(copiedNodes)); err != nil {
-			return
+	handOver := len(copiedNodes) != 0
+	if handOver {
+		// the copies must not lose the data: a missing data file (or a dangling symlink) is not
+		// downloaded here; the node is not deleted while it has a file and copies use it
+		if _, serr := os.Stat(dataFilePath); serr != nil {
+			if !os.IsNotExist(serr) {
+				err = fmt.Errorf("(Node->Delete) cannot check the data file %s of node %s used by %d other node(s): %s; nothing was changed", dataFilePath, node.Id, len(copiedNodes), serr.Error())
+				logger.Errorf("%s", err.Error())
+				return
+			}
+			if node.HasFile() {
+				err = kindErrorf(ErrDataFileMissing, "node %s not deleted: data file %s missing (evicted?), used by %d node(s) [%s]; read it once (GET ?download) and retry", node.Id, dataFilePath, len(copiedNodes), copyIDs(copiedNodes))
+				logger.Errorf("(Node->Delete) %s", err.Error())
+				return
+			}
+			logger.Infof("(Node->Delete) node %s has no file and no data file; %d node(s) [%s] refer to its data file path, deleting without hand-over", node.Id, len(copiedNodes), copyIDs(copiedNodes))
+			handOver = false
 		}
+	}
+	if handOver {
 		// the first copy node takes the data file over (a symlink into this node's cache dir pins that dir)
 		unlock, pinned, herr := node.handOverDataFile(dataFilePath, copiedNodes)
 		defer unlock()
@@ -424,7 +452,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 	err = deleteNodes(bson.M{"id": node.Id})
 	if err != nil {
 		logger.Debug(2, "(Node->Delete) we failed to delete %s from Mongo database: %s", node.Id, err.Error())
-		if len(copiedNodes) != 0 {
+		if handOver {
 			// the copies own the data file now; a pinned cache dir is refused to downloads (FMOpen)
 			logger.Errorf("(Node->Delete) the data file of %s was handed over to %s but the node could not be deleted: %s", node.Id, copiedNodes[0].Id, err.Error())
 		}
@@ -457,7 +485,7 @@ func (n *Node) ExpireNodeFiles() (deleted bool, err error) {
 	if err != nil {
 		return
 	}
-	defer locker.NodeLockMgr.Remove(n.Id)
+	defer locker.NodeLockMgr.UnlockNode(n.Id)
 
 	// leave if we are not set up to remove NodeFiles
 	if conf.NODE_DATA_REMOVAL == false {

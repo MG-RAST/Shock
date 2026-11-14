@@ -86,6 +86,11 @@ func (cr *NodeController) Replace(id string, ctx context.Context) (err error) {
 	if copy_data_id, hasCopyData := params["copy_data"]; hasCopyData {
 		var copy_data_node *node.Node
 		copy_data_node, err = node.Load(copy_data_id)
+		if err == mgo.ErrNotFound {
+			err_msg := "err@node_Update: (node.Load) id=" + copy_data_id + ": " + e.NodeNotFound
+			logger.Error(err_msg)
+			return responder.RespondWithError(ctx, http.StatusNotFound, err_msg)
+		}
 		if err != nil {
 			return
 		}
@@ -102,6 +107,11 @@ func (cr *NodeController) Replace(id string, ctx context.Context) (err error) {
 	if parentNode_id, hasParentNode := params["parent_node"]; hasParentNode {
 		var parentNode *node.Node
 		parentNode, err = node.Load(parentNode_id)
+		if err == mgo.ErrNotFound {
+			err_msg := "err@node_Update: (node.Load) id=" + parentNode_id + ": " + e.NodeNotFound
+			logger.Error(err_msg)
+			return responder.RespondWithError(ctx, http.StatusNotFound, err_msg)
+		}
 		if err != nil {
 			return
 		}
@@ -119,7 +129,7 @@ func (cr *NodeController) Replace(id string, ctx context.Context) (err error) {
 	if err != nil {
 		err_msg := "err@node_Update: (node.Update) id=" + id + ": " + err.Error()
 		logger.Error(err_msg)
-		return responder.RespondWithError(ctx, http.StatusBadRequest, err_msg)
+		return responder.RespondWithError(ctx, copyErrorStatus(err, http.StatusBadRequest), err_msg)
 	}
 	responder.RespondWithData(ctx, n)
 	if conf.LOG_PERF {

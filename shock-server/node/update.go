@@ -222,12 +222,14 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		}
 
 	} else if isCopyUpload {
+		// the node owning the data file stays locked until this node is saved (deferred unlock runs after the save)
 		var n *Node
-		n, err = Load(params["copy_data"])
+		var unlockSrc func()
+		n, unlockSrc, err = lockCopySource(node.Id, params["copy_data"])
 		if err != nil {
-			err = fmt.Errorf("(node.Load) %s", err.Error())
 			return
 		}
+		defer unlockSrc()
 
 		if n.File.Virtual {
 			err = errors.New("copy_data parameter points to a virtual node, invalid operation.")
@@ -315,12 +317,15 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 				return
 			}
 
+			// the node owning the parent's data file stays locked until this node is saved; a missing
+			// data file is restored first (with it the evicted index files)
 			var n *Node
-			n, err = Load(params["parent_node"])
+			var unlockSrc func()
+			n, unlockSrc, err = lockCopySource(node.Id, params["parent_node"])
 			if err != nil {
-				err = fmt.Errorf("(node.Load) %s", err.Error())
 				return
 			}
+			defer unlockSrc()
 
 			if n.File.Virtual {
 				err = errors.New("parent_node parameter points to a virtual node, invalid operation.")
@@ -496,7 +501,7 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 	}
 
 	// save only after all updates applied
-	if err = node.Save(); err != nil {
+	if err = saveNode(node); err != nil {
 		err = fmt.Errorf("(node.Save) %s", err.Error())
 	}
 	return

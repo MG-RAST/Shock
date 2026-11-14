@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -127,7 +128,7 @@ func (node *Node) removeCacheDir() {
 	}
 }
 
-// Seams for the unit tests: MongoDB, downloads and the copy-node locks
+// Seams for the unit tests: MongoDB, downloads and the copy-node and copy-source locks
 var (
 	findNodes   = dbFind
 	deleteNodes = dbDelete
@@ -163,30 +164,150 @@ func (node *Node) ownsCacheDir(dataFile string) bool {
 	return node.dataLinksIntoOwnCache(dataFile) || !cache.HoldsData(node.Id)
 }
 
-// restoreDataFile makes sure the data file that copy nodes are about to take over exists. A missing
-// one (or a dangling symlink) is fetched again through FMOpen from the node's locations, exactly as a
-// read would; err != nil means it is still missing and the caller must not go on.
-func (node *Node) restoreDataFile(dataFile string, copies int) (err error) {
-	_, serr := os.Stat(dataFile)
-	if serr == nil {
-		return nil
+// Error kinds of Delete and of creating a copy or subset node; test them with errors.Is.
+var (
+	// ErrDataFileMissing: Delete found copies of a node with a file whose data file is missing (HTTP 409)
+	ErrDataFileMissing = errors.New("data file missing")
+	// ErrSourceDataUnavailable: the data file of the source is missing and could not be restored (HTTP 503)
+	ErrSourceDataUnavailable = errors.New("source data unavailable")
+	// ErrSourceNotFound: the copy_data or parent_node node does not exist (HTTP 404)
+	ErrSourceNotFound = errors.New("source node not found")
+	// ErrSourceBusy: the node owning the source's data file could not be locked (HTTP 503)
+	ErrSourceBusy = errors.New("source node busy")
+	// ErrCopyOfSelf: the source's data file belongs to the node being written (HTTP 400)
+	ErrCopyOfSelf = errors.New("source data belongs to the target node")
+)
+
+// kindError carries one of the error kinds above with its own message
+type kindError struct {
+	kind error
+	msg  string
+}
+
+func (e *kindError) Error() string { return e.msg }
+func (e *kindError) Unwrap() error { return e.kind }
+
+func kindErrorf(kind error, format string, a ...interface{}) error {
+	return &kindError{kind: kind, msg: fmt.Sprintf(format, a...)}
+}
+
+// copyIDs lists the ids of nodes, comma separated
+func copyIDs(nodes Nodes) string {
+	ids := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		ids = append(ids, n.Id)
 	}
-	if !os.IsNotExist(serr) {
-		return fmt.Errorf("(Node->restoreDataFile) cannot check the data file %s of node %s used by %d other node(s): %s; nothing was changed", dataFile, node.Id, copies, serr.Error())
+	return strings.Join(ids, ",")
+}
+
+// copySourceAttempts is how often lockCopySource locks an owner and finds that the owner changed
+const copySourceAttempts = 3
+
+// ownedDataFile matches a file.path ".../<uuid>/<uuid>.data"; both uuids must be equal
+var ownedDataFile = regexp.MustCompile(`/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.data$`)
+
+// dataOwner returns the id of the node whose data dir holds the data file of n: n itself if
+// file.path is empty, else the uuid of a file.path ending in "/<uuid>/<uuid>.data". Any other
+// file.path (keep_file) is external: the owner is n and there is nothing to restore.
+func dataOwner(n *Node) (owner string, external bool) {
+	if n.File.Path == "" {
+		return n.Id, false
 	}
-	logger.Infof("(Node->restoreDataFile) the data file %s of node %s is missing and used by %d other node(s), restoring it", dataFile, node.Id, copies)
+	m := ownedDataFile.FindStringSubmatch(n.File.Path)
+	if m == nil || m[1] != m[2] {
+		return n.Id, true
+	}
+	return m[1], false
+}
+
+// sourceLoadError turns a failed load of the source node src into an error for the caller
+func sourceLoadError(src string, err error) error {
+	if err == mgo.ErrNotFound {
+		return kindErrorf(ErrSourceNotFound, "copy not created: node %s not found", src)
+	}
+	return fmt.Errorf("(node.Load) %s", err.Error())
+}
+
+// lockCopySource locks the node that owns the data file of node srcID (srcID itself, or the node
+// its file.path points into) for a copy or subset node selfID that is about to refer to that data
+// file. The owner's data file is restored through openData (FMOpen) if the owner has a file and its
+// data file is missing locally. It returns srcID as loaded under the lock and the unlock function;
+// the caller keeps the lock until the new node is saved. Lock order: selfID (held by the caller),
+// then the owner. On error nothing is locked.
+func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err error) {
+	src, err = loadNode(srcID)
+	if err != nil {
+		return nil, nil, sourceLoadError(srcID, err)
+	}
+	owner, external := dataOwner(src)
+	for attempt := 1; ; attempt++ {
+		if owner == selfID {
+			return nil, nil, kindErrorf(ErrCopyOfSelf, "copy not created: the data file of node %s belongs to node %s itself", srcID, selfID)
+		}
+		if lerr := lockNode(owner); lerr != nil {
+			return nil, nil, kindErrorf(ErrSourceBusy, "copy not created: cannot lock node %s that owns the data file of %s: %s", owner, srcID, lerr.Error())
+		}
+		src, err = loadNode(srcID)
+		if err != nil {
+			unlockNode(owner)
+			return nil, nil, sourceLoadError(srcID, err)
+		}
+		now, ext := dataOwner(src)
+		if now == owner {
+			external = ext
+			break
+		}
+		// a delete handed the data file over between the load and the lock
+		unlockNode(owner)
+		if attempt >= copySourceAttempts {
+			return nil, nil, kindErrorf(ErrSourceBusy, "copy not created: the owner of the data file of node %s kept changing (last %s, now %s); retry", srcID, owner, now)
+		}
+		logger.Infof("(lockCopySource) the data file of %s moved from %s to %s, locking again", srcID, owner, now)
+		owner = now
+	}
+	held := owner
+	unlock = func() { unlockNode(held) }
+	if external || src.File.Virtual {
+		return src, unlock, nil
+	}
+
+	dataFile := getPath(owner) + "/" + owner + ".data"
+	o := src
+	if owner != src.Id {
+		o, err = loadNode(owner)
+		if err != nil {
+			if err != mgo.ErrNotFound {
+				unlock()
+				return nil, nil, fmt.Errorf("(node.Load) %s", err.Error())
+			}
+			// file.path points into the dir of a deleted node: usable only if the file is there
+			if _, serr := os.Stat(dataFile); serr != nil {
+				unlock()
+				return nil, nil, kindErrorf(ErrSourceDataUnavailable, "copy not created: data file of %s missing locally and not restorable: node %s does not exist (%s)", owner, owner, serr.Error())
+			}
+			return src, unlock, nil
+		}
+	}
+	if !o.HasFile() {
+		return src, unlock, nil
+	}
+	if _, serr := os.Stat(dataFile); serr == nil {
+		return src, unlock, nil
+	}
+	logger.Infof("(lockCopySource) the data file %s of node %s is missing, restoring it for node %s", dataFile, owner, selfID)
 	f, ferr := openData(dataFile)
+	if ferr == nil {
+		f.Close()
+		_, ferr = os.Stat(dataFile)
+	}
 	if ferr != nil {
-		err = fmt.Errorf("(Node->restoreDataFile) the data file %s of node %s is missing, %d other node(s) use it and it could not be restored: %s; nothing was changed", dataFile, node.Id, copies, ferr.Error())
-		logger.Errorf("%s", err.Error())
-		return
+		unlock()
+		err = kindErrorf(ErrSourceDataUnavailable, "copy not created: data file of %s missing locally and not restorable: %s", owner, ferr.Error())
+		logger.Errorf("(lockCopySource) %s", err.Error())
+		return nil, nil, err
 	}
-	f.Close()
-	if _, serr = os.Stat(dataFile); serr != nil {
-		err = fmt.Errorf("(Node->restoreDataFile) the data file %s of node %s is still missing after the restore: %s; nothing was changed", dataFile, node.Id, serr.Error())
-		logger.Errorf("%s", err.Error())
-	}
-	return
+	logger.Infof("(lockCopySource) restored %s", dataFile)
+	return src, unlock, nil
 }
 
 // handOverDataFile moves the data file of node to the first copy node (whose file.path is cleared)

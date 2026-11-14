@@ -52,7 +52,7 @@ func (node *Node) SetFile(file file.FormFile) (err error) {
 func (node *Node) SetFileFromSubset(subsetIndices file.FormFile) (err error) {
 	// load parent node
 	var n *Node
-	n, err = Load(node.Subset.Parent.Id)
+	n, err = loadNode(node.Subset.Parent.Id)
 	if err != nil {
 		return err
 	}

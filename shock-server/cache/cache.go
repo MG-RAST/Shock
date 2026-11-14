@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -360,11 +361,44 @@ func Expired(ttl time.Duration) (ids []string) {
 	return
 }
 
-func recentlyUsed(ID string) bool {
+// recentlyUsed reports whether ID is in the CacheMap and was accessed within minAge
+func recentlyUsed(ID string, minAge time.Duration) bool {
 	CacheMapLock.RLock()
 	defer CacheMapLock.RUnlock()
 	entry, ok := CacheMap[ID]
-	return ok && time.Since(entry.Access) < time.Duration(conf.CACHE_TTL)*time.Hour
+	return ok && time.Since(entry.Access) < minAge
+}
+
+// lastUse is the access time of entry, or its creation time if it was never accessed
+func lastUse(entry *Item) time.Time {
+	if entry.Access.IsZero() {
+		return entry.CreatedOn
+	}
+	return entry.Access
+}
+
+// LRU returns the IDs in the CacheMap, least recently used first
+func LRU() (ids []string) {
+	type use struct {
+		id string
+		at time.Time
+	}
+	CacheMapLock.RLock()
+	uses := make([]use, 0, len(CacheMap))
+	for id, entry := range CacheMap {
+		uses = append(uses, use{id, lastUse(entry)})
+	}
+	CacheMapLock.RUnlock()
+	sort.Slice(uses, func(i, j int) bool {
+		if uses[i].at.Equal(uses[j].at) {
+			return uses[i].id < uses[j].id
+		}
+		return uses[i].at.Before(uses[j].at)
+	})
+	for _, u := range uses {
+		ids = append(ids, u.id)
+	}
+	return
 }
 
 // fetchableTypes are the location types FMOpen can download from (Daos is not implemented)
@@ -387,7 +421,31 @@ func refetchable(info NodeInfo) bool {
 	return false
 }
 
-// Remove evicts the cache copy of node ID and removes ID from the CacheMap.
+// Remove evicts the cache copy of node ID if it was not accessed within cache_ttl hours and removes
+// ID from the CacheMap; see remove.
+func Remove(ID string) (err error) {
+	_, _, err = remove(ID, time.Duration(conf.CACHE_TTL)*time.Hour)
+	return
+}
+
+// Reasons remove returns for a cache copy it did not evict
+const (
+	skipNotNode     = "not a node id"
+	skipLocked      = "locked"
+	skipError       = "error"
+	skipOrphan      = "orphan"
+	skipNotFetch    = "not refetchable"
+	skipReferenced  = "referenced"
+	skipTransit     = "in transit"
+	skipRecent      = "recently used"
+	skipPinned      = "pinned"
+	skipNoData      = "data file missing"
+	skipNotCached   = "not a cache copy"
+	skipBsonInCache = "bson in cache"
+)
+
+// remove evicts the cache copy of node ID and removes ID from the CacheMap. evicted reports whether
+// the copy was deleted; otherwise reason says why not.
 //
 // Deleted on disk: the cache node dir <cache_path>/<aa>/<bb>/<cc>/<ID> and the symlinks in the data
 // node dir (and its idx/) that point into it. Never deleted: regular files and directories in the
@@ -400,9 +458,9 @@ func refetchable(info NodeInfo) bool {
 // cache node dir, and nodes whose data file is not a symlink into the cache node dir (a cache node dir
 // holding nothing but empty directories is removed for those).
 //
-// Kept for a later pass: nodes that are locked, in transit, accessed within cache_ttl, cannot be
+// Kept for a later pass: nodes that are locked, in transit, accessed within minAge, cannot be
 // looked up, or whose data file another node's file.path refers to.
-func Remove(ID string) (err error) {
+func remove(ID string, minAge time.Duration) (evicted bool, reason string, err error) {
 	// return immediately if system is not setup to be cache
 	if conf.PATH_CACHE == "" {
 		return
@@ -411,58 +469,58 @@ func Remove(ID string) (err error) {
 	if !ok {
 		logger.Infof("(Cache-->Remove) %q is not a node id, dropping it from the CacheMap", ID)
 		Forget(ID)
-		return
+		return false, skipNotNode, nil
 	}
 	if LookupNode == nil || Referenced == nil {
-		return fmt.Errorf("(Cache-->Remove) no node lookup, not removing %s", ID)
+		return false, skipError, fmt.Errorf("(Cache-->Remove) no node lookup, not removing %s", ID)
 	}
 	if LockNode != nil {
 		unlock, locked := LockNode(ID)
 		if !locked {
 			logger.Infof("(Cache-->Remove) node %s is locked, not removing it now", ID)
-			return
+			return false, skipLocked, nil
 		}
 		defer unlock()
 	}
 	info, err := LookupNode(ID)
 	if err != nil {
 		err = fmt.Errorf("(Cache-->Remove) cannot load node %s, not removing it: %s", ID, err.Error())
-		return
+		return false, skipError, err
 	}
 	if !info.Found {
 		logger.Infof("(Cache-->Remove) node %s does not exist, keeping %s for the cleanup tool, dropping it from the CacheMap", ID, cacheNodeDir)
 		Forget(ID)
-		return
+		return false, skipOrphan, nil
 	}
 	if !refetchable(info) {
 		logger.Infof("(Cache-->Remove) node %s cannot be fetched again (no stored persistent location or no md5), keeping its cache copy, dropping it from the CacheMap", ID)
 		Forget(ID)
-		return
+		return false, skipNotFetch, nil
 	}
 	referenced, err := Referenced(ID)
 	if err != nil {
 		err = fmt.Errorf("(Cache-->Remove) cannot check references to node %s, not removing it: %s", ID, err.Error())
-		return
+		return false, skipError, err
 	}
 	if referenced {
 		logger.Infof("(Cache-->Remove) the data file of node %s is used by other nodes, keeping its cache copy", ID)
-		return
+		return false, skipReferenced, nil
 	}
 	if LockTransit != nil {
 		unlock, free := LockTransit(ID)
 		if !free {
 			logger.Infof("(Cache-->Remove) node %s is in transit, not removing it now", ID)
-			return
+			return false, skipTransit, nil
 		}
 		defer unlock()
 	}
-	if recentlyUsed(ID) {
-		return
+	if recentlyUsed(ID, minAge) {
+		return false, skipRecent, nil
 	}
 	if isPinned(cacheNodeDir, ID) {
 		logger.Infof("(Cache-->Remove) %s is pinned, keeping it", cacheNodeDir)
 		Forget(ID)
-		return
+		return false, skipPinned, nil
 	}
 
 	dataNodeDir, _ := nodeDir(conf.PATH_DATA, ID)
@@ -470,10 +528,10 @@ func Remove(ID string) (err error) {
 	if _, lerr := os.Lstat(dataFile); os.IsNotExist(lerr) {
 		logger.Infof("(Cache-->Remove) %s does not exist, not a cache item, keeping %s", dataFile, cacheNodeDir)
 		Forget(ID)
-		return
+		return false, skipNoData, nil
 	} else if lerr != nil {
 		err = fmt.Errorf("(Cache-->Remove) cannot check %s: %s", dataFile, lerr.Error())
-		return
+		return false, skipError, err
 	}
 	if !LinksInto(dataFile, cacheNodeDir) {
 		if onlyDirs(cacheNodeDir) {
@@ -481,25 +539,25 @@ func Remove(ID string) (err error) {
 		}
 		logger.Infof("(Cache-->Remove) %s is not a symlink into %s, not a cache item", dataFile, cacheNodeDir)
 		Forget(ID)
-		return
+		return false, skipNotCached, nil
 	}
 	if bsonFile := filepath.Join(dataNodeDir, ID+".bson"); LinksInto(bsonFile, cacheNodeDir) {
 		logger.Infof("(Cache-->Remove) %s is a symlink into %s, keeping the cache copy", bsonFile, cacheNodeDir)
 		Forget(ID)
-		return
+		return false, skipBsonInCache, nil
 	}
 
 	if err = removeLinksInto(dataNodeDir, cacheNodeDir, ID); err != nil {
 		err = fmt.Errorf("(Cache-->Remove) cannot remove links of %s: %s", ID, err.Error())
-		return
+		return false, skipError, err
 	}
 	if err = os.RemoveAll(cacheNodeDir); err != nil {
 		err = fmt.Errorf("(Cache-->Remove) cannot remove %s: %s", cacheNodeDir, err.Error())
-		return
+		return false, skipError, err
 	}
 	logger.Infof("(Cache-->Remove) evicted %s", ID)
 	Forget(ID)
-	return
+	return true, "", nil
 }
 
 // Touch update cache LRU info

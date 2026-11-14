@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ const copy2UUID = "8f6e2d3b-1c20-4d4e-8f90-23456789abcd"
 
 // fakeDB stands in for MongoDB, FMOpen and the copy-node locks in the Delete / deleteFiles tests
 type fakeDB struct {
+	mu       sync.Mutex // the race tests use the fake from several goroutines
 	t        *testing.T
 	nodes    map[string]Node // what is "in MongoDB"
 	order    []string        // creation order (dbFind sorts by created_on)
@@ -31,7 +33,8 @@ type fakeDB struct {
 	open     func(path string) (*os.File, error)
 	saves    []string
 	deleted  []string
-	delErr   error // returned once by the node delete
+	delErr   error  // returned once by the node delete
+	findHook func() // runs before every query (outside the fake's mutex)
 }
 
 func newFakeDB(t *testing.T) *fakeDB {
@@ -54,6 +57,11 @@ func newFakeDB(t *testing.T) *fakeDB {
 		if !ok {
 			t.Fatalf("unexpected query %v", q)
 		}
+		if f.findHook != nil {
+			f.findHook()
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		if f.findErr != nil {
 			return 0, f.findErr
 		}
@@ -69,6 +77,8 @@ func newFakeDB(t *testing.T) *fakeDB {
 		return len(*results), nil
 	}
 	deleteNodes = func(q bson.M) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		if err := f.delErr; err != nil {
 			f.delErr = nil
 			return err
@@ -84,12 +94,19 @@ func newFakeDB(t *testing.T) *fakeDB {
 				return err
 			}
 		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		f.saves = append(f.saves, n.Id+"="+n.File.Path)
+		if _, ok := f.nodes[n.Id]; !ok {
+			f.order = append(f.order, n.Id)
+		}
 		f.nodes[n.Id] = *n
 		return nil
 	}
 	openData = func(p string) (*os.File, error) {
+		f.mu.Lock()
 		f.opened = append(f.opened, p)
+		f.mu.Unlock()
 		if f.open == nil {
 			return nil, errors.New("(FMOpen) returned: (FMOpen) Object not found in any location [anls3_mgrast,]")
 		}
@@ -103,14 +120,29 @@ func newFakeDB(t *testing.T) *fakeDB {
 // realOpen makes restores (and the tests) go through the real FMOpen, loading nodes from the fake DB
 func (f *fakeDB) realOpen() {
 	conf.TransitMap = map[string]bool{}
+	f.fakeLoad()
+	f.open = FMOpen
+}
+
+// fakeLoad makes loadNode read the fake DB
+func (f *fakeDB) fakeLoad() {
 	loadNode = func(id string) (*Node, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		n, ok := f.nodes[id]
 		if !ok {
 			return nil, mgo.ErrNotFound
 		}
 		return &n, nil
 	}
-	f.open = FMOpen
+}
+
+// node returns the node id from the fake DB
+func (f *fakeDB) node(id string) (Node, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, ok := f.nodes[id]
+	return n, ok
 }
 
 func (f *fakeDB) add(n Node) *Node {
@@ -189,73 +221,24 @@ func copyOf(id string, src string) Node {
 	return n
 }
 
-func TestDeleteRestoresMissingDataFileS3(t *testing.T) {
-	root := tempPaths(t)
-	defer os.RemoveAll(root)
-	f := newFakeDB(t)
-	a := f.add(Node{Id: testUUID})
-	f.add(copyOf(copyUUID, testUUID))
-	os.MkdirAll(getPath(testUUID), 0755)
-	mustWrite(t, getPath(testUUID)+"/"+testUUID+".bson", "bson")
-	// the restore (S3 import) writes the real file into the cache and links it
+// withFile gives n a file (size and md5) as an upload or import would
+func withFile(n Node) Node {
+	n.File.Size = 8
+	n.File.Checksum = map[string]string{"md5": "0123456789abcdef0123456789abcdef"}
+	return n
+}
+
+// noOpen makes any download attempt fail the test
+func (f *fakeDB) noOpen() {
 	f.open = func(p string) (*os.File, error) {
-		mustWrite(t, cacheFile(testUUID), "restored")
-		mustLink(t, cacheFile(testUUID), p)
-		return os.Open(p)
-	}
-	deleted, err := a.Delete()
-	if err != nil || !deleted {
-		t.Fatalf("Delete = %v, %v", deleted, err)
-	}
-	if len(f.opened) != 1 || f.opened[0] != dataFile(testUUID) {
-		t.Errorf("restore opened %v", f.opened)
-	}
-	if got := content(dataFile(copyUUID)); got != "restored" {
-		t.Errorf("copy data file %q", got)
-	}
-	if linkTarget(dataFile(copyUUID)) != cacheFile(testUUID) {
-		t.Errorf("copy data file is not the moved symlink: %s", linkTarget(dataFile(copyUUID)))
-	}
-	if b := content(filepath.Join(cacheDir(testUUID), testUUID+".pinned")); b != dataFile(copyUUID)+"\n" {
-		t.Errorf("pin %q", b)
-	}
-	if f.nodes[copyUUID].File.Path != "" {
-		t.Errorf("copy file.path %q", f.nodes[copyUUID].File.Path)
-	}
-	if _, ok := f.nodes[testUUID]; ok || present(getPath(testUUID)) {
-		t.Error("node not deleted")
+		f.t.Errorf("unexpected download of %s", p)
+		return nil, errors.New("unexpected download")
 	}
 }
 
-func TestDeleteRestoresMissingDataFileMaster(t *testing.T) {
-	root := tempPaths(t)
-	defer os.RemoveAll(root)
-	f := newFakeDB(t)
-	a := f.add(Node{Id: testUUID})
-	f.add(copyOf(copyUUID, testUUID))
-	f.add(copyOf(copy2UUID, testUUID))
-	os.MkdirAll(getPath(testUUID), 0755)
-	// ShockImport in master mode: real file in data, empty cache idx dir
-	f.open = func(p string) (*os.File, error) {
-		mustWrite(t, p, "restored")
-		os.MkdirAll(filepath.Join(cacheDir(testUUID), "idx"), 0755)
-		return os.Open(p)
-	}
-	if deleted, err := a.Delete(); err != nil || !deleted {
-		t.Fatalf("Delete = %v, %v", deleted, err)
-	}
-	if fi, err := os.Lstat(dataFile(copyUUID)); err != nil || !fi.Mode().IsRegular() {
-		t.Errorf("first copy has no regular data file: %v", err)
-	}
-	if f.nodes[copyUUID].File.Path != "" || f.nodes[copy2UUID].File.Path != dataFile(copyUUID) {
-		t.Errorf("file.path %q %q", f.nodes[copyUUID].File.Path, f.nodes[copy2UUID].File.Path)
-	}
-	if present(cacheDir(testUUID)) {
-		t.Error("cache dir without .data not removed")
-	}
-}
-
-func TestDeleteRestoreFailsChangesNothing(t *testing.T) {
+// Delete never downloads: copies of a node with a file whose data file is missing (or a dangling
+// symlink) make it refuse with ErrDataFileMissing and change nothing
+func TestDeleteMissingDataFileRefused(t *testing.T) {
 	root := tempPaths(t)
 	defer os.RemoveAll(root)
 	for _, dangling := range []bool{false, true} {
@@ -263,8 +246,10 @@ func TestDeleteRestoreFailsChangesNothing(t *testing.T) {
 			os.RemoveAll(conf.PATH_DATA)
 			os.RemoveAll(conf.PATH_CACHE)
 			f := newFakeDB(t)
-			a := f.add(Node{Id: testUUID})
+			f.noOpen()
+			a := f.add(withFile(Node{Id: testUUID}))
 			f.add(copyOf(copyUUID, testUUID))
+			f.add(copyOf(copy2UUID, testUUID))
 			mustWrite(t, getPath(testUUID)+"/"+testUUID+".bson", "bson")
 			if dangling { // the cache copy is gone, the data symlink still points at it
 				mustLink(t, cacheFile(testUUID), dataFile(testUUID))
@@ -274,16 +259,18 @@ func TestDeleteRestoreFailsChangesNothing(t *testing.T) {
 			if deleted {
 				t.Fatal("deleted")
 			}
-			wantErr(t, "Delete", err, "is missing, 1 other node(s) use it and it could not be restored: (FMOpen) returned")
-			wantErr(t, "Delete", err, "nothing was changed")
-			if len(f.opened) != 1 {
-				t.Errorf("restore attempts %v", f.opened)
+			if !errors.Is(err, ErrDataFileMissing) {
+				t.Fatalf("Delete error %v is not ErrDataFileMissing", err)
+			}
+			wantErr(t, "Delete", err, "node "+testUUID+" not deleted: data file "+dataFile(testUUID)+" missing (evicted?), used by 2 node(s) ["+copyUUID+","+copy2UUID+"]; read it once (GET ?download) and retry")
+			if len(f.opened) != 0 {
+				t.Errorf("download attempts %v", f.opened)
 			}
 			if _, ok := f.nodes[testUUID]; !ok || len(f.deleted) != 0 || len(f.saves) != 0 {
 				t.Errorf("deleted %v saves %v", f.deleted, f.saves)
 			}
-			if !present(getPath(testUUID) + "/" + testUUID + ".bson") {
-				t.Error("data dir touched")
+			if !present(getPath(testUUID)+"/"+testUUID+".bson") || present(dataFile(copyUUID)) {
+				t.Error("data dirs touched")
 			}
 			if dangling && linkTarget(dataFile(testUUID)) != cacheFile(testUUID) {
 				t.Error("dangling symlink touched")
@@ -295,6 +282,30 @@ func TestDeleteRestoreFailsChangesNothing(t *testing.T) {
 				t.Error("pinned")
 			}
 		})
+	}
+}
+
+// a node without a file and without a data file is deleted as before; the copies are not touched
+func TestDeleteNoFileNoHandOver(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	f := newFakeDB(t)
+	f.noOpen()
+	a := f.add(Node{Id: testUUID})
+	f.add(copyOf(copyUUID, testUUID))
+	mustWrite(t, getPath(testUUID)+"/"+testUUID+".bson", "bson")
+	deleted, err := a.Delete()
+	if err != nil || !deleted {
+		t.Fatalf("Delete = %v, %v", deleted, err)
+	}
+	if len(f.opened)+len(f.saves) != 0 {
+		t.Errorf("opened %v saves %v", f.opened, f.saves)
+	}
+	if _, ok := f.nodes[testUUID]; ok || present(getPath(testUUID)) {
+		t.Error("node not deleted")
+	}
+	if f.nodes[copyUUID].File.Path != dataFile(testUUID) || present(dataFile(copyUUID)) {
+		t.Error("copy changed")
 	}
 }
 
@@ -406,7 +417,7 @@ func TestDeleteSaveFailureMoveBackFails(t *testing.T) {
 	root := tempPaths(t)
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
-	a := f.add(Node{Id: testUUID})
+	a := f.add(withFile(Node{Id: testUUID}))
 	f.add(copyOf(copyUUID, testUUID))
 	f.add(copyOf(copy2UUID, testUUID))
 	s3Layout(t, testUUID, "x")
@@ -437,15 +448,17 @@ func TestDeleteSaveFailureMoveBackFails(t *testing.T) {
 	if _, ok := f.nodes[testUUID]; !ok {
 		t.Error("node deleted")
 	}
-	// a retried Delete finds the copies, cannot restore into the pinned dir and changes nothing
-	f.realOpen()
+	// a retried Delete finds the copies and the data file missing, and changes nothing
+	f.noOpen()
 	f.saveHook = nil
 	f.saves = nil
 	deleted, err := a.Delete()
 	if deleted {
 		t.Fatal("deleted")
 	}
-	wantErr(t, "Delete retry", err, "is pinned")
+	if !errors.Is(err, ErrDataFileMissing) {
+		t.Errorf("Delete retry: %v is not ErrDataFileMissing", err)
+	}
 	if len(f.saves)+len(f.deleted) != 0 || content(cacheFile(testUUID)) != "x" {
 		t.Errorf("retry changed something: saves %v deleted %v", f.saves, f.deleted)
 	}
@@ -456,7 +469,7 @@ func TestDeleteUndoRestoreFailsKeepsFile(t *testing.T) {
 	root := tempPaths(t)
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
-	a := f.add(Node{Id: testUUID})
+	a := f.add(withFile(Node{Id: testUUID}))
 	f.add(copyOf(copyUUID, testUUID))
 	f.add(copyOf(copy2UUID, testUUID))
 	s3Layout(t, testUUID, "x")
@@ -480,15 +493,15 @@ func TestDeleteUndoRestoreFailsKeepsFile(t *testing.T) {
 	if !present(filepath.Join(cacheDir(testUUID), testUUID+".pinned")) {
 		t.Error("pin removed")
 	}
-	// the next Delete finds copy2 only, cannot restore into the pinned dir and aborts
-	f.realOpen()
+	// the next Delete finds copy2 only and the data file missing, and aborts
+	f.noOpen()
 	f.saveHook = nil
 	f.saves = nil
 	deleted, err := a.Delete()
 	if deleted {
 		t.Fatal("deleted while a copy points at the missing data file")
 	}
-	wantErr(t, "Delete retry", err, "is pinned")
+	wantErr(t, "Delete retry", err, "used by 1 node(s) ["+copy2UUID+"]")
 	if len(f.saves)+len(f.deleted) != 0 || content(dataFile(copyUUID)) != "x" || f.nodes[copyUUID].File.Path != "" {
 		t.Errorf("retry changed something: saves %v deleted %v", f.saves, f.deleted)
 	}
@@ -685,12 +698,13 @@ func TestDeleteRefQueryTimeout(t *testing.T) {
 func TestDeleteFilesSkipsOwnCacheSymlink(t *testing.T) {
 	root := tempPaths(t)
 	defer os.RemoveAll(root)
-	for _, c := range []string{"symlink", "dangling", "restored into cache"} {
+	for _, c := range []string{"symlink", "dangling", "missing"} {
 		t.Run(c, func(t *testing.T) {
 			os.RemoveAll(conf.PATH_DATA)
 			os.RemoveAll(conf.PATH_CACHE)
 			f := newFakeDB(t)
-			a := f.add(Node{Id: testUUID})
+			f.noOpen()
+			a := f.add(withFile(Node{Id: testUUID}))
 			f.add(copyOf(copyUUID, testUUID))
 			switch c {
 			case "symlink":
@@ -698,18 +712,13 @@ func TestDeleteFilesSkipsOwnCacheSymlink(t *testing.T) {
 			case "dangling":
 				s3Layout(t, testUUID, "x")
 				os.Remove(cacheFile(testUUID))
-			case "restored into cache":
+			case "missing":
 				os.MkdirAll(getPath(testUUID), 0755)
-				f.open = func(p string) (*os.File, error) {
-					mustWrite(t, cacheFile(testUUID), "x")
-					mustLink(t, cacheFile(testUUID), p)
-					return os.Open(p)
-				}
 			}
 			if err := a.deleteFiles(); err != nil {
 				t.Fatal(err)
 			}
-			if linkTarget(dataFile(testUUID)) != cacheFile(testUUID) {
+			if c != "missing" && linkTarget(dataFile(testUUID)) != cacheFile(testUUID) {
 				t.Errorf("data symlink moved: %s", linkTarget(dataFile(testUUID)))
 			}
 			if present(dataFile(copyUUID)) || len(f.saves) != 0 {
@@ -718,14 +727,14 @@ func TestDeleteFilesSkipsOwnCacheSymlink(t *testing.T) {
 			if present(filepath.Join(cacheDir(testUUID), testUUID+".pinned")) {
 				t.Error("pinned")
 			}
-			if (c == "restored into cache") != (len(f.opened) == 1) {
-				t.Errorf("restore attempts %v", f.opened)
+			if len(f.opened) != 0 {
+				t.Errorf("download attempts %v", f.opened)
 			}
 		})
 	}
 }
 
-func TestDeleteFilesTakeoverAndRestore(t *testing.T) {
+func TestDeleteFilesTakeoverMissingFile(t *testing.T) {
 	root := tempPaths(t)
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
@@ -743,15 +752,17 @@ func TestDeleteFilesTakeoverAndRestore(t *testing.T) {
 		t.Error("deleteFiles deleted the node")
 	}
 
-	// missing data file and the restore fails: error, nothing changed
+	// missing data file: nothing to free, no download, nothing changed
 	os.RemoveAll(conf.PATH_DATA)
 	f = newFakeDB(t)
-	a = f.add(Node{Id: testUUID})
+	f.noOpen()
+	a = f.add(withFile(Node{Id: testUUID}))
 	f.add(copyOf(copyUUID, testUUID))
 	os.MkdirAll(getPath(testUUID), 0755)
-	err := a.deleteFiles()
-	wantErr(t, "deleteFiles", err, "could not be restored")
-	if len(f.saves) != 0 || f.nodes[copyUUID].File.Path != dataFile(testUUID) {
+	if err := a.deleteFiles(); err != nil {
+		t.Errorf("deleteFiles with a missing data file: %v", err)
+	}
+	if len(f.saves)+len(f.opened) != 0 || f.nodes[copyUUID].File.Path != dataFile(testUUID) {
 		t.Error("copy changed")
 	}
 }

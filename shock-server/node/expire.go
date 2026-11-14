@@ -78,12 +78,16 @@ MainLoop:
 				continue MainLoop
 			}
 		}
-		// FILE REAPER: evict cache copies not accessed for cache_ttl hours (see cache.Remove for what is kept)
-		for _, ID := range cache.Expired(time.Duration(conf.CACHE_TTL) * time.Hour) {
-			logger.Debug(3, "(Reaper-->CacheMapLoop) %s not accessed for %d hours, evicting", ID, conf.CACHE_TTL)
-			if err := cache.Remove(ID); err != nil {
-				logger.Errorf("(Reaper-->CacheMapLoop) %s", err.Error())
+		if conf.PATH_CACHE != "" {
+			// FILE REAPER: evict cache copies not accessed for cache_ttl hours (see cache.Remove for what is kept)
+			for _, ID := range cache.Expired(time.Duration(conf.CACHE_TTL) * time.Hour) {
+				logger.Debug(3, "(Reaper-->CacheMapLoop) %s not accessed for %d hours, evicting", ID, conf.CACHE_TTL)
+				if err := cache.Remove(ID); err != nil {
+					logger.Errorf("(Reaper-->CacheMapLoop) %s", err.Error())
+				}
 			}
+			// then, if the cache filesystem is at or above the high watermark, evict least recently used copies
+			cache.EvictForSpace(conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK)
 		}
 	}
 	return

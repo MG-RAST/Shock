@@ -2,12 +2,29 @@
 package node
 
 import (
+	"errors"
+	"net/http"
+
+	"github.com/MG-RAST/Shock/shock-server/node"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/golib/stretchr/goweb/context"
-	"net/http"
 )
 
 type NodeController struct{}
+
+// copyErrorStatus returns the HTTP status for an error of creating or updating a node from
+// copy_data or parent_node; def for any other error
+func copyErrorStatus(err error, def int) int {
+	switch {
+	case errors.Is(err, node.ErrSourceNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, node.ErrSourceDataUnavailable), errors.Is(err, node.ErrSourceBusy):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, node.ErrCopyOfSelf):
+		return http.StatusBadRequest
+	}
+	return def
+}
 
 // Options: /node
 func (cr *NodeController) Options(ctx context.Context) error {
