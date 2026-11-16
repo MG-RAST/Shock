@@ -216,12 +216,38 @@ func TestInitCacheReaperWatermarks(t *testing.T) {
 		assert.Equal(t, time.Hour, CacheReaper.interval)
 	}
 
-	// usage not measurable (e.g. not Linux): eviction for space disabled
-	diskUsage = func(string) (int, error) { return 0, errors.New("not available") }
+	// usage not available on the platform: eviction for space disabled
+	diskUsage = func(string) (int, error) { return 0, errDiskUsageUnsupported }
 	InitCacheReaper()
 	if assert.NotNil(t, CacheReaper) {
 		assert.Equal(t, 0, CacheReaper.high)
 	}
+}
+
+// statfs failing at startup (e.g. cache_path not created yet) leaves the
+// eviction for space on: the next pass measures again and evicts.
+func TestInitCacheReaperUsageErrorKeepsSpacePass(t *testing.T) {
+	f := newSpaceFixture(t, map[string]time.Duration{"bb0000-old": 3 * time.Hour})
+	prevTTL, prevHigh, prevLow, prevWait, prevReaper := conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK, conf.EXPIRE_WAIT, CacheReaper
+	t.Cleanup(func() {
+		conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK, conf.EXPIRE_WAIT, CacheReaper = prevTTL, prevHigh, prevLow, prevWait, prevReaper
+	})
+	conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK, conf.EXPIRE_WAIT = "24H", 95, 90, 60
+	EvictionGuard = func(id string) (Decision, func()) { return GuardEvict, func() {} }
+
+	diskUsage = func(string) (int, error) { return 0, os.ErrNotExist }
+	InitCacheReaper()
+	if !assert.NotNil(t, CacheReaper) {
+		return
+	}
+	assert.Equal(t, 95, CacheReaper.high, "space pass not disabled")
+	CacheReaper.evictForSpace() // still failing: nothing evicted
+	assert.Equal(t, 1, f.files())
+
+	usage := 99
+	diskUsage = func(string) (int, error) { u := usage; usage = 80; return u, nil }
+	CacheReaper.evictForSpace()
+	assert.Equal(t, 0, f.files(), "evicted once usage is measurable")
 }
 
 func TestReaperInterval(t *testing.T) {

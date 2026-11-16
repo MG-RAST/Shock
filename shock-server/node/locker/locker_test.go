@@ -435,32 +435,54 @@ func TestNodeLockerLockNodeWhileMapChanges(t *testing.T) {
 	wg.Wait()
 }
 
-// A waiter for a lock that is unlocked and then removed (Node.Delete) gets
-// it; its unlock does not block on the next lock of the same id, nor does an
-// unlock of a lock that is free.
-func TestNodeLockerUnlockAfterRemove(t *testing.T) {
+// A waiter W gets the lock that its holder (Node.Delete) releases; Remove and
+// RemoveOld leave the entry while W waits or holds it, so a new locker X waits
+// for the same lock, gets it only after W's unlock, and holds it exclusively.
+// An unlock of a lock that is free does not block and changes nothing.
+func TestNodeLockerWaiterAndNewLocker(t *testing.T) {
 	l := locker.NewNodeLocker()
 	id := "test_node_removed"
 	assert.NoError(t, l.LockNode(id))
 	got := make(chan error, 1)
 	go func() { got <- l.LockNode(id) }()
 	time.Sleep(100 * time.Millisecond)
-	l.UnlockNode(id)
 	l.Remove(id)
+	l.RemoveOld(0)
+	l.UnlockNode(id)
 	select {
 	case err := <-got:
 		assert.NoError(t, err)
 	case <-time.After(time.Second):
 		t.Fatal("waiter did not get the lock")
 	}
+	l.Remove(id)
+	l.RemoveOld(0)
+	assert.Len(t, l.GetAll(), 1, "entry kept while held")
 
-	// a new lock for the id, free; the waiter unlocks after Remove
-	assert.True(t, l.TryLockNode(id))
-	l.UnlockNode(id)
+	// X waits for W's lock instead of creating a new one
+	gotX := make(chan error, 1)
+	go func() { gotX <- l.LockNode(id) }()
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-gotX:
+		t.Fatal("new locker got the lock while the waiter holds it")
+	default:
+	}
+	assert.False(t, l.TryLockNode(id), "held by the waiter")
+	l.UnlockNode(id) // W
+	select {
+	case err := <-gotX:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("new locker did not get the lock")
+	}
+	assert.False(t, l.TryLockNode(id), "held by the new locker")
+	assert.Len(t, l.GetLocked(), 1)
+	l.UnlockNode(id) // X
+
 	done := make(chan struct{})
 	go func() {
-		l.UnlockNode(id) // the waiter's unlock lands on the free new lock
-		l.UnlockNode(id)
+		l.UnlockNode(id) // a free lock
 		close(done)
 	}()
 	select {
@@ -468,7 +490,69 @@ func TestNodeLockerUnlockAfterRemove(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("unlock of a free lock blocked")
 	}
+	assert.Empty(t, l.GetLocked())
 	assert.True(t, l.TryLockNode(id), "lock still usable")
 	assert.False(t, l.TryLockNode(id), "and exclusive")
+	assert.Len(t, l.GetLocked(), 1, "an extra unlock did not mark a held lock free")
 	l.UnlockNode(id)
+	l.UnlockNode(id) // free: IsLocked stays false
+	assert.Empty(t, l.GetLocked())
+}
+
+// Lockers of one id while Remove and RemoveOld(0) run all the time: never two
+// holders at once (an entry dropped between a LockNode taking its reference
+// and getting the lock would give a second, independent lock).
+func TestNodeLockerExclusiveWhileEntriesCollected(t *testing.T) {
+	l := locker.NewNodeLocker()
+	id := "test_node_collected"
+	stop := make(chan struct{})
+	collected := make(chan struct{})
+	go func() {
+		defer close(collected)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				l.RemoveOld(0)
+				l.Remove(id)
+			}
+		}
+	}()
+	var inside, overlaps int32
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				if l.LockNode(id) != nil {
+					return
+				}
+				mu.Lock()
+				inside++
+				if inside > 1 {
+					overlaps++
+				}
+				mu.Unlock()
+				time.Sleep(10 * time.Microsecond)
+				mu.Lock()
+				inside--
+				mu.Unlock()
+				l.UnlockNode(id)
+			}
+		}()
+	}
+	finished := make(chan struct{})
+	go func() { wg.Wait(); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(20 * time.Second):
+		t.Fatal("lockers hang")
+	}
+	close(stop)
+	<-collected
+	assert.Zero(t, overlaps, "two holders of the lock at once")
+	assert.Empty(t, l.GetLocked())
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/ioutil"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -607,25 +608,32 @@ func checkCacheSettings() error {
 var TTLRegex = regexp.MustCompile(`^(\d+)(M|H|D)?$`)
 
 // ParseTTL parses a TTL string like "24H", "7D", "30M" into a time.Duration;
-// a plain number ("1") means hours. It returns 0 for anything else.
+// a plain number ("1") means hours. It returns 0 for anything else, also for
+// a value too large for a time.Duration (about 292 years).
 func ParseTTL(ttlStr string) time.Duration {
 	matches := TTLRegex.FindStringSubmatch(ttlStr)
 	if matches == nil {
 		return 0
 	}
-	value, err := strconv.Atoi(matches[1])
+	value, err := strconv.ParseInt(matches[1], 10, 64)
 	if err != nil {
 		return 0
 	}
+	var unit time.Duration
 	switch matches[2] {
 	case "M":
-		return time.Duration(value) * time.Minute
+		unit = time.Minute
 	case "H", "":
-		return time.Duration(value) * time.Hour
+		unit = time.Hour
 	case "D":
-		return time.Duration(value) * 24 * time.Hour
+		unit = 24 * time.Hour
+	default:
+		return 0
 	}
-	return 0
+	if value > int64(math.MaxInt64/unit) {
+		return 0
+	}
+	return time.Duration(value) * unit
 }
 
 // IsDelegate reports whether username is listed in [Admin] delegates.

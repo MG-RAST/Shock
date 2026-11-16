@@ -3,6 +3,7 @@ package node
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
@@ -22,13 +23,25 @@ func InitReaper() {
 	cache.EvictionGuard = cacheEvictionGuard
 }
 
-// fetchableLocationTypes are the location types FMOpen downloads a missing
-// data file from (Daos is not implemented, lowercase "shock" not handled).
-var fetchableLocationTypes = map[string]bool{"S3": true, "Azure": true, "Shock": true}
+// evictionFetchableTypes are the location types a cached copy may be evicted
+// for: types FMOpen downloads from, spelled as FMOpen matches them. Shock
+// locations, whatever the case of the type, never count although FMOpen
+// tries them (a production Shock location rejects the key and lacks objects);
+// Daos is not implemented. Restoring on read is not affected.
+var evictionFetchableTypes = map[string]bool{"S3": true, "Azure": true}
 
-// refetchable reports whether FMOpen can download the data file of n again:
-// n has a location entry with stored=true whose configuration is Persistent
-// and of a type FMOpen fetches from, and an md5 to verify the download with.
+// evictionFetchable reports whether a location of type t counts for eviction.
+func evictionFetchable(t string) bool {
+	if strings.EqualFold(t, "Shock") {
+		return false
+	}
+	return evictionFetchableTypes[t]
+}
+
+// refetchable reports whether the data file of n can be downloaded again
+// for sure, so that its cached copy may be evicted: n has a location entry
+// with stored=true whose configuration is Persistent and of type S3 or Azure
+// (evictionFetchable), and an md5 to verify the download with.
 func (n *Node) refetchable() bool {
 	if n.File.Checksum["md5"] == "" {
 		return false
@@ -37,7 +50,7 @@ func (n *Node) refetchable() bool {
 		if !loc.Stored {
 			continue
 		}
-		if lc, ok := conf.LocationsMap[loc.ID]; ok && lc.Persistent && fetchableLocationTypes[lc.Type] {
+		if lc, ok := conf.LocationsMap[loc.ID]; ok && lc.Persistent && evictionFetchable(lc.Type) {
 			return true
 		}
 	}
@@ -112,7 +125,7 @@ func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 		return decide(cache.GuardDrop, "data file missing or not a link into the cache dir")
 	}
 	if !n.refetchable() {
-		return decide(cache.GuardDrop, "no stored persistent fetchable location or no md5")
+		return decide(cache.GuardDrop, "no stored persistent S3 or Azure location or no md5")
 	}
 	refs := Nodes{}
 	if _, err = dbFind(dataReferenceQuery(id), &refs, "", nil); err != nil {

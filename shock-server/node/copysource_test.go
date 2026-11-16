@@ -503,3 +503,173 @@ func TestRaceDeleteThenCopy(t *testing.T) {
 	assert.Empty(t, s.storedIDs(), "no copy node stored")
 	assert.Equal(t, want, nodeDirs(t), "copy node directory removed")
 }
+
+// shortLockWait makes lockCopySource give up on the owner lock after d.
+func shortLockWait(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := copySourceLockWait
+	copySourceLockWait = d
+	t.Cleanup(func() { copySourceLockWait = prev })
+}
+
+// startUpdate runs Update(params) on node id while holding its lock, like the
+// PUT handler; locked is closed once the lock is held.
+func startUpdate(t *testing.T, id string, params map[string]string) (locked chan struct{}, done chan error) {
+	t.Helper()
+	locked, done = make(chan struct{}), make(chan error, 1)
+	go func() {
+		if err := locker.NodeLockMgr.LockNode(id); err != nil {
+			done <- err
+			return
+		}
+		defer locker.NodeLockMgr.UnlockNode(id)
+		close(locked)
+		n, err := Load(id)
+		if err == nil {
+			err = n.Update(params, file.FormFiles{}, true)
+		}
+		done <- err
+	}()
+	return
+}
+
+// addEmpty stores node id without a file.
+func (s *delStore) addEmpty(t *testing.T, id string) {
+	t.Helper()
+	n := &Node{Id: id, Indexes: Indexes{}}
+	mustOK(t, n.Mkdir())
+	t.Cleanup(func() { os.RemoveAll(n.Path()) })
+	s.nodes[id] = copyNode(n)
+}
+
+// D12: Delete removes the node while W waits for its lock. W gets the lock;
+// a later locker X of the same id waits for W's unlock (the entry is not
+// dropped, also not by RemoveOld) and then holds the lock alone.
+func TestDeleteWaiterAndNewLocker(t *testing.T) {
+	s := useDelStore(t, http.StatusOK, delContent)
+	noOpenData(t)
+	a := "c0f1e2-stale-waiter"
+	s.addNode(t, a, "")
+	writeRegular(t, a)
+	entered, release := blockDeleteInFind(t, s)
+	del := startDelete(t, a)
+	<-entered
+	gotW := make(chan error, 1)
+	go func() { gotW <- locker.NodeLockMgr.LockNode(a) }()
+	assertWaiting(t, gotW, "waiter while Delete holds the lock")
+	release()
+
+	r := waitFor(t, del, 5*time.Second, "Delete")
+	mustOK(t, r.err)
+	assert.True(t, r.deleted)
+	mustOK(t, waitFor(t, gotW, time.Second, "waiter"))
+	locker.NodeLockMgr.RemoveOld(0)
+
+	gotX := make(chan error, 1)
+	go func() { gotX <- locker.NodeLockMgr.LockNode(a) }()
+	assertWaiting(t, gotX, "new locker while the waiter holds the lock")
+	assert.False(t, lockFree(a), "a third locker cannot take it either")
+	locker.NodeLockMgr.UnlockNode(a) // W
+	mustOK(t, waitFor(t, gotX, time.Second, "new locker"))
+	assert.False(t, lockFree(a), "held by the new locker alone")
+	locker.NodeLockMgr.UnlockNode(a) // X
+	assert.True(t, lockFree(a))
+}
+
+// D13: PUT B copy_data=C and PUT C copy_data=B on two empty nodes at once.
+// Each holds its own lock and cannot get the other's: instead of waiting for
+// each other, they give up after copySourceLockWait (the production value)
+// with ErrSourceBusy (HTTP 503). The one giving up first releases its node,
+// so the other may still get it in time and succeed; never both.
+func TestCrossCopyDataDoesNotHang(t *testing.T) {
+	s := useDelStore(t, http.StatusOK, delContent)
+	noOpenData(t)
+	b, c := "c0f1e2-cross-b", "c0f1e2-cross-c"
+	s.addEmpty(t, b)
+	s.addEmpty(t, c)
+	// both handlers hold their node lock before either looks at the source
+	mustOK(t, locker.NodeLockMgr.LockNode(b))
+	mustOK(t, locker.NodeLockMgr.LockNode(c))
+	update := func(id, src string) chan error {
+		done := make(chan error, 1)
+		go func() {
+			defer locker.NodeLockMgr.UnlockNode(id)
+			n, err := Load(id)
+			if err == nil {
+				err = n.Update(map[string]string{"copy_data": src}, file.FormFiles{}, true)
+			}
+			done <- err
+		}()
+		return done
+	}
+	begin := time.Now()
+	doneB, doneC := update(b, c), update(c, b)
+	errB := waitFor(t, doneB, copySourceLockWait+3*time.Second, "PUT "+b+" copy_data="+c)
+	errC := waitFor(t, doneC, copySourceLockWait+3*time.Second, "PUT "+c+" copy_data="+b)
+	assert.Less(t, time.Since(begin), copySourceLockWait+3*time.Second)
+	assert.False(t, errB == nil && errC == nil, "not both copied: each held its node during its copy")
+	for _, r := range []struct {
+		id, src string
+		err     error
+	}{{b, c, errB}, {c, b, errC}} {
+		if r.err == nil {
+			assert.Equal(t, dataPath(r.src), s.path(r.id), "copy saved")
+		} else {
+			assert.ErrorIs(t, r.err, ErrSourceBusy, r.id)
+			assert.Equal(t, "", s.path(r.id), "node unchanged")
+		}
+	}
+	assert.True(t, lockFree(b) && lockFree(c))
+}
+
+// D14: X is a copy of O made while O had no file; O got an upload since.
+// DELETE O holds O and hands the data file over to X, which needs X's lock,
+// while PUT X copy_data=O holds X and needs O's lock. The PUT gives up after
+// copySourceLockWait with ErrSourceBusy, the Delete waits for X meanwhile
+// (never both locks with one request each) and then completes the takeover.
+func TestCopyOntoCopyWhileOwnerDeleted(t *testing.T) {
+	s := useDelStore(t, http.StatusOK, delContent)
+	noOpenData(t)
+	shortLockWait(t, 2*time.Second)
+	o, x := "c0f1e2-handover-own", "c0f1e2-handover-cpy"
+	s.addNode(t, o, "")
+	writeRegular(t, o)
+	s.addCopy(t, x, o)
+	s.nodes[x].File.Size, s.nodes[x].File.Checksum = 0, nil // copied while o was empty
+
+	entered, release := blockDeleteInFind(t, s)
+	del := startDelete(t, o)
+	<-entered
+	locked, put := startUpdate(t, x, map[string]string{"copy_data": o})
+	waitFor(t, locked, time.Second, "PUT taking the lock of "+x)
+	assertWaiting(t, put, "PUT while Delete holds the owner lock")
+	release()
+	assertWaiting(t, del, "Delete while the PUT holds the copy node lock")
+
+	err := waitFor(t, put, 5*time.Second, "PUT "+x+" copy_data="+o)
+	assert.ErrorIs(t, err, ErrSourceBusy)
+	r := waitFor(t, del, 5*time.Second, "Delete")
+	mustOK(t, r.err)
+	assert.True(t, r.deleted)
+	assert.False(t, s.has(o))
+	assert.Equal(t, "", s.path(x), "copy node owns the data file now")
+	assert.Equal(t, delContent, readData(t, dataPath(x)))
+	assert.True(t, lockFree(o) && lockFree(x))
+}
+
+// A database error loading the source, or the node owning its data file,
+// wraps ErrSourceLookup (HTTP 500), not ErrSourceNotFound.
+func TestCopyDataSourceLookupError(t *testing.T) {
+	s := useDelStore(t, http.StatusOK, delContent)
+	noOpenData(t)
+	x, a := "c0f1e2-dberr-own", "c0f1e2-dberr-cpy"
+	s.addNode(t, x, "")
+	s.addCopy(t, a, x)
+	for _, failing := range []string{a, x} {
+		s.loadErr = failing
+		_, _, err := lockCopySource("c0f1e2-dberr-new", a)
+		assert.ErrorIs(t, err, ErrSourceLookup, failing)
+		assert.False(t, errors.Is(err, ErrSourceNotFound), failing)
+		assert.True(t, lockFree(x), failing)
+	}
+}

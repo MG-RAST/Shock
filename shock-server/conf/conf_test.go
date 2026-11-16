@@ -632,6 +632,7 @@ func TestCacheSettings(t *testing.T) {
 	for _, bad := range []struct{ content, msg string }{
 		{"cache_ttl=24S\n", "cache_ttl"},
 		{"cache_ttl=0H\n", "cache_ttl"},
+		{"cache_ttl=999999999999H\n", "cache_ttl"},
 		{"cache_ttl=\n", "cache_ttl"},
 		{"cache_high_watermark=90\ncache_low_watermark=90\n", "watermarks"},
 		{"cache_high_watermark=80\ncache_low_watermark=90\n", "watermarks"},
@@ -652,6 +653,9 @@ func TestParseTTL(t *testing.T) {
 	for in, want := range map[string]time.Duration{
 		"30M": 30 * time.Minute, "24H": 24 * time.Hour, "7D": 7 * 24 * time.Hour, "1": time.Hour,
 		"": 0, "24h": 0, "-1H": 0, "1.5H": 0, "24S": 0,
+		// too large for a time.Duration, also where the product would wrap to a positive value
+		"999999999999H": 0, "106752D": 0, "2562048H": 0, "153722868M": 0, "99999999999999999999H": 0,
+		"106751D": 106751 * 24 * time.Hour,
 	} {
 		assert.Equal(t, want, conf.ParseTTL(in), in)
 	}

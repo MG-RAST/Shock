@@ -585,20 +585,16 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 // download; reading the node once restores the file. The cache dir is removed
 // only if the node owned it (see ownsCacheDir).
 //
-// The node lock is released when Delete returns, and its entry is dropped
-// from the lock manager only if the node was deleted.
+// The node lock is released when Delete returns. Its entry stays in the lock
+// manager (RemoveOld drops it later): a request waiting for it gets it and
+// finds the node gone, and later lockers of the id wait for the same lock.
 func (node *Node) Delete() (deleted bool, err error) {
 	// lock node
 	err = locker.NodeLockMgr.LockNode(node.Id)
 	if err != nil {
 		return
 	}
-	defer func() {
-		locker.NodeLockMgr.UnlockNode(node.Id)
-		if deleted {
-			locker.NodeLockMgr.Remove(node.Id)
-		}
-	}()
+	defer locker.NodeLockMgr.UnlockNode(node.Id)
 
 	// check to make sure this node isn't referenced by a vnode
 	virtualNodes := Nodes{}
@@ -631,6 +627,12 @@ func (node *Node) Delete() (deleted bool, err error) {
 			ids := make([]string, 0, len(copiedNodes))
 			for _, c := range copiedNodes {
 				ids = append(ids, c.Id)
+			}
+			if cache.Pinned(node.Id) {
+				// FMOpen does not download into a pinned cache dir: reading
+				// the node would not restore the file
+				err = fmt.Errorf("(Node->Delete) %w: node %s not deleted: data file %s missing, used by %d node(s) [%s]; its cache directory is pinned for a copy node, so it cannot be downloaded again; an administrator has to restore the data file", ErrDataFileMissing, node.Id, dataFilePath, len(ids), strings.Join(ids, ","))
+				return
 			}
 			err = fmt.Errorf("(Node->Delete) %w: node %s not deleted: data file %s missing (evicted?), used by %d node(s) [%s]; read it once (GET ?download) and retry", ErrDataFileMissing, node.Id, dataFilePath, len(ids), strings.Join(ids, ","))
 			return

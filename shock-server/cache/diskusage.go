@@ -1,5 +1,11 @@
 package cache
 
+import "errors"
+
+// errDiskUsageUnsupported is the error of DiskUsage on platforms without
+// statfs; the reaper then disables the eviction for space.
+var errDiskUsageUnsupported = errors.New("filesystem usage not available on this platform")
+
 // usagePercent returns the usage of a filesystem in percent the way df shows
 // it: ceil(100 * used / (used + available to unprivileged users)), with used =
 // blocks - bfree. It reaches 100 when unprivileged writes fail, also when the

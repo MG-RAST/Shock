@@ -177,7 +177,7 @@ func noOpenData(t *testing.T) {
 // its data file is missing (evicted, also a dangling link), it is refused with
 // ErrDataFileMissing (HTTP 409) before anything changes.
 func TestDeleteWithCopiesRefusedWhenDataMissing(t *testing.T) {
-	for _, state := range []string{"no cache dir", "empty cache dir", "dangling link"} {
+	for _, state := range []string{"no cache dir", "empty cache dir", "dangling link", "pinned dangling link"} {
 		t.Run(state, func(t *testing.T) {
 			s := useDelStore(t, http.StatusOK, delContent)
 			noOpenData(t)
@@ -188,16 +188,26 @@ func TestDeleteWithCopiesRefusedWhenDataMissing(t *testing.T) {
 			switch state {
 			case "empty cache dir":
 				mustOK(t, os.MkdirAll(uuid2CachePath(a), 0700))
-			case "dangling link":
+			case "dangling link", "pinned dangling link":
 				mustOK(t, os.MkdirAll(uuid2CachePath(a), 0700))
 				mustOK(t, os.Symlink(cachePath(a), dataPath(a)))
+			}
+			pinned := state == "pinned dangling link"
+			if pinned {
+				mustOK(t, cache.Keep(a))
 			}
 			t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
 
 			deleted, err := deleteNode(t, a)
 			assert.False(t, deleted)
 			if assert.ErrorIs(t, err, ErrDataFileMissing) {
-				assert.Contains(t, err.Error(), "node "+a+" not deleted: data file "+dataPath(a)+" missing (evicted?), used by 2 node(s) ["+b+","+c+"]; read it once (GET ?download) and retry")
+				if pinned {
+					// reading the node cannot restore it: no download into a pinned dir
+					assert.Contains(t, err.Error(), "node "+a+" not deleted: data file "+dataPath(a)+" missing, used by 2 node(s) ["+b+","+c+"]; its cache directory is pinned")
+					assert.NotContains(t, err.Error(), "GET ?download")
+				} else {
+					assert.Contains(t, err.Error(), "node "+a+" not deleted: data file "+dataPath(a)+" missing (evicted?), used by 2 node(s) ["+b+","+c+"]; read it once (GET ?download) and retry")
+				}
 			}
 			assert.True(t, s.has(a), "node kept")
 			assert.DirExists(t, uuid2Path(a))
@@ -207,10 +217,10 @@ func TestDeleteWithCopiesRefusedWhenDataMissing(t *testing.T) {
 				assert.True(t, os.IsNotExist(lerr), "nothing handed over: "+id)
 				assert.True(t, lockFree(id))
 			}
-			if state == "dangling link" {
+			if state != "no cache dir" && state != "empty cache dir" {
 				assert.True(t, cache.LinksInto(dataPath(a), a), "dangling link left alone")
 			}
-			assert.False(t, cache.Pinned(a), "nothing pinned")
+			assert.Equal(t, pinned, cache.Pinned(a), "pin unchanged")
 			assert.True(t, lockFree(a), "node lock released")
 		})
 	}

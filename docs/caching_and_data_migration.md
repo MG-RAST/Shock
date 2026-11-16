@@ -97,7 +97,7 @@ cache_ttl = 24H
 
 With `cache_path` set, an empty or malformed `cache_ttl` stops the server at startup.
 
-Only the data symlink and the cache file are removed; `idx/` and the `.bson` stay. A copy is evicted only if the node exists, has an md5 and a stored Persistent location it can be fetched from again, no other node references its data file, and the node is not locked, in transit or pinned. Orphan cache directories are never deleted by the reaper.
+Only the data symlink and the cache file are removed; `idx/` and the `.bson` stay. A copy is evicted only if the node exists, has an md5 and a stored Persistent location of type `S3` or `Azure` (a `Shock` location never counts, in any spelling; reading a node still downloads from it), no other node references its data file, and the node is not locked, in transit or pinned. Orphan cache directories are never deleted by the reaper.
 
 ### Disk usage watermarks
 
@@ -116,8 +116,8 @@ cache_low_watermark = 90
 
 ### Requests needing an evicted data file
 
-- `copy_data` / `parent_node` (POST and PUT): Shock locks the node owning the data file and downloads it again before the new node is saved. If that is not possible (no fetchable location, or the cache directory is pinned) the request fails with **503** and no node is created. A source that is deleted meanwhile gives **404**.
-- `DELETE` of a node whose data file copy nodes use: Shock does not download. If the data file is missing (e.g. evicted) the delete is refused with **409** naming the nodes that use it; read the node once (`GET /node/<id>?download`) and retry.
+- `copy_data` / `parent_node` (POST and PUT): Shock locks the node owning the data file and downloads it again before the new node is saved. If that is not possible (no fetchable location, or the cache directory is pinned), or the node owning the data file stays locked by another request for about 5 seconds, the request fails with **503** and no node is created. A source that is deleted meanwhile gives **404**.
+- `DELETE` of a node whose data file copy nodes use: Shock does not download. If the data file is missing (e.g. evicted) the delete is refused with **409** naming the nodes that use it; read the node once (`GET /node/<id>?download`) and retry. If its cache directory is pinned for a copy node, reading cannot restore the file and the message says so; an administrator has to restore it.
 
 Upgrade note: deploy the binary before the configuration that sets the watermark keys.
 

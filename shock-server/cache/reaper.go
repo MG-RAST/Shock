@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -80,9 +81,14 @@ func InitCacheReaper() {
 		low:      conf.CACHE_LOW_WATERMARK,
 		interval: reaperInterval(ttl, conf.EXPIRE_WAIT),
 	}
-	if pct, err := diskUsage(conf.PATH_CACHE); err != nil {
-		logger.Errorf("(InitCacheReaper) eviction for space disabled, cannot measure the usage of %s: %s", conf.PATH_CACHE, err.Error())
+	// Usage is measured again on every pass; only a platform without statfs
+	// disables the eviction for space. Other errors (e.g. cache_path not
+	// created yet at the first start) are logged here and on each pass.
+	if pct, err := diskUsage(conf.PATH_CACHE); errors.Is(err, errDiskUsageUnsupported) {
+		logger.Infof("(InitCacheReaper) eviction for space disabled: %s", err.Error())
 		cr.high = 0
+	} else if err != nil {
+		logger.Errorf("(InitCacheReaper) cannot measure the usage of %s now, retrying on every reaper pass: %s", conf.PATH_CACHE, err.Error())
 	} else {
 		logger.Infof("(InitCacheReaper) cache filesystem of %s at %d%% (high watermark %d%%, low %d%%)", conf.PATH_CACHE, pct, cr.high, cr.low)
 	}

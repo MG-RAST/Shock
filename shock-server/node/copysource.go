@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
@@ -22,6 +23,10 @@ var (
 	// ErrSourceBusy is returned (wrapped) when the node that owns the source
 	// data file could not be locked (HTTP 503).
 	ErrSourceBusy = errors.New("source node busy")
+	// ErrSourceLookup is returned (wrapped) when the source of a copy or
+	// subset node, or the node owning its data file, cannot be loaded for a
+	// reason other than not existing (database error, HTTP 500).
+	ErrSourceLookup = errors.New("source node lookup failed")
 	// ErrDataFileMissing is returned (wrapped) by Delete when other nodes use
 	// the node's data file and that file is missing locally (HTTP 409).
 	ErrDataFileMissing = errors.New("data file missing")
@@ -34,6 +39,16 @@ var openData = FMOpen
 // copySourceAttempts is how often lockCopySource locks the owner of the
 // source data file before giving up when the owner keeps changing.
 const copySourceAttempts = 3
+
+// copySourceLockWait is how long lockCopySource tries in all to lock the
+// owner of the source data file, every copySourceLockPoll, without waiting
+// in LockNode: the caller holds the lock of the node being written, and a
+// Delete of the owner holds the owner's lock while it locks the copy nodes.
+// Replaced in tests.
+var (
+	copySourceLockWait = 5 * time.Second
+	copySourceLockPoll = 20 * time.Millisecond
+)
 
 // dataOwner returns the id of the node that owns the data file of n: n
 // itself if its file.path is empty, the node named by a file.path ending in
@@ -64,23 +79,25 @@ func dataOwner(n *Node) (owner string, external bool) {
 // data file of a virtual source or of an external path is not checked.
 //
 // Errors: the source missing (also after waiting for the lock) wraps
-// ErrSourceNotFound; the owner lock timing out, or the owner changing on
-// every attempt (a Delete handing the file over in between), wraps
-// ErrSourceBusy; a data file that cannot be restored (download failed, cache
-// dir pinned) wraps ErrSourceDataUnavailable. If the owner is selfID (whose
-// lock the caller holds and which is not re-entrant) an error is returned
-// right away.
+// ErrSourceNotFound; the owner lock not free within copySourceLockWait, or
+// the owner changing on every attempt (a Delete handing the file over in
+// between), wraps ErrSourceBusy; a data file that cannot be restored
+// (download failed, cache dir pinned) wraps ErrSourceDataUnavailable; a
+// database error loading the source or the owner wraps ErrSourceLookup. If
+// the owner is selfID (whose lock the caller holds and which is not
+// re-entrant) an error is returned right away.
 func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err error) {
 	if src, err = loadSource(srcID); err != nil {
 		return nil, nil, err
 	}
+	deadline := time.Now().Add(copySourceLockWait)
 	owner, external := dataOwner(src)
 	for attempt := 0; attempt < copySourceAttempts; attempt++ {
 		if owner == selfID {
 			return nil, nil, fmt.Errorf("node %s cannot use its own data file (source %s)", selfID, srcID)
 		}
-		if err = locker.NodeLockMgr.LockNode(owner); err != nil {
-			return nil, nil, fmt.Errorf("%w: cannot lock node %s that owns the data file of %s: %s", ErrSourceBusy, owner, srcID, err.Error())
+		if !tryLockUntil(owner, deadline) {
+			return nil, nil, fmt.Errorf("%w: node %s that owns the data file of %s is locked by another request (waited %s); retry later", ErrSourceBusy, owner, srcID, copySourceLockWait)
 		}
 		lockedOwner := owner
 		unlock = func() { locker.NodeLockMgr.UnlockNode(lockedOwner) }
@@ -106,7 +123,7 @@ func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err 
 					return src, unlock, nil
 				}
 				unlock()
-				return nil, nil, fmt.Errorf("loading node %s that owns the data file of %s: %s", owner, srcID, err.Error())
+				return nil, nil, fmt.Errorf("%w: loading node %s that owns the data file of %s: %s", ErrSourceLookup, owner, srcID, err.Error())
 			}
 		}
 		if err = ensureDataFile(ownerNode); err != nil {
@@ -118,15 +135,29 @@ func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err 
 	return nil, nil, fmt.Errorf("%w: the data file of %s moved to another node %d times while waiting", ErrSourceBusy, srcID, copySourceAttempts)
 }
 
+// tryLockUntil takes the lock of id with TryLockNode, polling every
+// copySourceLockPoll until deadline, and reports whether it got it.
+func tryLockUntil(id string, deadline time.Time) bool {
+	for {
+		if locker.NodeLockMgr.TryLockNode(id) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(copySourceLockPoll)
+	}
+}
+
 // loadSource loads node id; a missing node gives an error wrapping
-// ErrSourceNotFound.
+// ErrSourceNotFound, another error one wrapping ErrSourceLookup.
 func loadSource(id string) (*Node, error) {
 	n, err := Load(id)
 	if err != nil {
 		if db.IsNotFound(err) {
 			return nil, fmt.Errorf("%w: %s", ErrSourceNotFound, id)
 		}
-		return nil, fmt.Errorf("(node.Load) %s", err.Error())
+		return nil, fmt.Errorf("%w: (node.Load) %s", ErrSourceLookup, err.Error())
 	}
 	return n, nil
 }

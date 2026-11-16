@@ -139,3 +139,23 @@ func TestCopyDataDeleteRace(t *testing.T) {
 	}
 	t.Logf("outcomes: %v", outcomes)
 }
+
+// PUT copy_data or parent_node naming a node that does not exist answers 404
+// with an error, not an empty 200.
+func TestPutUnknownSourceNotFound(t *testing.T) {
+	id := createEmptyNode(t, user1Auth)
+	cleanupNode(t, user1Auth, id)
+	missing := "00000000-0000-4000-8000-00000000dead"
+	for _, fields := range []map[string]string{
+		{"copy_data": missing},
+		{"parent_node": missing, "parent_index": "record"},
+	} {
+		r := raceRequest("PUT", "/node/"+id, fields)
+		if assert.NoError(t, r.err, "%v", fields) {
+			assert.Equal(t, http.StatusNotFound, r.code, "%v", fields)
+			if assert.Len(t, r.errors, 1, "%v", fields) {
+				assert.Contains(t, r.errors[0], missing, "%v", fields)
+			}
+		}
+	}
+}

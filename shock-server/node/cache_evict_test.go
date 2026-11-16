@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -207,6 +208,52 @@ func TestCacheEvictionGuard(t *testing.T) {
 	assert.Less(t, time.Since(begin), time.Second, "the guard does not wait for the node lock")
 	locker.NodeLockMgr.UnlockNode("a1b2c3-evictable")
 	assert.Empty(t, conf.TransitMap)
+}
+
+// A cached copy whose only stored persistent location is of type Shock (any
+// spelling) is never evicted, by either reaper pass (both use the guard); with
+// a stored persistent S3 location as well it is.
+func TestEvictionIgnoresShockLocations(t *testing.T) {
+	useEvictionConf(t)
+	conf.LocationsMap["shockuc"] = &conf.LocationConfig{ID: "shockuc", Type: "Shock", Persistent: true}
+	conf.LocationsMap["shockcaps"] = &conf.LocationConfig{ID: "shockcaps", Type: "SHOCK", Persistent: true}
+	ms, _ := useMemStore(t, "a1b2c3d4-0000-4000-8000-0000000shock")
+	store = &guardStore{memStore: ms}
+	md5 := map[string]string{"md5": "d41d8cd98f00b204e9800998ecf8427e"}
+	for _, locs := range [][]string{{"shockuc"}, {"shocklc"}, {"shockcaps"}, {"shockuc", "shocklc"}} {
+		for _, withS3 := range []bool{false, true} {
+			id, stored := "a1b2c3-shock-"+strings.Join(locs, "-"), append([]string(nil), locs...)
+			if withS3 {
+				id += "-s3"
+				stored = append(stored, "s3")
+			}
+			n := &Node{Id: id, File: fileWith(md5, "")}
+			for _, l := range stored {
+				n.Locations = append(n.Locations, Location{ID: l, Stored: true})
+			}
+			ms.nodes[id] = n
+			withCachedCopy(t, id)
+
+			d, release := cacheEvictionGuard(id)
+			if withS3 {
+				assert.True(t, n.refetchable(), id)
+				if assert.Equal(t, cache.GuardEvict, d, id) {
+					release()
+				}
+			} else {
+				assert.False(t, n.refetchable(), id)
+				assert.Equal(t, cache.GuardDrop, d, id)
+				assert.Nil(t, release, id)
+			}
+			assert.True(t, lockFree(id), id)
+		}
+	}
+	assert.Empty(t, conf.TransitMap)
+	assert.False(t, evictionFetchable("Shock"))
+	assert.False(t, evictionFetchable("shock"))
+	assert.False(t, evictionFetchable("s3"), "FMOpen fetches only from type S3")
+	assert.True(t, evictionFetchable("S3"))
+	assert.True(t, evictionFetchable("Azure"))
 }
 
 func fileWith(checksum map[string]string, path string) file.File {

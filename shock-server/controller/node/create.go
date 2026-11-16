@@ -250,7 +250,8 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 
 // copySourceErrorStatus returns the HTTP status for an error of creating or
 // updating a copy or subset node from its source: 404 if the source is gone,
-// 503 if its data file cannot be restored or its owner cannot be locked, and
+// 503 if its data file cannot be restored or its owner cannot be locked, 500
+// if the source or its owner cannot be loaded (database error), and
 // otherwise def.
 func copySourceErrorStatus(err error, def int) int {
 	switch {
@@ -258,6 +259,8 @@ func copySourceErrorStatus(err error, def int) int {
 		return http.StatusNotFound
 	case errors.Is(err, node.ErrSourceDataUnavailable), errors.Is(err, node.ErrSourceBusy):
 		return http.StatusServiceUnavailable
+	case errors.Is(err, node.ErrSourceLookup):
+		return http.StatusInternalServerError
 	}
 	return def
 }
