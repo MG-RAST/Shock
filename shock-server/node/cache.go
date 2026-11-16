@@ -174,6 +174,8 @@ var (
 	ErrSourceDataUnavailable = errors.New("source data unavailable")
 	// ErrSourceNotFound: the copy_data or parent_node node does not exist (HTTP 404)
 	ErrSourceNotFound = errors.New("source node not found")
+	// ErrSourceLookup: the copy_data or parent_node node (or the owner of its data file) could not be loaded (HTTP 500)
+	ErrSourceLookup = errors.New("source node lookup failed")
 	// ErrSourceBusy: the node owning the source's data file could not be locked (HTTP 503)
 	ErrSourceBusy = errors.New("source node busy")
 	// ErrCopyOfSelf: the source's data file belongs to the node being written (HTTP 400)
@@ -200,6 +202,16 @@ func copyIDs(nodes Nodes) string {
 		ids = append(ids, n.Id)
 	}
 	return strings.Join(ids, ",")
+}
+
+// withFiles reports whether one of nodes has a file (only such a copy can take a data file over)
+func withFiles(nodes Nodes) bool {
+	for _, n := range nodes {
+		if n.HasFile() {
+			return true
+		}
+	}
+	return false
 }
 
 // copySourceAttempts is how often lockCopySource locks an owner and finds that the owner changed
@@ -251,7 +263,7 @@ func sourceLoadError(src string, err error) error {
 	if err == mgo.ErrNotFound {
 		return kindErrorf(ErrSourceNotFound, "copy not created: node %s not found", src)
 	}
-	return fmt.Errorf("(node.Load) %s", err.Error())
+	return kindErrorf(ErrSourceLookup, "(node.Load) %s", err.Error())
 }
 
 // lockCopySource locks the node that owns the data file of node srcID (srcID itself, or the node
@@ -305,7 +317,7 @@ func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err 
 		if err != nil {
 			if err != mgo.ErrNotFound {
 				unlock()
-				return nil, nil, fmt.Errorf("(node.Load) %s", err.Error())
+				return nil, nil, kindErrorf(ErrSourceLookup, "(node.Load) %s", err.Error())
 			}
 			// file.path points into the dir of a deleted node: usable only if the file is there
 			if _, serr := os.Stat(dataFile); serr != nil {
@@ -337,11 +349,15 @@ func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err 
 	return src, unlock, nil
 }
 
-// handOverDataFile moves the data file of node to the first copy node (whose file.path is cleared)
-// and points the other copies at it. The copy nodes stay locked until unlock is called (always
-// call it). If the moved file is a symlink into the node's cache dir that dir is pinned first
-// (pinned=true). On any error the move, the saves and the pin are undone where possible.
-func (node *Node) handOverDataFile(dataFile string, copies Nodes) (unlock func(), pinned bool, err error) {
+// handOverDataFile moves the data file of node to the first copy node that has a file (its
+// file.path is cleared) and points the other copies at it. The copies are locked first, then
+// reloaded: a copy that is gone or whose file.path no longer refers to node's data file is left
+// alone; only file.path of the reloaded copies is changed. If no remaining copy has a file nothing
+// is handed over (owner == nil). The copy nodes stay locked until unlock is called (always call it).
+// tryOnly (the reaper) returns errNodeBusy at once if a copy is locked. If the moved file is a
+// symlink into the node's cache dir that dir is pinned first (pinned=true). On any error the move,
+// the saves and the pin are undone where possible.
+func (node *Node) handOverDataFile(dataFile string, copies Nodes, tryOnly bool) (unlock func(), owner *Node, pinned bool, err error) {
 	var locked []string
 	unlock = func() {
 		for _, id := range locked {
@@ -349,14 +365,52 @@ func (node *Node) handOverDataFile(dataFile string, copies Nodes) (unlock func()
 		}
 	}
 	for _, c := range copies {
-		if err = lockNode(c.Id); err != nil {
+		if tryOnly {
+			if !tryLockNode(c.Id) {
+				logger.Infof("(Node->handOverDataFile) copy node %s of %s is locked, skipping %s this pass", c.Id, node.Id, node.Id)
+				err = errNodeBusy
+				return
+			}
+		} else if err = lockNode(c.Id); err != nil {
 			err = errors.New("This node has a data file linked to another node which could not be locked during data file copy: " + err.Error())
 			return
 		}
 		locked = append(locked, c.Id)
 	}
 
-	newDataFile := fmt.Sprintf("%s/%s.data", getPath(copies[0].Id), copies[0].Id)
+	// the copies as they are now, under their locks (a PUT may have changed them while we waited)
+	var current Nodes
+	for _, c := range copies {
+		r, lerr := loadNode(c.Id)
+		if lerr == mgo.ErrNotFound {
+			logger.Infof("(Node->handOverDataFile) copy node %s of %s was deleted, leaving it out", c.Id, node.Id)
+			continue
+		}
+		if lerr != nil {
+			err = fmt.Errorf("(Node->handOverDataFile) cannot reload copy node %s of %s: %s; nothing was changed", c.Id, node.Id, lerr.Error())
+			logger.Errorf("%s", err.Error())
+			return
+		}
+		if !strings.HasSuffix(r.File.Path, "/"+node.Id+".data") {
+			logger.Infof("(Node->handOverDataFile) copy node %s no longer refers to the data file of %s (file.path %q), leaving it out", c.Id, node.Id, r.File.Path)
+			continue
+		}
+		if owner == nil && r.HasFile() {
+			owner = r
+			continue
+		}
+		current = append(current, r)
+	}
+	if owner == nil {
+		if len(current) != 0 {
+			logger.Infof("(Node->handOverDataFile) none of the %d node(s) [%s] referring to the data file of %s has a file, no hand-over", len(current), copyIDs(current), node.Id)
+		}
+		return
+	}
+	// the new owner is saved first: until then no other copy points at its data file
+	current = append(Nodes{owner}, current...)
+
+	newDataFile := fmt.Sprintf("%s/%s.data", getPath(owner.Id), owner.Id)
 	// pin just before the move: nothing above can leave a pin behind
 	var newlyPinned bool
 	if pinned, newlyPinned, err = node.pinCacheFor(dataFile, newDataFile); err != nil {
@@ -395,7 +449,7 @@ func (node *Node) handOverDataFile(dataFile string, copies Nodes) (unlock func()
 		path string
 	}
 	var done []saved
-	for i, c := range copies {
+	for i, c := range current {
 		oldPath := c.File.Path
 		if i == 0 {
 			c.File.Path = ""

@@ -15,6 +15,7 @@ func TestCopyErrorStatus(t *testing.T) {
 		node.ErrSourceDataUnavailable: http.StatusServiceUnavailable,
 		node.ErrSourceBusy:            http.StatusServiceUnavailable,
 		node.ErrCopyOfSelf:            http.StatusBadRequest,
+		node.ErrSourceLookup:          http.StatusInternalServerError,
 		errors.New("other"):           http.StatusTeapot,
 		// CreateNodeUpload wraps the error of Update
 		fmt.Errorf("(node.Update) %w", node.ErrSourceBusy): http.StatusServiceUnavailable,

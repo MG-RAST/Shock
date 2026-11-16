@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -408,7 +409,7 @@ func TestDeleteReleasesNodeLock(t *testing.T) {
 			a := f.add(withFile(Node{Id: testUUID, Locations: []Location{{ID: "anls3_mgrast", Stored: true}}}))
 			mustWrite(t, getPath(testUUID)+"/"+testUUID+".bson", "bson")
 			if c != "delete succeeds" {
-				f.add(copyOf(copyUUID, testUUID)) // with the data file missing: Delete aborts, deleteFiles frees nothing
+				f.add(withFile(copyOf(copyUUID, testUUID))) // with the data file missing: Delete aborts, deleteFiles frees nothing
 			}
 			inQuery := make(chan bool, 1)
 			release := make(chan bool)
@@ -738,9 +739,10 @@ func TestCopyDataCrossEmptyNodes(t *testing.T) {
 	}
 }
 
-// review 5, finding 2: X is a fileless copy of A, A got a file. DELETE A holds A and waits for X to
-// hand A's file over; PUT X copy_data=A holds X and needs A. The PUT gives up (ErrSourceBusy) within
-// copySourceLockWait, then the Delete hands over to X; the two never run at the same time.
+// review 5, finding 2: X is a fileless copy of A, A got a file. DELETE A holds A and waits for X;
+// PUT X copy_data=A holds X and needs A. The PUT gives up (ErrSourceBusy) within copySourceLockWait,
+// then the Delete goes on; the two never run at the same time. Review 6 (B): a fileless copy never
+// takes a data file over, so A is deleted without hand-over and X is left as it is.
 func TestCopyOntoCopyWhileOwnerDeleteHandsOver(t *testing.T) {
 	root := tempPaths(t)
 	defer os.RemoveAll(root)
@@ -803,8 +805,13 @@ func TestCopyOntoCopyWhileOwnerDeleteHandsOver(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Delete stalled after X was released")
 	}
-	if got, ok := f.node(copyUUID); !ok || got.File.Path != "" || content(dataFile(copyUUID)) != "A bytes" {
-		t.Errorf("X after the hand-over: saved=%v file.path %q", ok, got.File.Path)
+	if got, ok := f.node(copyUUID); !ok || got.File.Path != dataFile(testUUID) || present(dataFile(copyUUID)) {
+		t.Errorf("X after the delete: present=%v file.path %q, data file present=%v", ok, got.File.Path, present(dataFile(copyUUID)))
+	}
+	for _, s := range f.saves {
+		if strings.HasPrefix(s, copyUUID+"=") {
+			t.Errorf("X saved: %v", f.saves)
+		}
 	}
 	if _, ok := f.node(testUUID); ok {
 		t.Error("A not deleted")

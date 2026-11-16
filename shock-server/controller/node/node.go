@@ -22,6 +22,8 @@ func copyErrorStatus(err error, def int) int {
 		return http.StatusServiceUnavailable
 	case errors.Is(err, node.ErrCopyOfSelf):
 		return http.StatusBadRequest
+	case errors.Is(err, node.ErrSourceLookup):
+		return http.StatusInternalServerError
 	}
 	return def
 }

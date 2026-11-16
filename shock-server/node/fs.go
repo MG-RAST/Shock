@@ -17,16 +17,24 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 )
 
+// ownDataFile is the node's own data file <data node dir>/<id>.data. A file written for the node goes
+// there, never to node.FilePath(): a copy of a node without a file has no file but a file.path into
+// the other node's dir, and writing there would replace that node's data.
+func (node *Node) ownDataFile() string {
+	return getPath(node.Id) + "/" + node.Id + ".data"
+}
+
 func (node *Node) SetFile(file file.FormFile) (err error) {
 	fileStat, err := os.Stat(file.Path)
 	if err != nil {
 		return
 	}
 
-	err = os.Rename(file.Path, node.FilePath())
+	err = os.Rename(file.Path, node.ownDataFile())
 	if err != nil {
 		return
 	}
+	node.File.Path = "" // the node owns its data file now
 	node.File.Name = file.Name
 	node.File.Size = fileStat.Size()
 	node.File.Checksum = file.Checksum
@@ -216,15 +224,17 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 	}
 
 	if action == "copy_file" {
-		err = os.Rename(tmpPath, node.FilePath())
+		err = os.Rename(tmpPath, node.ownDataFile())
 		if err != nil {
 			return
 		}
+		node.File.Path = ""
 	} else if action == "move_file" {
-		err = os.Rename(path, node.FilePath())
+		err = os.Rename(path, node.ownDataFile())
 		if err != nil {
 			return
 		}
+		node.File.Path = ""
 	} else {
 		node.File.Path = path
 	}
@@ -337,11 +347,12 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 	defer locker.NodeLockMgr.UnlockNode(id)
 
 	var node *Node
-	node, err = Load(id)
+	node, err = loadNode(id)
 	if err != nil {
 		return
 	}
 
+	node.File.Path = "" // outf is the node's own data file
 	if node.File.Name == "" {
 		node.File.Name = node.Id
 	}
@@ -367,7 +378,7 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 	if err != nil {
 		return
 	}
-	err = node.Save()
+	err = saveNode(node)
 	if err != nil {
 		return
 	}

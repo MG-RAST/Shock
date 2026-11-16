@@ -117,6 +117,7 @@ func newFakeDB(t *testing.T) *fakeDB {
 	lockNode = func(id string) error { return f.lockErr[id] }
 	unlockNode = func(id string) {}
 	tryLockNode = func(id string) bool { return f.lockErr[id] == nil }
+	f.fakeLoad() // the hand-over reloads the copies
 	return f
 }
 
@@ -251,8 +252,8 @@ func TestDeleteMissingDataFileRefused(t *testing.T) {
 			f := newFakeDB(t)
 			f.noOpen()
 			a := f.add(withFile(Node{Id: testUUID}))
-			f.add(copyOf(copyUUID, testUUID))
-			f.add(copyOf(copy2UUID, testUUID))
+			f.add(withFile(copyOf(copyUUID, testUUID)))
+			f.add(withFile(copyOf(copy2UUID, testUUID)))
 			mustWrite(t, getPath(testUUID)+"/"+testUUID+".bson", "bson")
 			if dangling { // the cache copy is gone, the data symlink still points at it
 				mustLink(t, cacheFile(testUUID), dataFile(testUUID))
@@ -371,8 +372,8 @@ func TestDeleteSaveFailureUndone(t *testing.T) {
 			os.RemoveAll(conf.PATH_CACHE)
 			f := newFakeDB(t)
 			a := f.add(Node{Id: testUUID})
-			f.add(copyOf(copyUUID, testUUID))
-			f.add(copyOf(copy2UUID, testUUID))
+			f.add(withFile(copyOf(copyUUID, testUUID)))
+			f.add(withFile(copyOf(copy2UUID, testUUID)))
 			s3Layout(t, testUUID, "x")
 			os.MkdirAll(getPath(copyUUID), 0755)
 			calls := 0
@@ -421,8 +422,8 @@ func TestDeleteSaveFailureMoveBackFails(t *testing.T) {
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
 	a := f.add(withFile(Node{Id: testUUID}))
-	f.add(copyOf(copyUUID, testUUID))
-	f.add(copyOf(copy2UUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
+	f.add(withFile(copyOf(copy2UUID, testUUID)))
 	s3Layout(t, testUUID, "x")
 	os.MkdirAll(getPath(copyUUID), 0755)
 	f.saveHook = func(n *Node) error {
@@ -473,8 +474,8 @@ func TestDeleteUndoRestoreFailsKeepsFile(t *testing.T) {
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
 	a := f.add(withFile(Node{Id: testUUID}))
-	f.add(copyOf(copyUUID, testUUID))
-	f.add(copyOf(copy2UUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
+	f.add(withFile(copyOf(copy2UUID, testUUID)))
 	s3Layout(t, testUUID, "x")
 	os.MkdirAll(getPath(copyUUID), 0755)
 	f.saveHook = func(n *Node) error {
@@ -516,7 +517,7 @@ func TestDeleteDBFailureAfterHandOver(t *testing.T) {
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
 	a := f.add(Node{Id: testUUID, Locations: []Location{{ID: "anls3_mgrast", Stored: true}}})
-	f.add(copyOf(copyUUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
 	s3Layout(t, testUUID, "c0 data")
 	os.MkdirAll(getPath(copyUUID), 0755)
 	f.delErr = errors.New("no reachable servers")
@@ -564,7 +565,7 @@ func TestDeleteUndoKeepsEarlierPin(t *testing.T) {
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
 	a := f.add(Node{Id: testUUID})
-	f.add(copyOf(copyUUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
 	s3Layout(t, testUUID, "x")
 	os.MkdirAll(getPath(copyUUID), 0755)
 	marker := filepath.Join(cacheDir(testUUID), testUUID+".pinned")
@@ -594,7 +595,7 @@ func TestDeleteCopyFallbackFailureCleansUp(t *testing.T) {
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
 	a := f.add(Node{Id: testUUID})
-	f.add(copyOf(copyUUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
 	os.MkdirAll(getPath(copyUUID), 0755)
 	// the "data file" is a directory: CopyFile creates the target, then the read fails
 	os.MkdirAll(dataFile(testUUID), 0755)
@@ -625,7 +626,7 @@ func TestExpireNodeFilesNoSelfDeadlock(t *testing.T) {
 	conf.LocationsMap = map[string]*conf.LocationConfig{"anls3_mgrast": {ID: "anls3_mgrast", Type: "S3", Persistent: true}}
 	f := newFakeDB(t)
 	a := f.add(Node{Id: testUUID, Locations: []Location{{ID: "anls3_mgrast", Stored: true}}})
-	f.add(copyOf(copyUUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
 	masterLayout(t, testUUID, "x")
 	os.MkdirAll(getPath(copyUUID), 0755)
 	type result struct {
@@ -656,8 +657,8 @@ func TestDeletePinAfterCopyLock(t *testing.T) {
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
 	a := f.add(Node{Id: testUUID})
-	f.add(copyOf(copyUUID, testUUID))
-	f.add(copyOf(copy2UUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
+	f.add(withFile(copyOf(copy2UUID, testUUID)))
 	s3Layout(t, testUUID, "x")
 	f.lockErr[copy2UUID] = errors.New("Timeout!! Waited 30 mins on lock")
 	_, err := a.Delete()
@@ -742,7 +743,7 @@ func TestDeleteFilesTakeoverMissingFile(t *testing.T) {
 	defer os.RemoveAll(root)
 	f := newFakeDB(t)
 	a := f.add(Node{Id: testUUID})
-	f.add(copyOf(copyUUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
 	masterLayout(t, testUUID, "x")
 	os.MkdirAll(getPath(copyUUID), 0755)
 	if err := a.deleteFiles(); err != nil {
@@ -760,7 +761,7 @@ func TestDeleteFilesTakeoverMissingFile(t *testing.T) {
 	f = newFakeDB(t)
 	f.noOpen()
 	a = f.add(withFile(Node{Id: testUUID}))
-	f.add(copyOf(copyUUID, testUUID))
+	f.add(withFile(copyOf(copyUUID, testUUID)))
 	os.MkdirAll(getPath(testUUID), 0755)
 	if err := a.deleteFiles(); err != nil {
 		t.Errorf("deleteFiles with a missing data file: %v", err)

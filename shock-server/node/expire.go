@@ -38,6 +38,12 @@ MainLoop:
 		query := nr.getQuery()
 		nodes.GetAll(query)
 
+		// garbage collection once per pass (not only after an expired node): remove old unlocked
+		// entries from the Lockers, value is hours old
+		locker.NodeLockMgr.RemoveOld(1)
+		locker.FileLockMgr.RemoveOld(6)
+		locker.IndexLockMgr.RemoveOld(6)
+
 		// loop thru all nodes
 		for _, n := range nodes {
 			logger.Debug(6, "Reaper->Checking for expired node: %s", n.Id)
@@ -45,7 +51,7 @@ MainLoop:
 			// delete expired nodes; a locked node (e.g. a restore for a copy) is skipped until the next pass
 			deleted, err := n.delete(true)
 			if err == errNodeBusy {
-				logger.Infof("(Reaper) node %s is locked, skipping it this pass", n.Id)
+				logger.Infof("(Reaper) node %s (or a copy node of it) is locked, skipping it this pass", n.Id)
 				continue
 			}
 			if err != nil {
@@ -61,7 +67,7 @@ MainLoop:
 			if conf.NODE_DATA_REMOVAL == true {
 				expired, err := n.ExpireNodeFiles()
 				if err == errNodeBusy {
-					logger.Infof("(Reaper) node %s is locked, skipping it this pass", n.Id)
+					logger.Infof("(Reaper) node %s (or a copy node of it) is locked, skipping it this pass", n.Id)
 					continue
 				}
 				if err != nil {
@@ -73,11 +79,6 @@ MainLoop:
 					continue
 				}
 			}
-
-			// garbage collection: remove old nodes from Lockers, value is hours old
-			locker.NodeLockMgr.RemoveOld(1)
-			locker.FileLockMgr.RemoveOld(6)
-			locker.IndexLockMgr.RemoveOld(6)
 
 			//  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 			// we do not start deletings files if we are not in cache mode

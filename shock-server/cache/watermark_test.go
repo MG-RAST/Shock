@@ -143,8 +143,8 @@ func TestEvictForSpaceGuards(t *testing.T) {
 	if lookups[locked] != 0 {
 		t.Error("locked node looked up")
 	}
-	// kept for a later pass: locked, in transit, referenced; forgotten: orphan, pinned, not refetchable
-	for id, want := range map[string]bool{locked: true, transit: true, referenced: true, orphan: false, pinned: false, notFetch: false, good: false} {
+	// kept for a later pass: locked, in transit, referenced, not refetchable; forgotten: orphan, pinned
+	for id, want := range map[string]bool{locked: true, transit: true, referenced: true, orphan: false, pinned: false, notFetch: true, good: false} {
 		if inMap(id) != want {
 			t.Errorf("%s in the CacheMap: %v, want %v", id, inMap(id), want)
 		}
@@ -152,11 +152,11 @@ func TestEvictForSpaceGuards(t *testing.T) {
 	// the next pass looks only at what is left in the CacheMap
 	lookups2 := countLookups()
 	EvictForSpace(85, 50) // 90% used now
-	if lookups2[transit] != 1 || lookups2[referenced] != 1 {
+	if lookups2[transit] != 1 || lookups2[referenced] != 1 || lookups2[notFetch] != 1 {
 		t.Errorf("second pass lookups %v", lookups2)
 	}
 	for id := range lookups2 {
-		if id != transit && id != referenced {
+		if id != transit && id != referenced && id != notFetch {
 			t.Errorf("second pass looked up %s", id)
 		}
 	}

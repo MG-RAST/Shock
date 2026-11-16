@@ -256,8 +256,8 @@ func TestRemoveNotRefetchableSkipped(t *testing.T) {
 			e.want(filepath.Join(e.cacheDir(idA), "idx", "record.idx"), true)
 			e.want(filepath.Join(e.dataDir(idA), idA+".data"), true)
 			e.want(filepath.Join(e.dataDir(idA), "idx", "record.idx"), true)
-			if inMap(idA) {
-				t.Error("entry still in CacheMap")
+			if !inMap(idA) {
+				t.Error("entry dropped from the CacheMap (it can become refetchable)")
 			}
 		})
 	}
@@ -284,9 +284,105 @@ func TestRefetchable(t *testing.T) {
 	}
 }
 
+// review 6, M1: eviction mirrors FMOpen's walk over the locations: an unknown location, a type FMOpen
+// does not handle or Daos (which "succeeds" without data) before the S3 location makes the copy
+// unevictable; the same location after the S3 one does not matter
+func TestRefetchableMirrorsFMOpen(t *testing.T) {
+	setup(t)
+	s3 := NodeLocation{"anls3_mgrast", true}
+	for _, c := range []struct {
+		locs []NodeLocation
+		want bool
+	}{
+		{[]NodeLocation{{"myhost", true}, s3}, false},       // unknown id first
+		{[]NodeLocation{{"myhost", false}, s3}, false},      // FMOpen walks stored=false entries too
+		{[]NodeLocation{{"anltsm", true}, s3}, false},       // type FMOpen does not handle
+		{[]NodeLocation{{"daos", true}, s3}, false},         // Daos stops FMOpen without data
+		{[]NodeLocation{s3, {"myhost", true}}, true},        // S3 first
+		{[]NodeLocation{s3, {"daos", true}}, true},          // S3 first
+		{[]NodeLocation{{"britain", true}, s3}, true},       // a failing Shock download goes on to S3
+		{[]NodeLocation{{"anls3_mgrast", false}, s3}, true}, // a failing S3 download goes on
+		{[]NodeLocation{{"anls3_mgrast", false}, {"myhost", true}}, false},
+	} {
+		if got := refetchable(NodeInfo{HasMD5: true, Locations: c.locs}); got != c.want {
+			t.Errorf("refetchable(%+v) = %v, want %v", c.locs, got, c.want)
+		}
+	}
+}
+
+// review 6, M1: an unknown location before S3: never evicted (cache_ttl or space); S3 first: evicted
+func TestUnknownLocationBeforeS3NeverEvicted(t *testing.T) {
+	for _, s3First := range []bool{false, true} {
+		locs := []string{"myhost", "anls3_mgrast"}
+		if s3First {
+			locs = []string{"anls3_mgrast", "myhost"}
+		}
+		t.Run(fmt.Sprintf("s3first=%v/ttl", s3First), func(t *testing.T) {
+			e := setup(t)
+			e.nodes[idA] = fakeNode{found: true, locations: locs}
+			e.s3Copy(idA)
+			old(idA)
+			if err := Remove(idA); err != nil {
+				t.Fatal(err)
+			}
+			e.want(filepath.Join(e.cacheDir(idA), idA+".data"), !s3First)
+			e.want(filepath.Join(e.dataDir(idA), idA+".data"), !s3First)
+		})
+		t.Run(fmt.Sprintf("s3first=%v/space", s3First), func(t *testing.T) {
+			e := setup(t)
+			e.nodes[idA] = fakeNode{found: true, locations: locs}
+			e.s3Copy(idA)
+			CacheMap[idA] = &Item{UUID: idA, Access: time.Now().Add(-5 * time.Hour)}
+			diskUsage = func(string) (int, error) { return 99, nil }
+			defer func() { diskUsage = DiskUsage }()
+			EvictForSpace(95, 90)
+			e.want(filepath.Join(e.cacheDir(idA), idA+".data"), !s3First)
+			e.want(filepath.Join(e.dataDir(idA), idA+".data"), !s3First)
+		})
+	}
+}
+
+// review 6, L2: a temporary reason (referenced by a copy, data file not a symlink) keeps the entry
+// in the CacheMap; once the reason is gone a later pass evicts the copy
+func TestRemoveTemporaryReasonsRetried(t *testing.T) {
+	t.Run("referenced", func(t *testing.T) {
+		e := setup(t)
+		e.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}, referenced: true}
+		e.s3Copy(idA)
+		old(idA)
+		if ok, reason, err := remove(idA, time.Hour); ok || reason != skipReferenced || err != nil || !inMap(idA) {
+			t.Fatalf("referenced: %v %q %v, in map %v", ok, reason, err, inMap(idA))
+		}
+		e.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}} // the copy was deleted
+		if ok, reason, err := remove(idA, time.Hour); !ok || err != nil {
+			t.Fatalf("after the reference is gone: %v %q %v", ok, reason, err)
+		}
+		e.want(e.cacheDir(idA), false)
+	})
+	t.Run("data file not a symlink", func(t *testing.T) {
+		e := setup(t)
+		e.nodes[idA] = fakeNode{found: true, locations: []string{"anls3_mgrast"}}
+		e.s3Copy(idA)
+		d := filepath.Join(e.dataDir(idA), idA+".data")
+		os.Remove(d)
+		e.write(d, "real")
+		old(idA)
+		if ok, reason, err := remove(idA, time.Hour); ok || reason != skipNotCached || err != nil || !inMap(idA) {
+			t.Fatalf("not a symlink: %v %q %v, in map %v", ok, reason, err, inMap(idA))
+		}
+		e.want(filepath.Join(e.cacheDir(idA), idA+".data"), true)
+		os.Remove(d)
+		e.link(filepath.Join(e.cacheDir(idA), idA+".data"), d)
+		if ok, reason, err := remove(idA, time.Hour); !ok || err != nil {
+			t.Fatalf("after the symlink is back: %v %q %v", ok, reason, err)
+		}
+		e.want(e.cacheDir(idA), false)
+	})
+}
+
 // 2026-11-16: the Shock location "britain" cannot serve data. A stored persistent location of
 // type Shock (any spelling) never makes a cache copy evictable, neither by cache_ttl nor for space;
-// an additional stored persistent S3 location does.
+// an additional stored persistent S3 location does, unless FMOpen does not handle the type before it.
 func TestShockLocationNeverEvicts(t *testing.T) {
 	for _, shock := range []string{"anlshock", "mgrast_shock"} { // Type "Shock", Type "shock"
 		for _, withS3 := range []bool{false, true} {
@@ -294,6 +390,8 @@ func TestShockLocationNeverEvicts(t *testing.T) {
 			if withS3 {
 				locs = append(locs, "anls3_mgrast")
 			}
+			// FMOpen's switch does not handle type "shock": in front of S3 it keeps the copy too
+			evict := withS3 && shock == "anlshock"
 			t.Run(fmt.Sprintf("%s/s3=%v/ttl", shock, withS3), func(t *testing.T) {
 				e := setup(t)
 				e.nodes[idA] = fakeNode{found: true, locations: locs}
@@ -302,8 +400,8 @@ func TestShockLocationNeverEvicts(t *testing.T) {
 				if err := Remove(idA); err != nil {
 					t.Fatal(err)
 				}
-				e.want(filepath.Join(e.cacheDir(idA), idA+".data"), !withS3)
-				e.want(filepath.Join(e.dataDir(idA), idA+".data"), !withS3)
+				e.want(filepath.Join(e.cacheDir(idA), idA+".data"), !evict)
+				e.want(filepath.Join(e.dataDir(idA), idA+".data"), !evict)
 			})
 			t.Run(fmt.Sprintf("%s/s3=%v/space", shock, withS3), func(t *testing.T) {
 				e := setup(t)
@@ -313,8 +411,8 @@ func TestShockLocationNeverEvicts(t *testing.T) {
 				diskUsage = func(string) (int, error) { return 99, nil }
 				defer func() { diskUsage = DiskUsage }()
 				EvictForSpace(95, 90)
-				e.want(filepath.Join(e.cacheDir(idA), idA+".data"), !withS3)
-				e.want(filepath.Join(e.dataDir(idA), idA+".data"), !withS3)
+				e.want(filepath.Join(e.cacheDir(idA), idA+".data"), !evict)
+				e.want(filepath.Join(e.dataDir(idA), idA+".data"), !evict)
 			})
 		}
 	}
@@ -376,8 +474,8 @@ func TestRemoveDataFileMissingKept(t *testing.T) {
 	e.want(filepath.Join(e.cacheDir(idA), "idx", "record.idx"), true)
 	e.want(filepath.Join(d, "idx", "record.idx"), true)
 	e.want(filepath.Join(d, idA+".bson"), true)
-	if inMap(idA) {
-		t.Error("entry still in CacheMap")
+	if !inMap(idA) {
+		t.Error("entry dropped from the CacheMap (a temporary reason)")
 	}
 
 	// no data node dir at all
@@ -389,8 +487,8 @@ func TestRemoveDataFileMissingKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	e2.want(filepath.Join(e2.cacheDir(idA), idA+".data"), true)
-	if inMap(idA) {
-		t.Error("entry still in CacheMap")
+	if !inMap(idA) {
+		t.Error("entry dropped from the CacheMap (a temporary reason)")
 	}
 }
 
@@ -412,8 +510,8 @@ func TestRemoveBsonSymlinkKept(t *testing.T) {
 	e.want(filepath.Join(c, idA+".data"), true)
 	e.want(filepath.Join(d, idA+".data"), true)
 	e.want(filepath.Join(d, "idx", "record.idx"), true)
-	if inMap(idA) {
-		t.Error("entry still in CacheMap")
+	if !inMap(idA) {
+		t.Error("entry dropped from the CacheMap (a temporary reason)")
 	}
 }
 

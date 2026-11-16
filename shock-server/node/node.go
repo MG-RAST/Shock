@@ -20,7 +20,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/file/index"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/user"
-	"gopkg.in/mgo.v2"
 	"gopkg.in/mgo.v2/bson"
 )
 
@@ -145,11 +144,8 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 	if copy_data_id, hasCopyData := params["copy_data"]; hasCopyData {
 		var copy_data_node *Node
 		copy_data_node, err = loadNode(copy_data_id)
-		if err == mgo.ErrNotFound {
-			err = sourceLoadError(copy_data_id, err)
-			return
-		}
 		if err != nil {
+			err = sourceLoadError(copy_data_id, err)
 			return
 		}
 
@@ -166,11 +162,8 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 	if parentNode_id, hasParentNode := params["parent_node"]; hasParentNode {
 		var parentNode *Node
 		parentNode, err = loadNode(parentNode_id)
-		if err == mgo.ErrNotFound {
-			err = sourceLoadError(parentNode_id, err)
-			return
-		}
 		if err != nil {
+			err = sourceLoadError(parentNode_id, err)
 			return
 		}
 
@@ -361,7 +354,8 @@ func (node *Node) deleteFiles() (err error) {
 			logger.Infof("(Node->DeleteFiles) %s does not exist, nothing to free", dataFilePath)
 			return nil
 		}
-		unlock, _, herr := node.handOverDataFile(dataFilePath, copiedNodes)
+		// only the reaper calls this: a locked copy makes it skip the node (errNodeBusy)
+		unlock, _, _, herr := node.handOverDataFile(dataFilePath, copiedNodes, true)
 		defer unlock()
 		if herr != nil {
 			err = herr
@@ -427,41 +421,49 @@ func (node *Node) delete(skipIfBusy bool) (deleted bool, err error) {
 	removeCache := node.ownsCacheDir(dataFilePath)
 	keepCacheDir := false
 	handOver := len(copiedNodes) != 0
+	if owner, external := dataOwner(node); handOver && (owner != node.Id || external) {
+		// the node's data is not its own data file: the copies refer to a file the node never had
+		logger.Infof("(Node->Delete) node %s reads its data from %s, not from %s; %d node(s) [%s] refer to %s, deleting without hand-over", node.Id, node.File.Path, dataFilePath, len(copiedNodes), copyIDs(copiedNodes), dataFilePath)
+		handOver = false
+	}
 	if handOver {
 		// the copies must not lose the data: a missing data file (or a dangling symlink) is not
-		// downloaded here; the node is not deleted while it has a file and copies use it
+		// downloaded here; the node is not deleted while it has a file and copies with a file use it
 		if _, serr := os.Stat(dataFilePath); serr != nil {
 			if !os.IsNotExist(serr) {
 				err = fmt.Errorf("(Node->Delete) cannot check the data file %s of node %s used by %d other node(s): %s; nothing was changed", dataFilePath, node.Id, len(copiedNodes), serr.Error())
 				logger.Errorf("%s", err.Error())
 				return
 			}
-			if node.HasFile() {
+			if node.HasFile() && withFiles(copiedNodes) {
 				err = kindErrorf(ErrDataFileMissing, "node %s not deleted: data file %s missing (evicted?), used by %d node(s) [%s]; read it once (GET ?download) and retry", node.Id, dataFilePath, len(copiedNodes), copyIDs(copiedNodes))
 				logger.Errorf("(Node->Delete) %s", err.Error())
 				return
 			}
-			logger.Infof("(Node->Delete) node %s has no file and no data file; %d node(s) [%s] refer to its data file path, deleting without hand-over", node.Id, len(copiedNodes), copyIDs(copiedNodes))
+			logger.Infof("(Node->Delete) node %s has no data file and no file or no copy with a file; %d node(s) [%s] refer to its data file path, deleting without hand-over", node.Id, len(copiedNodes), copyIDs(copiedNodes))
 			handOver = false
 		}
 	}
+	var newOwner *Node
 	if handOver {
-		// the first copy node takes the data file over (a symlink into this node's cache dir pins that dir)
-		unlock, pinned, herr := node.handOverDataFile(dataFilePath, copiedNodes)
+		// the first copy node with a file takes the data file over (a symlink into this node's cache
+		// dir pins that dir); the reaper skips the node if a copy is locked
+		unlock, o, pinned, herr := node.handOverDataFile(dataFilePath, copiedNodes, skipIfBusy)
 		defer unlock()
 		if herr != nil {
 			err = herr
 			return
 		}
+		newOwner = o
 		keepCacheDir = pinned
 	}
 
 	err = deleteNodes(bson.M{"id": node.Id})
 	if err != nil {
 		logger.Debug(2, "(Node->Delete) we failed to delete %s from Mongo database: %s", node.Id, err.Error())
-		if handOver {
+		if newOwner != nil {
 			// the copies own the data file now; a pinned cache dir is refused to downloads (FMOpen)
-			logger.Errorf("(Node->Delete) the data file of %s was handed over to %s but the node could not be deleted: %s", node.Id, copiedNodes[0].Id, err.Error())
+			logger.Errorf("(Node->Delete) the data file of %s was handed over to %s but the node could not be deleted: %s", node.Id, newOwner.Id, err.Error())
 		}
 		return
 	}
@@ -515,7 +517,10 @@ LocationsLoop:
 			counter++ // increment counter
 		}
 		if counter >= conf.MIN_REPLICA_COUNT {
-			err = n.deleteFiles() // delete all data files for node in PATH_DATA NOTE: this is different from PATH_CACHE
+			err = n.deleteFiles()   // delete all data files for node in PATH_DATA NOTE: this is different from PATH_CACHE
+			if err == errNodeBusy { // a copy node is locked: the reaper skips the node this pass
+				return
+			}
 			if err != nil {
 				logger.Errorf("(Reaper-->FileReaper) files for node %s could not be deleted (Err: %s) ", n.Id, err.Error())
 				continue
