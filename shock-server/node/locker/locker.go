@@ -96,21 +96,26 @@ func (n *NodeLock) lock() (err error) {
 		err = fmt.Errorf("Timeout!! Waited 30 mins on lock for node %s", n.Id)
 		return
 	}
-	n.IsLocked = true
-	n.Updated = time.Now()
+	// IsLocked and Updated are set by LockNode under the NodeLocker mutex
 	if lockDebug {
 		fmt.Printf("end NodeLock.lock gid=%d node=%s\n", getGID(), n.Id)
 	}
 	return
 }
 
+// unlock returns the ticket; it never blocks (it runs under the NodeLocker mutex). An unlock of a
+// lock that is not held is logged and ignored: it must not hand out a second ticket.
 func (n *NodeLock) unlock() {
 	if lockDebug {
 		fmt.Printf("start NodeLock.unlock gid=%d node=%s\n", getGID(), n.Id)
 	}
-	n.IsLocked = false
-	n.Updated = time.Now()
-	n.writeLock <- 1 // Release the ticket
+	select {
+	case n.writeLock <- 1: // Release the ticket
+		n.IsLocked = false
+		n.Updated = time.Now()
+	default:
+		logger.Errorf("(NodeLock.unlock) node %s is not locked, ignoring the unlock", n.Id)
+	}
 	if lockDebug {
 		fmt.Printf("end NodeLock.unlock gid=%d node=%s\n", getGID(), n.Id)
 	}
@@ -119,15 +124,35 @@ func (n *NodeLock) unlock() {
 func (l *NodeLocker) LockNode(id string) (err error) {
 	// look up or create the entry under the mutex (the map is written by Remove, TryLockNode, ...);
 	// wait on the entry itself outside of it
-	l.Lock()
-	n, ok := l.nodes[id]
-	if !ok {
-		n = NewNodeLock(id)
-		l.nodes[id] = n
+	for {
+		l.Lock()
+		n, ok := l.nodes[id]
+		if !ok {
+			n = NewNodeLock(id)
+			l.nodes[id] = n
+		}
+		l.Unlock()
+		if err = n.lock(); err != nil { // here is where we wait
+			return
+		}
+		// the entry may have been dropped (RemoveOld, Remove) while we waited: a ticket of an entry
+		// that is no longer in the map would not exclude a new locker, and UnlockNode would release
+		// the new entry. Keep the ticket only if n is (again) the entry of id.
+		l.Lock()
+		cur, ok := l.nodes[id]
+		if !ok {
+			l.nodes[id] = n
+			cur = n
+		}
+		if cur == n {
+			n.IsLocked = true
+			n.Updated = time.Now()
+			l.Unlock()
+			return
+		}
+		n.unlock()
+		l.Unlock()
 	}
-	l.Unlock()
-	err = n.lock() // here is where we wait
-	return
 }
 
 // TryLockNode locks the node if it is free and reports whether it did; it never waits
@@ -152,8 +177,8 @@ func (l *NodeLocker) TryLockNode(id string) bool {
 func (l *NodeLocker) UnlockNode(id string) {
 	l.Lock()
 	defer l.Unlock()
-	if _, ok := l.nodes[id]; ok {
-		l.nodes[id].unlock()
+	if n, ok := l.nodes[id]; ok {
+		n.unlock()
 	}
 }
 

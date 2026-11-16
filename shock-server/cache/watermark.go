@@ -101,10 +101,13 @@ func EvictForSpace(high int, low int) {
 		}
 		evicted++
 		bytes += sizes[id]
-		if pct, err = diskUsage(conf.PATH_CACHE); err != nil {
+		now, merr := diskUsage(conf.PATH_CACHE)
+		if merr != nil { // pct keeps the last measured usage for the summary
+			err = merr
 			logger.Errorf("(Cache-->EvictForSpace) cannot measure the usage of %s, stopping: %s", conf.PATH_CACHE, err.Error())
 			break
 		}
+		pct = now
 	}
 
 	var reasons []string

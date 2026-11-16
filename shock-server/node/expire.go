@@ -42,8 +42,12 @@ MainLoop:
 		for _, n := range nodes {
 			logger.Debug(6, "Reaper->Checking for expired node: %s", n.Id)
 
-			// delete expired nodes
-			deleted, err := n.Delete()
+			// delete expired nodes; a locked node (e.g. a restore for a copy) is skipped until the next pass
+			deleted, err := n.delete(true)
+			if err == errNodeBusy {
+				logger.Infof("(Reaper) node %s is locked, skipping it this pass", n.Id)
+				continue
+			}
 			if err != nil {
 				err_msg := "err:@node_ExpireNode: " + err.Error()
 				logger.Error(err_msg)
@@ -56,6 +60,10 @@ MainLoop:
 			// global conf NODE_DATA_REMOVAL has to be true to delete files in DATA PATH
 			if conf.NODE_DATA_REMOVAL == true {
 				expired, err := n.ExpireNodeFiles()
+				if err == errNodeBusy {
+					logger.Infof("(Reaper) node %s is locked, skipping it this pass", n.Id)
+					continue
+				}
 				if err != nil {
 					err_msg := "err:@nExpireNodeFiles: " + err.Error()
 					logger.Error(err_msg)

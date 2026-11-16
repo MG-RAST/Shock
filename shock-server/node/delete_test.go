@@ -39,7 +39,7 @@ type fakeDB struct {
 
 func newFakeDB(t *testing.T) *fakeDB {
 	f := &fakeDB{t: t, nodes: map[string]Node{}, lockErr: map[string]error{}}
-	saved := []interface{}{findNodes, deleteNodes, saveNode, openData, lockNode, unlockNode, loadNode}
+	saved := []interface{}{findNodes, deleteNodes, saveNode, openData, lockNode, unlockNode, loadNode, tryLockNode, copySourceLockWait}
 	t.Cleanup(func() {
 		findNodes = saved[0].(func(bson.M, *Nodes, string, map[string]int) (int, error))
 		deleteNodes = saved[1].(func(bson.M) error)
@@ -48,6 +48,8 @@ func newFakeDB(t *testing.T) *fakeDB {
 		lockNode = saved[4].(func(string) error)
 		unlockNode = saved[5].(func(string))
 		loadNode = saved[6].(func(string) (*Node, error))
+		tryLockNode = saved[7].(func(string) bool)
+		copySourceLockWait = saved[8].(time.Duration)
 	})
 	findNodes = func(q bson.M, results *Nodes, order string, options map[string]int) (int, error) {
 		if _, ok := q["file.virtual_parts"]; ok {
@@ -114,6 +116,7 @@ func newFakeDB(t *testing.T) *fakeDB {
 	}
 	lockNode = func(id string) error { return f.lockErr[id] }
 	unlockNode = func(id string) {}
+	tryLockNode = func(id string) bool { return f.lockErr[id] == nil }
 	return f
 }
 

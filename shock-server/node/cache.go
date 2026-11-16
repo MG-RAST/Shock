@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -137,6 +138,7 @@ var (
 	openData    = FMOpen
 	lockNode    = func(id string) error { return locker.NodeLockMgr.LockNode(id) }
 	unlockNode  = func(id string) { locker.NodeLockMgr.UnlockNode(id) }
+	tryLockNode = func(id string) bool { return locker.NodeLockMgr.TryLockNode(id) }
 )
 
 // findCopies returns the nodes whose file.path refers to the data file of node. The query scans the
@@ -203,6 +205,30 @@ func copyIDs(nodes Nodes) string {
 // copySourceAttempts is how often lockCopySource locks an owner and finds that the owner changed
 const copySourceAttempts = 3
 
+// copySourceLockWait is how long lockCopySource tries to lock an owner (every copySourceLockPoll)
+// before it gives up with ErrSourceBusy; variables for the tests
+var (
+	copySourceLockWait = 5 * time.Second
+	copySourceLockPoll = 50 * time.Millisecond
+)
+
+// tryLockOwner locks node id if it becomes free within copySourceLockWait. It never waits on the
+// lock itself: the caller holds the target node's lock (target -> owner), while Delete and
+// ExpireNodeFiles hold an owner and wait for its copies (owner -> copies); waiting here could close
+// that cycle and hang both for the 30 minute lock timeout.
+func tryLockOwner(id string) bool {
+	deadline := time.Now().Add(copySourceLockWait)
+	for {
+		if tryLockNode(id) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(copySourceLockPoll)
+	}
+}
+
 // ownedDataFile matches a file.path ".../<uuid>/<uuid>.data"; both uuids must be equal
 var ownedDataFile = regexp.MustCompile(`/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.data$`)
 
@@ -233,7 +259,8 @@ func sourceLoadError(src string, err error) error {
 // file. The owner's data file is restored through openData (FMOpen) if the owner has a file and its
 // data file is missing locally. It returns srcID as loaded under the lock and the unlock function;
 // the caller keeps the lock until the new node is saved. Lock order: selfID (held by the caller),
-// then the owner. On error nothing is locked.
+// then the owner, taken with a bounded try (tryLockOwner; busy -> ErrSourceBusy). On error nothing
+// is locked.
 func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err error) {
 	src, err = loadNode(srcID)
 	if err != nil {
@@ -244,8 +271,8 @@ func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err 
 		if owner == selfID {
 			return nil, nil, kindErrorf(ErrCopyOfSelf, "copy not created: the data file of node %s belongs to node %s itself", srcID, selfID)
 		}
-		if lerr := lockNode(owner); lerr != nil {
-			return nil, nil, kindErrorf(ErrSourceBusy, "copy not created: cannot lock node %s that owns the data file of %s: %s", owner, srcID, lerr.Error())
+		if !tryLockOwner(owner) {
+			return nil, nil, kindErrorf(ErrSourceBusy, "copy not created: node %s that owns the data file of %s stayed locked for %s; retry", owner, srcID, copySourceLockWait)
 		}
 		src, err = loadNode(srcID)
 		if err != nil {

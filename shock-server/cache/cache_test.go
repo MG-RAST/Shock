@@ -2,6 +2,7 @@ package cache
 
 import (
 	"errors"
+	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
@@ -269,7 +270,9 @@ func TestRefetchable(t *testing.T) {
 		want bool
 	}{
 		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"anls3_mgrast", true}}}, true},
-		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"anlshock", true}}}, true},
+		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"anlshock", true}}}, false},     // Shock type: never
+		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"mgrast_shock", true}}}, false}, // shock type: never
+		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"anlshock", true}, {"anls3_mgrast", true}}}, true},
 		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"britain", true}, {"anls3_mgrast", false}, {"anls3_mgrast", true}}}, true},
 		{NodeInfo{HasMD5: true, Locations: []NodeLocation{{"britain", true}, {"anls3_mgrast", false}}}, false},
 		{NodeInfo{HasMD5: false, Locations: []NodeLocation{{"anls3_mgrast", true}}}, false},
@@ -277,6 +280,42 @@ func TestRefetchable(t *testing.T) {
 	} {
 		if got := refetchable(c.info); got != c.want {
 			t.Errorf("refetchable(%+v) = %v, want %v", c.info, got, c.want)
+		}
+	}
+}
+
+// 2026-11-16: the Shock location "britain" cannot serve data. A stored persistent location of
+// type Shock (any spelling) never makes a cache copy evictable, neither by cache_ttl nor for space;
+// an additional stored persistent S3 location does.
+func TestShockLocationNeverEvicts(t *testing.T) {
+	for _, shock := range []string{"anlshock", "mgrast_shock"} { // Type "Shock", Type "shock"
+		for _, withS3 := range []bool{false, true} {
+			locs := []string{shock}
+			if withS3 {
+				locs = append(locs, "anls3_mgrast")
+			}
+			t.Run(fmt.Sprintf("%s/s3=%v/ttl", shock, withS3), func(t *testing.T) {
+				e := setup(t)
+				e.nodes[idA] = fakeNode{found: true, locations: locs}
+				e.s3Copy(idA)
+				old(idA)
+				if err := Remove(idA); err != nil {
+					t.Fatal(err)
+				}
+				e.want(filepath.Join(e.cacheDir(idA), idA+".data"), !withS3)
+				e.want(filepath.Join(e.dataDir(idA), idA+".data"), !withS3)
+			})
+			t.Run(fmt.Sprintf("%s/s3=%v/space", shock, withS3), func(t *testing.T) {
+				e := setup(t)
+				e.nodes[idA] = fakeNode{found: true, locations: locs}
+				e.s3Copy(idA)
+				CacheMap[idA] = &Item{UUID: idA, Access: time.Now().Add(-5 * time.Hour)}
+				diskUsage = func(string) (int, error) { return 99, nil }
+				defer func() { diskUsage = DiskUsage }()
+				EvictForSpace(95, 90)
+				e.want(filepath.Join(e.cacheDir(idA), idA+".data"), !withS3)
+				e.want(filepath.Join(e.dataDir(idA), idA+".data"), !withS3)
+			})
 		}
 	}
 }

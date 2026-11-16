@@ -385,18 +385,25 @@ func (node *Node) deleteFiles() (err error) {
 
 // ExpireNode -- delete the node from Mongo and Disk
 func (node *Node) Delete() (deleted bool, err error) {
+	return node.delete(false)
+}
+
+// errNodeBusy: the reaper found the node locked and skipped it
+var errNodeBusy = errors.New("node locked, skipped")
+
+// delete deletes the node; skipIfBusy (the reaper) returns errNodeBusy at once if the node is locked
+func (node *Node) delete(skipIfBusy bool) (deleted bool, err error) {
 	// lock node
-	err = locker.NodeLockMgr.LockNode(node.Id)
-	if err != nil {
+	if skipIfBusy {
+		if !locker.NodeLockMgr.TryLockNode(node.Id) {
+			return false, errNodeBusy
+		}
+	} else if err = locker.NodeLockMgr.LockNode(node.Id); err != nil {
 		return
 	}
-	// release the lock for its waiters; the entry of a deleted node is dropped after that
-	defer func() {
-		locker.NodeLockMgr.UnlockNode(node.Id)
-		if deleted {
-			locker.NodeLockMgr.Remove(node.Id)
-		}
-	}()
+	// release the lock for its waiters; the entry stays in the map (a waiter may hold it next) and is
+	// dropped by RemoveOld once unlocked and unused
+	defer locker.NodeLockMgr.UnlockNode(node.Id)
 
 	// check to make sure this node isn't referenced by a vnode
 	virtualNodes := Nodes{}
@@ -478,12 +485,12 @@ func (node *Node) Delete() (deleted bool, err error) {
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 // ExpireNodeFiles -- remove files in DATA_PATH if present on >= conf.MIN_REPLICA_COUNT external Locations
+// Only the reaper calls it: a locked node is skipped (errNodeBusy), not waited for.
 func (n *Node) ExpireNodeFiles() (deleted bool, err error) {
 
 	// lock node
-	err = locker.NodeLockMgr.LockNode(n.Id)
-	if err != nil {
-		return
+	if !locker.NodeLockMgr.TryLockNode(n.Id) {
+		return false, errNodeBusy
 	}
 	defer locker.NodeLockMgr.UnlockNode(n.Id)
 

@@ -1,10 +1,10 @@
 package node
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +23,7 @@ var testUser = &user.User{Uuid: "tester"}
 func (f *fakeDB) realLocks() {
 	lockNode = func(id string) error { return locker.NodeLockMgr.LockNode(id) }
 	unlockNode = func(id string) { locker.NodeLockMgr.UnlockNode(id) }
+	tryLockNode = func(id string) bool { return locker.NodeLockMgr.TryLockNode(id) }
 }
 
 // restoreS3 makes openData restore like an S3 import: real file in the cache, symlink in data
@@ -206,7 +207,7 @@ func TestCopySourceOwnerChanges(t *testing.T) {
 	f := newFakeDB(t)
 	f.noOpen()
 	var locked []string
-	lockNode = func(id string) error { locked = append(locked, id); return nil }
+	tryLockNode = func(id string) bool { locked = append(locked, id); return true }
 	unlockNode = func(id string) {}
 	masterLayout(t, testUUID, "x")
 	loads := 0
@@ -285,18 +286,27 @@ func TestSubsetRestoresEvictedParent(t *testing.T) {
 	f.add(a)
 	os.MkdirAll(getPath(testUUID)+"/idx", 0755)
 	f.restoreS3(testUUID, "parent")
+	restore := f.open
+	f.open = func(p string) (*os.File, error) { // a real record index: one record, offset 0, length 6
+		fh, err := restore(p)
+		rec := make([]byte, 16)
+		binary.LittleEndian.PutUint64(rec[8:], 6)
+		mustWrite(t, filepath.Join(cacheDir(testUUID), "idx", "record.idx"), string(rec))
+		return fh, err
+	}
 	sub := filepath.Join(root, "subset")
 	mustWrite(t, sub, "1\n")
 	files := file.FormFiles{"subset_indices": file.FormFile{Name: "subset", Path: sub}}
-	_, err := CreateNodeUpload(testUser, map[string]string{"parent_node": testUUID, "parent_index": "record"}, files)
+	os.MkdirAll(filepath.Join(conf.PATH_DATA, "temp"), 0755) // SetFileFromSubset writes its index there
+	s, err := CreateNodeUpload(testUser, map[string]string{"parent_node": testUUID, "parent_index": "record"}, files)
 	if len(f.opened) != 1 || f.opened[0] != dataFile(testUUID) {
 		t.Errorf("restores %v", f.opened)
 	}
-	// the subset index itself is beyond this test (no temp dir); the parent index was found
 	if err != nil {
-		if strings.Contains(err.Error(), "Could not stat index file") {
-			t.Errorf("parent index not restored before the check: %v", err)
-		}
+		t.Fatalf("subset of a restored parent: %v", err)
+	}
+	if saved, ok := f.node(s.Id); !ok || saved.Subset.Parent.Id != testUUID || saved.File.Path != dataFile(testUUID) || saved.File.Size != 6 {
+		t.Errorf("subset saved=%v parent %q file.path %q size %d", ok, saved.Subset.Parent.Id, saved.File.Path, saved.File.Size)
 	}
 	if !present(getPath(testUUID) + "/idx/record.idx") {
 		t.Error("index link not restored")
@@ -310,6 +320,7 @@ func TestSubsetRestoresEvictedParent(t *testing.T) {
 	os.Remove(getPath(testUUID) + "/idx/record.idx")
 	os.RemoveAll(cacheDir(testUUID))
 	f.open = nil
+	files = file.FormFiles{"subset_indices": file.FormFile{Name: "subset", Path: sub}} // the subset above consumed it
 	_, err = CreateNodeUpload(testUser, map[string]string{"parent_node": testUUID, "parent_index": "record"}, files)
 	if !errors.Is(err, ErrSourceDataUnavailable) {
 		t.Errorf("subset of an unrestorable parent: %v", err)
@@ -324,7 +335,7 @@ func TestCopySourceExternalAndMissingOwner(t *testing.T) {
 	f.fakeLoad()
 	f.noOpen()
 	var locked []string
-	lockNode = func(id string) error { locked = append(locked, id); return nil }
+	tryLockNode = func(id string) bool { locked = append(locked, id); return true }
 	ext := filepath.Join(root, "local", "reads.fq")
 	a := withFile(Node{Id: testUUID})
 	a.File.Path = ext // keep_file: missing or not, nothing is restored
@@ -576,4 +587,229 @@ func TestCopyDataDeleteRace(t *testing.T) {
 			}
 		}
 	})
+}
+
+// within runs fn and fails the test if it does not return within d
+func within(t *testing.T, d time.Duration, what string, fn func()) {
+	t.Helper()
+	done := make(chan bool)
+	go func() { fn(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("%s did not return within %s", what, d)
+	}
+}
+
+// review 5, finding 1: a waiter blocked during a successful Delete gets the lock afterwards; a
+// locker arriving after it must wait for it (Delete no longer drops the lock entry), and neither
+// unlock (nor a stray one) may block
+func TestDeleteStaleWaiterAndNewLocker(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	f := newFakeDB(t)
+	f.fakeLoad()
+	f.realLocks()
+	f.noOpen()
+	a := f.add(withFile(Node{Id: testUUID}))
+	masterLayout(t, testUUID, "A bytes")
+	inQuery := make(chan bool, 1)
+	release := make(chan bool)
+	var once, closed sync.Once
+	unblock := func() { closed.Do(func() { close(release) }) }
+	defer unblock()
+	f.findHook = func() { once.Do(func() { inQuery <- true; <-release }) }
+	deleted := make(chan error, 1)
+	go func() { _, err := a.Delete(); deleted <- err }()
+	await(t, inQuery, "the file.path query of Delete")
+	w := make(chan error, 1) // W: e.g. PUT /node/A, locks before it loads
+	go func() { w <- locker.NodeLockMgr.LockNode(testUUID) }()
+	time.Sleep(50 * time.Millisecond) // W waits on the entry Delete holds
+	unblock()
+	select {
+	case err := <-deleted:
+		if err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Delete stalled")
+	}
+	select {
+	case err := <-w:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("W did not get the lock within 1s")
+	}
+	y := make(chan error, 1) // Y: a locker arriving while W holds the lock
+	go func() { y <- locker.NodeLockMgr.LockNode(testUUID) }()
+	select {
+	case <-y:
+		t.Fatal("Y got the lock while W holds it")
+	case <-time.After(200 * time.Millisecond):
+	}
+	within(t, time.Second, "W's UnlockNode", func() { locker.NodeLockMgr.UnlockNode(testUUID) })
+	select {
+	case err := <-y:
+		if err != nil {
+			t.Fatalf("Y: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Y did not get the lock after W released it")
+	}
+	if locker.NodeLockMgr.TryLockNode(testUUID) {
+		t.Fatal("TryLockNode got the lock Y holds")
+	}
+	within(t, time.Second, "Y's UnlockNode", func() { locker.NodeLockMgr.UnlockNode(testUUID) })
+	within(t, time.Second, "a stray UnlockNode", func() { locker.NodeLockMgr.UnlockNode(testUUID) })
+	// the stray unlock handed out no second ticket
+	if !locker.NodeLockMgr.TryLockNode(testUUID) {
+		t.Fatal("lock not free")
+	}
+	if locker.NodeLockMgr.TryLockNode(testUUID) {
+		t.Fatal("a second TryLockNode got the lock: the stray unlock added a ticket")
+	}
+	within(t, time.Second, "UnlockNode", func() { locker.NodeLockMgr.UnlockNode(testUUID) })
+	within(t, time.Second, "LockNode of another node", func() {
+		if err := locker.NodeLockMgr.LockNode(otherUUID); err == nil {
+			locker.NodeLockMgr.UnlockNode(otherUUID)
+		}
+	})
+}
+
+// review 5, finding 2: PUT X copy_data=Y and PUT Y copy_data=X on two fileless nodes, each holding
+// its own node lock: both give up with ErrSourceBusy after copySourceLockWait instead of waiting
+// 30 minutes on each other
+func TestCopyDataCrossEmptyNodes(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	f := newFakeDB(t)
+	f.fakeLoad()
+	f.realLocks()
+	f.noOpen()
+	copySourceLockWait = time.Second
+	x := f.add(Node{Id: testUUID})
+	y := f.add(Node{Id: otherUUID})
+	for _, id := range []string{testUUID, otherUUID} { // as the PUT controller does
+		if err := locker.NodeLockMgr.LockNode(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	errs := make(chan error, 2)
+	start := time.Now()
+	go func() { errs <- x.Update(map[string]string{"copy_data": otherUUID}, file.FormFiles{}, true) }()
+	go func() { errs <- y.Update(map[string]string{"copy_data": testUUID}, file.FormFiles{}, true) }()
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-errs:
+			if !errors.Is(err, ErrSourceBusy) {
+				t.Errorf("cross copy: %v is not ErrSourceBusy", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("cross copy_data hangs")
+		}
+	}
+	if d := time.Since(start); d < copySourceLockWait {
+		t.Errorf("gave up after %s, before copySourceLockWait", d)
+	}
+	locker.NodeLockMgr.UnlockNode(testUUID)
+	locker.NodeLockMgr.UnlockNode(otherUUID)
+	for _, id := range []string{testUUID, otherUUID} {
+		if n, _ := f.node(id); n.File.Path != "" {
+			t.Errorf("%s saved with file.path %q", id, n.File.Path)
+		}
+		if !lockFree(id) {
+			t.Errorf("%s still locked", id)
+		}
+	}
+	// with only X held (no crossing PUT) the copy goes through
+	if err := locker.NodeLockMgr.LockNode(testUUID); err != nil {
+		t.Fatal(err)
+	}
+	within(t, 5*time.Second, "PUT X copy_data=Y", func() {
+		if err := x.Update(map[string]string{"copy_data": otherUUID}, file.FormFiles{}, true); err != nil {
+			t.Errorf("copy: %v", err)
+		}
+	})
+	locker.NodeLockMgr.UnlockNode(testUUID)
+	if n, _ := f.node(testUUID); n.File.Path != dataFile(otherUUID) {
+		t.Errorf("X file.path %q", n.File.Path)
+	}
+}
+
+// review 5, finding 2: X is a fileless copy of A, A got a file. DELETE A holds A and waits for X to
+// hand A's file over; PUT X copy_data=A holds X and needs A. The PUT gives up (ErrSourceBusy) within
+// copySourceLockWait, then the Delete hands over to X; the two never run at the same time.
+func TestCopyOntoCopyWhileOwnerDeleteHandsOver(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	f := newFakeDB(t)
+	f.fakeLoad()
+	f.realLocks()
+	f.noOpen()
+	copySourceLockWait = time.Second
+	n := withFile(Node{Id: testUUID})
+	n.Acl.SetOwner(testUser.Uuid)
+	a := f.add(n)
+	masterLayout(t, testUUID, "A bytes")
+	x := f.add(copyOf(copyUUID, testUUID)) // copied while A had no file: X has no file either
+	// the PUT controller of X holds X
+	if err := locker.NodeLockMgr.LockNode(copyUUID); err != nil {
+		t.Fatal(err)
+	}
+	putDone := false
+	var mu sync.Mutex
+	inQuery := make(chan bool, 1)
+	var once sync.Once
+	f.findHook = func() { once.Do(func() { inQuery <- true }) }
+	f.saveHook = func(s *Node) error {
+		if s.Id == copyUUID {
+			mu.Lock()
+			defer mu.Unlock()
+			if !putDone {
+				t.Error("Delete saved X while PUT X was running")
+			}
+		}
+		return nil
+	}
+	deleted := make(chan error, 1)
+	go func() { _, err := a.Delete(); deleted <- err }()
+	await(t, inQuery, "Delete holding A")
+	put := make(chan error, 1)
+	go func() { put <- x.Update(map[string]string{"copy_data": testUUID}, file.FormFiles{}, true) }()
+	select {
+	case err := <-put:
+		if !errors.Is(err, ErrSourceBusy) {
+			t.Fatalf("PUT X copy_data=A: %v is not ErrSourceBusy", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("PUT X copy_data=A hangs (X -> A against A -> X)")
+	}
+	select {
+	case err := <-deleted:
+		t.Fatalf("Delete finished while X was held: %v", err)
+	default:
+	}
+	mu.Lock()
+	putDone = true
+	mu.Unlock()
+	locker.NodeLockMgr.UnlockNode(copyUUID) // the PUT controller's deferred unlock
+	select {
+	case err := <-deleted:
+		if err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Delete stalled after X was released")
+	}
+	if got, ok := f.node(copyUUID); !ok || got.File.Path != "" || content(dataFile(copyUUID)) != "A bytes" {
+		t.Errorf("X after the hand-over: saved=%v file.path %q", ok, got.File.Path)
+	}
+	if _, ok := f.node(testUUID); ok {
+		t.Error("A not deleted")
+	}
+	if !lockFree(testUUID) || !lockFree(copyUUID) {
+		t.Error("lock still held")
+	}
 }

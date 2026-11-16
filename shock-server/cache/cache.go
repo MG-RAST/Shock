@@ -401,11 +401,23 @@ func LRU() (ids []string) {
 	return
 }
 
-// fetchableTypes are the location types FMOpen can download from (Daos is not implemented)
-var fetchableTypes = map[string]bool{"S3": true, "Azure": true, "Shock": true}
+// fetchableTypes are the location types a cache copy may be evicted for: FMOpen downloads from
+// them (its type names, exact). Shock is not one of them, whatever its Persistent flag: a Shock
+// location ("britain") was found unable to serve data (key rejected, objects missing). FMOpen still
+// tries every location on a read; this only decides eviction (cache_ttl and disk usage).
+var fetchableTypes = map[string]bool{"S3": true, "Azure": true}
+
+// evictionSource reports whether a location of type t counts as a source to restore an evicted
+// cache copy from; a Shock location never does, in any spelling ("Shock", "shock")
+func evictionSource(t string) bool {
+	if strings.EqualFold(t, "shock") {
+		return false
+	}
+	return fetchableTypes[t]
+}
 
 // refetchable reports whether FMOpen can restore the node after eviction: it has an md5 and a
-// location entry with stored=true whose config is Persistent and of a type FMOpen can fetch from
+// location entry with stored=true whose config is Persistent and of type S3 or Azure (see fetchableTypes)
 func refetchable(info NodeInfo) bool {
 	if !info.HasMD5 {
 		return false
@@ -414,7 +426,7 @@ func refetchable(info NodeInfo) bool {
 		if !l.Stored {
 			continue
 		}
-		if loc, ok := conf.LocationsMap[l.ID]; ok && loc != nil && loc.Persistent && fetchableTypes[loc.Type] {
+		if loc, ok := conf.LocationsMap[l.ID]; ok && loc != nil && loc.Persistent && evictionSource(loc.Type) {
 			return true
 		}
 	}
@@ -493,7 +505,7 @@ func remove(ID string, minAge time.Duration) (evicted bool, reason string, err e
 		return false, skipOrphan, nil
 	}
 	if !refetchable(info) {
-		logger.Infof("(Cache-->Remove) node %s cannot be fetched again (no stored persistent location or no md5), keeping its cache copy, dropping it from the CacheMap", ID)
+		logger.Infof("(Cache-->Remove) node %s cannot be fetched again (no stored persistent S3/Azure location or no md5), keeping its cache copy, dropping it from the CacheMap", ID)
 		Forget(ID)
 		return false, skipNotFetch, nil
 	}
