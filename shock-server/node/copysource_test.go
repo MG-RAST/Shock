@@ -623,10 +623,12 @@ func TestCrossCopyDataDoesNotHang(t *testing.T) {
 }
 
 // D14: X is a copy of O made while O had no file; O got an upload since.
-// DELETE O holds O and hands the data file over to X, which needs X's lock,
-// while PUT X copy_data=O holds X and needs O's lock. The PUT gives up after
+// DELETE O holds O and locks X, the only node using its data file, while PUT
+// X copy_data=O holds X and needs O's lock. The PUT gives up after
 // copySourceLockWait with ErrSourceBusy, the Delete waits for X meanwhile
-// (never both locks with one request each) and then completes the takeover.
+// (never both locks with one request each) and then deletes O. X has no file
+// of its own, so nothing is handed over to it: a later upload to X must not
+// land on bytes that other nodes use.
 func TestCopyOntoCopyWhileOwnerDeleted(t *testing.T) {
 	s := useDelStore(t, http.StatusOK, delContent)
 	noOpenData(t)
@@ -652,8 +654,9 @@ func TestCopyOntoCopyWhileOwnerDeleted(t *testing.T) {
 	mustOK(t, r.err)
 	assert.True(t, r.deleted)
 	assert.False(t, s.has(o))
-	assert.Equal(t, "", s.path(x), "copy node owns the data file now")
-	assert.Equal(t, delContent, readData(t, dataPath(x)))
+	assert.Equal(t, dataPath(o), s.path(x), "copy node without a file left as it was")
+	_, lerr := os.Lstat(dataPath(x))
+	assert.True(t, os.IsNotExist(lerr), "no data file handed over to a node without a file")
 	assert.True(t, lockFree(o) && lockFree(x))
 }
 

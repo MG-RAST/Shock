@@ -213,7 +213,7 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 
 	if copy_data_id, hasCopyData := params["copy_data"]; hasCopyData {
 		var copy_data_node *Node
-		copy_data_node, err = Load(copy_data_id)
+		copy_data_node, err = loadSource(copy_data_id)
 		if err != nil {
 			return
 		}
@@ -230,7 +230,7 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 
 	if parentNode_id, hasParentNode := params["parent_node"]; hasParentNode {
 		var parentNode *Node
-		parentNode, err = Load(parentNode_id)
+		parentNode, err = loadSource(parentNode_id)
 		if err != nil {
 			return
 		}
@@ -438,7 +438,7 @@ func (node *Node) deleteFiles() (err error) {
 		return
 	}
 	if len(copiedNodes) != 0 {
-		if _, err = node.handOverDataFile("DeleteFiles", dataFilePath, copiedNodes); err != nil {
+		if _, _, err = node.handOverDataFile("DeleteFiles", dataFilePath, copiedNodes); err != nil {
 			return
 		}
 	}
@@ -471,30 +471,71 @@ func (node *Node) dataReferences(fn string) (refs Nodes, err error) {
 	return refs, nil
 }
 
+// usesDataOf reports whether the file.path of n names the data file of node
+// id, with the rule of dataReferenceQuery.
+func usesDataOf(n *Node, id string) bool {
+	return n.Id != id && strings.HasSuffix(n.File.Path, "/"+id+".data")
+}
+
 // handOverDataFile moves the data file of node (dataFilePath) to the first of
-// copies and points the other copies at that file. All copy nodes are locked
-// first; if the data file is a symlink into the node's cache dir, that dir is
-// pinned just before the move, since the first copy node will depend on it.
+// copies that has a file of its own and points the other copies at that file.
+// All copy nodes are locked first and then loaded again: copies is the result
+// of a query made before, and a request may have changed or deleted a copy
+// node while this waited for its lock. Copy nodes that are gone, or whose
+// file.path no longer names the data file, are left alone; the others keep
+// every change made meanwhile, only their file.path is set. Copy nodes without
+// a file (copied while the node had none) are only pointed at the new file;
+// if no copy node has a file, nothing is handed over and newOwner is "".
+// If the data file is a symlink into the node's cache dir, that dir is
+// pinned just before the move, since the new owner will depend on it.
 // On error everything done so far is undone (saves reverted, then the file
 // moved back and a pin written here removed), so the caller can abort with
-// the node intact. If a revert fails, the file stays with copies[0] and the
-// pin stays too; the node's data file is then missing and FMOpen refuses to
-// download into the pinned cache dir. pinned reports whether the cache dir is
-// pinned for the copy node.
-func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes) (pinned bool, err error) {
+// the node intact. If a revert fails, the file stays with the new owner and
+// the pin stays too; the node's data file is then missing and FMOpen refuses
+// to download into the pinned cache dir. pinned reports whether the cache dir
+// is pinned for the new owner.
+func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes) (newOwner string, pinned bool, err error) {
 	for _, c := range copies {
 		if err = locker.NodeLockMgr.LockNode(c.Id); err != nil {
-			return false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s, which could not be locked: %s", fn, node.Id, c.Id, err.Error())
+			return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s, which could not be locked: %s", fn, node.Id, c.Id, err.Error())
 		}
 		defer locker.NodeLockMgr.UnlockNode(c.Id)
 	}
+	// reload under the locks; the new owner goes first, in query order
+	// (created_on) otherwise
+	var owner *Node
+	others := Nodes{}
+	for _, c := range copies {
+		cur, lerr := Load(c.Id)
+		if lerr != nil {
+			if db.IsNotFound(lerr) {
+				logger.Debug(2, "(Node->%s) node %s, which used the data file of %s, is gone", fn, c.Id, node.Id)
+				continue
+			}
+			return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s, which could not be loaded again: %s", fn, node.Id, c.Id, lerr.Error())
+		}
+		if !usesDataOf(cur, node.Id) {
+			logger.Debug(2, "(Node->%s) node %s no longer uses the data file of %s (file.path %q)", fn, c.Id, node.Id, cur.File.Path)
+			continue
+		}
+		if owner == nil && cur.HasFile() {
+			owner = cur
+			continue
+		}
+		others = append(others, cur)
+	}
+	if owner == nil {
+		logger.Infof("(Node->%s) data file of %s not handed over: none of the %d node(s) still using it has a file of its own", fn, node.Id, len(others))
+		return "", false, nil
+	}
+	copies = append(Nodes{owner}, others...)
 
 	// pin just before the move; a pin that was there already stays, and is
 	// never removed by the undo below (Pin reports it as not new)
 	pinnedHere := false
 	if cache.LinksInto(dataFilePath, node.Id) {
 		if pinnedHere, err = cache.Pin(node.Id); err != nil {
-			return false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", fn, node.Id, copies[0].Id, err.Error())
+			return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", fn, node.Id, copies[0].Id, err.Error())
 		}
 		pinned = true
 	}
@@ -513,7 +554,7 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 	} else if _, cerr := util.CopyFile(dataFilePath, newDataFilePath); cerr != nil {
 		os.Remove(newDataFilePath)
 		unpin()
-		return false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s and could neither be moved (%s) nor copied (%s) there", fn, node.Id, copies[0].Id, rerr.Error(), cerr.Error())
+		return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s and could neither be moved (%s) nor copied (%s) there", fn, node.Id, copies[0].Id, rerr.Error(), cerr.Error())
 	} else if pinned {
 		// the copy node got a regular file and does not depend on the cache dir
 		unpin()
@@ -562,14 +603,14 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 			if !restored {
 				// keep the file where it is now, and the pin with it
 				logger.Errorf("(Node->%s) leaving the data file of %s at %s (pinned: %v): the copy nodes could not all be restored", fn, node.Id, newDataFilePath, pinned)
-				return pinned, fmt.Errorf("(Node->%s) node %s not deleted: saving node %s after handing over the data file failed (%s) and the hand-over could not be fully undone; the data file stays at %s", fn, node.Id, copiedNode.Id, serr.Error(), newDataFilePath)
+				return owner.Id, pinned, fmt.Errorf("(Node->%s) node %s not deleted: saving node %s after handing over the data file failed (%s) and the hand-over could not be fully undone; the data file stays at %s", fn, node.Id, copiedNode.Id, serr.Error(), newDataFilePath)
 			}
 			undoMove()
-			return false, fmt.Errorf("(Node->%s) node %s left unchanged: saving node %s after handing over the data file failed, hand-over undone: %s", fn, node.Id, copiedNode.Id, serr.Error())
+			return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: saving node %s after handing over the data file failed, hand-over undone: %s", fn, node.Id, copiedNode.Id, serr.Error())
 		}
 		done = append(done, savedPath{copiedNode, orig})
 	}
-	return pinned, nil
+	return owner.Id, pinned, nil
 }
 
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
@@ -579,11 +620,12 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 // ExpireNode -- delete the node from Mongo and Disk
 //
 // Nodes whose file.path names the data file of node (copy and subset nodes)
-// take the data file over first. If node has a file and its data file is
-// missing (evicted from the cache, also a dangling link), nothing is changed
-// and an error wrapping ErrDataFileMissing is returned: Delete does not
-// download; reading the node once restores the file. The cache dir is removed
-// only if the node owned it (see ownsCacheDir).
+// take the data file over first (see handOverDataFile). If node has a file,
+// owns its data file (see dataOwner) and that file is missing (evicted from
+// the cache, also a dangling link), nothing is changed and an error wrapping
+// ErrDataFileMissing is returned: Delete does not download; reading the node
+// once restores the file. The cache dir is removed only if the node owned it
+// (see ownsCacheDir).
 //
 // The node lock is released when Delete returns. Its entry stays in the lock
 // manager (RemoveOld drops it later): a request waiting for it gets it and
@@ -619,11 +661,14 @@ func (node *Node) Delete() (deleted bool, err error) {
 	if err != nil {
 		return
 	}
-	pinned := false
+	newOwner, pinned := "", false
 	if len(copiedNodes) != 0 {
 		// the data file may have been evicted from the cache: keep the node,
-		// since the copy nodes would lose their data
-		if !dataFileExists(dataFilePath) && node.HasFile() {
+		// since the copy nodes would lose their data. Only if the node owns
+		// it: with a file.path of its own (a copy of another node, or a
+		// keep_file path) reading the node restores nothing there, and the
+		// node is deleted without a hand-over.
+		if owner, external := dataOwner(node); !dataFileExists(dataFilePath) && node.HasFile() && owner == node.Id && !external {
 			ids := make([]string, 0, len(copiedNodes))
 			for _, c := range copiedNodes {
 				ids = append(ids, c.Id)
@@ -638,7 +683,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 			return
 		}
 		if dataFileExists(dataFilePath) {
-			if pinned, err = node.handOverDataFile("Delete", dataFilePath, copiedNodes); err != nil {
+			if newOwner, pinned, err = node.handOverDataFile("Delete", dataFilePath, copiedNodes); err != nil {
 				return
 			}
 		}
@@ -650,7 +695,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 		if pinned {
 			// the copy node owns the data file now; the node stays without
 			// one, and FMOpen will not download into the pinned cache dir
-			logger.Errorf("(Node->Delete) node %s kept after its data file was handed over to node %s; its cache directory stays pinned", node.Id, copiedNodes[0].Id)
+			logger.Errorf("(Node->Delete) node %s kept after its data file was handed over to node %s; its cache directory stays pinned", node.Id, newOwner)
 		}
 		return
 	}

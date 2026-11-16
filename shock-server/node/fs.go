@@ -16,16 +16,26 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 )
 
+// ownDataPath returns the path of the data file in the node's own data dir.
+// The Set*File* functions write the data file there, never to FilePath(): a
+// node without a file may still carry the file.path of the node it was copied
+// from (a copy of a node without a file), and that file belongs to that node
+// and its copies. They clear file.path once the node's own file is written.
+func (node *Node) ownDataPath() string {
+	return getPath(node.Id) + "/" + node.Id + ".data"
+}
+
 func (node *Node) SetFile(file file.FormFile) (err error) {
 	fileStat, err := os.Stat(file.Path)
 	if err != nil {
 		return
 	}
 
-	err = os.Rename(file.Path, node.FilePath())
+	err = os.Rename(file.Path, node.ownDataPath())
 	if err != nil {
 		return
 	}
+	node.File.Path = ""
 	node.File.Name = file.Name
 	node.File.Size = fileStat.Size()
 	node.File.Checksum = file.Checksum
@@ -220,15 +230,17 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 	}
 
 	if action == "copy_file" {
-		err = os.Rename(tmpPath, node.FilePath())
+		err = os.Rename(tmpPath, node.ownDataPath())
 		if err != nil {
 			return
 		}
+		node.File.Path = ""
 	} else if action == "move_file" {
-		err = os.Rename(path, node.FilePath())
+		err = os.Rename(path, node.ownDataPath())
 		if err != nil {
 			return
 		}
+		node.File.Path = ""
 	} else {
 		node.File.Path = path
 	}
@@ -249,7 +261,7 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 		locker.FileLockMgr.Error(id, err)
 	}()
 
-	outf := fmt.Sprintf("%s/%s.data", getPath(id), id)
+	outf := fmt.Sprintf("%s/%s.data", getPath(id), id) // never file.path, see ownDataPath
 
 	var outh *os.File
 	outh, err = os.OpenFile(outf, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
@@ -354,6 +366,8 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 	if node.File.Name == "" {
 		node.File.Name = node.Id
 	}
+	// outf is the node's own data file (see ownDataPath)
+	node.File.Path = ""
 	node.File.Size = fileStat.Size()
 	hasher.SetChecksums(node.File.Checksum)
 	node.File.CreatedOn = fileStat.ModTime()

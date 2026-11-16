@@ -7,7 +7,6 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -129,9 +128,6 @@ func TestCopyDataDeleteRace(t *testing.T) {
 			assert.Equal(t, "1", nodesB4QueryCount(t, tag), "round %d", round)
 		case cp.code == http.StatusNotFound:
 			outcomes["source gone (404)"]++
-			assert.Equal(t, "0", nodesB4QueryCount(t, tag), "round %d: no copy node left", round)
-		case cp.code == http.StatusBadRequest && len(cp.errors) == 1 && strings.HasSuffix(cp.errors[0], "not found"):
-			outcomes["source gone before lookup (400)"]++
 			assert.Equal(t, "0", nodesB4QueryCount(t, tag), "round %d: no copy node left", round)
 		default:
 			t.Errorf("round %d: unexpected copy reply %d %v", round, cp.code, cp.errors)

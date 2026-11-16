@@ -418,8 +418,8 @@ When the filesystem holding the cache fills up to `cache_high_watermark` (defaul
 
 Requests that need the data file of a node whose cached copy was evicted:
 
-- `copy_data` and `parent_node` (POST and PUT) lock the node that owns the data file and download it again before the new node is saved. If it cannot be downloaded (no fetchable location, or the cache dir is pinned), the request fails with 503 and no node is created; a source node that is gone gives 404 (POST with an unknown id still answers 400 "not found").
-- `DELETE` of a node whose data file is used by copy nodes does not download anything. If the data file is missing (e.g. evicted), the delete is refused with 409 and the message names the nodes using it; read the node once (`GET /node/<id>?download`) to restore the file, then retry the delete.
+- `copy_data` and `parent_node` (POST and PUT) lock the node that owns the data file and download it again before the new node is saved. If it cannot be downloaded (no fetchable location, or the cache dir is pinned), the request fails with 503 and no node is created; a source node that is gone, also an unknown id, gives 404; a database error looking it up gives 500.
+- `DELETE` of a node whose data file is used by copy nodes does not download anything. If the data file is missing (e.g. evicted), the delete is refused with 409 and the message names the nodes using it; read the node once (`GET /node/<id>?download`) to restore the file, then retry the delete. This applies only to a node that owns its data file (no `file.path` of its own); otherwise it is deleted. The data file goes to the oldest copy node that has a file; copy nodes without one (copied while the node had none) only get pointed at it, and if none has a file, nothing is handed over.
 
 Upgrade note: deploy the new binary before adding `cache_high_watermark`/`cache_low_watermark` to the configuration; also make sure `cache_ttl` is valid (or unset, for the 24H default) where `cache_path` is set, as the new binary refuses to start otherwise.
 

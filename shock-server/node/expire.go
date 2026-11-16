@@ -39,18 +39,23 @@ func evictionFetchable(t string) bool {
 }
 
 // refetchable reports whether the data file of n can be downloaded again
-// for sure, so that its cached copy may be evicted: n has a location entry
-// with stored=true whose configuration is Persistent and of type S3 or Azure
-// (evictionFetchable), and an md5 to verify the download with.
+// for sure, so that its cached copy may be evicted: n has an md5 to verify
+// the download with, and FMOpen, walking n.Locations in their order, reaches a
+// location entry with stored=true whose configuration is Persistent and of
+// type S3 or Azure (evictionFetchable). FMOpen tries every location in turn
+// (stored or not) and goes on after a failed or unsupported one, but gives up
+// at the first location ID missing from the configuration; such a location
+// (or one without a configuration) before that entry makes n not refetchable.
 func (n *Node) refetchable() bool {
 	if n.File.Checksum["md5"] == "" {
 		return false
 	}
 	for _, loc := range n.Locations {
-		if !loc.Stored {
-			continue
+		lc, ok := conf.LocationsMap[loc.ID]
+		if !ok || lc == nil {
+			return false
 		}
-		if lc, ok := conf.LocationsMap[loc.ID]; ok && lc.Persistent && evictionFetchable(lc.Type) {
+		if loc.Stored && lc.Persistent && evictionFetchable(lc.Type) {
 			return true
 		}
 	}
@@ -81,8 +86,11 @@ func dataReferenceQuery(id string) db.M {
 //
 // While the eviction runs the node lock is held and the node is marked in
 // transit, so FMOpen waits instead of downloading into the directory being
-// pruned. A node that is not evictable for a lasting reason is dropped from the
-// cache map (GuardDrop); a busy node or a database error gives GuardSkip.
+// pruned. Only an orphan or a pinned cache dir drops the entry from the cache
+// map (GuardDrop; a dropped entry is not added again until the next download).
+// Any other reason may pass (a busy node, a database error, a copy node
+// deleted later, a location stored later, a data file not linked yet) and
+// gives GuardSkip, so the entry is checked again on the next pass.
 func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 	if !locker.NodeLockMgr.TryLockNode(id) {
 		return cache.GuardSkip, nil
@@ -122,10 +130,10 @@ func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 		return decide(cache.GuardDrop, "cache dir pinned")
 	}
 	if !cache.IsCachedCopy(id) {
-		return decide(cache.GuardDrop, "data file missing or not a link into the cache dir")
+		return decide(cache.GuardSkip, "data file missing or not a link into the cache dir")
 	}
 	if !n.refetchable() {
-		return decide(cache.GuardDrop, "no stored persistent S3 or Azure location or no md5")
+		return decide(cache.GuardSkip, "no md5, or no stored persistent S3 or Azure location that FMOpen reaches")
 	}
 	refs := Nodes{}
 	if _, err = dbFind(dataReferenceQuery(id), &refs, "", nil); err != nil {
@@ -133,7 +141,7 @@ func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 		return decide(cache.GuardSkip, "reference lookup failed")
 	}
 	if len(refs) != 0 {
-		return decide(cache.GuardDrop, fmt.Sprintf("data file referenced by node %s", refs[0].Id))
+		return decide(cache.GuardSkip, fmt.Sprintf("data file referenced by node %s", refs[0].Id))
 	}
 	return decide(cache.GuardEvict, "")
 }
@@ -150,47 +158,51 @@ func (nr *NodeReaper) Handle() {
 
 		// sleep
 		time.Sleep(waitDuration)
-		// query to get expired nodes
-		nodes := Nodes{}
-		query := nr.getQuery()
-		nodes.GetAll(query)
+		nr.pass()
+	}
+}
 
-		// loop thru all nodes
-		for _, n := range nodes {
-			logger.Debug(6, "Reaper->Checking for expired node: %s", n.Id)
+// pass deletes the expired nodes (or their data files) and then collects the
+// old entries of the lock managers, also when no node expired.
+func (nr *NodeReaper) pass() {
+	// query to get expired nodes
+	nodes := Nodes{}
+	query := nr.getQuery()
+	nodes.GetAll(query)
 
-			// delete expired nodes
-			deleted, err := n.Delete()
+	// loop thru all nodes
+	for _, n := range nodes {
+		logger.Debug(6, "Reaper->Checking for expired node: %s", n.Id)
+
+		// delete expired nodes
+		deleted, err := n.Delete()
+		if err != nil {
+			err_msg := "err:@node_ExpireNode: " + err.Error()
+			logger.Error(err_msg)
+		}
+		if deleted == true {
+			// node is gone
+			continue
+		}
+
+		// global conf NODE_DATA_REMOVAL has to be true to delete files in DATA PATH
+		if conf.NODE_DATA_REMOVAL == true {
+			expired, err := n.ExpireNodeFiles()
 			if err != nil {
-				err_msg := "err:@node_ExpireNode: " + err.Error()
+				err_msg := "err:@nExpireNodeFiles: " + err.Error()
 				logger.Error(err_msg)
 			}
-			if deleted == true {
+			if expired == true {
 				// node is gone
 				continue
 			}
-
-			// global conf NODE_DATA_REMOVAL has to be true to delete files in DATA PATH
-			if conf.NODE_DATA_REMOVAL == true {
-				expired, err := n.ExpireNodeFiles()
-				if err != nil {
-					err_msg := "err:@nExpireNodeFiles: " + err.Error()
-					logger.Error(err_msg)
-				}
-				if expired == true {
-					// node is gone
-					continue
-				}
-			}
-
-			// garbage collection: remove old nodes from Lockers, value is hours old
-			locker.NodeLockMgr.RemoveOld(1)
-			locker.FileLockMgr.RemoveOld(6)
-			locker.IndexLockMgr.RemoveOld(6)
-
 		}
-
 	}
+
+	// garbage collection: remove old nodes from Lockers, value is hours old
+	locker.NodeLockMgr.RemoveOld(1)
+	locker.FileLockMgr.RemoveOld(6)
+	locker.IndexLockMgr.RemoveOld(6)
 }
 
 func (nr *NodeReaper) getQuery() (query db.M) {

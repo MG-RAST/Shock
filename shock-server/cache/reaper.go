@@ -38,10 +38,11 @@ const SpaceMinAge = time.Hour
 type Decision int
 
 const (
-	// GuardSkip keeps the entry for the next pass (node busy, transient error).
+	// GuardSkip keeps the entry for the next pass (node busy, transient error,
+	// or not evictable for now).
 	GuardSkip Decision = iota
 	// GuardDrop removes the entry from the CacheMap and deletes nothing: the node
-	// is gone (orphan), its copy is not evictable or not a cached copy.
+	// is gone (orphan) or its cache dir is pinned.
 	GuardDrop
 	// GuardEvict evicts the copy (cache.Evict); the node is reserved.
 	GuardEvict
@@ -158,7 +159,7 @@ func (cr *CacheCleanup) cleanExpiredCache() {
 		d, release := EvictionGuard(uuid)
 		switch d {
 		case GuardDrop:
-			logger.Debug(2, "(CacheReaper) dropping %s from the cache map (orphan or not evictable)", uuid)
+			logger.Debug(2, "(CacheReaper) dropping %s from the cache map (orphan or pinned)", uuid)
 			Forget(uuid)
 		case GuardEvict:
 			// a read may have touched the entry while the guard checked the node
@@ -172,7 +173,7 @@ func (cr *CacheCleanup) cleanExpiredCache() {
 			}
 			release()
 		default:
-			logger.Debug(2, "(CacheReaper) keeping expired item %s for now (node busy)", uuid)
+			logger.Debug(2, "(CacheReaper) keeping expired item %s for now (node busy or not evictable now)", uuid)
 		}
 	}
 
@@ -251,12 +252,12 @@ func (cr *CacheCleanup) evictForSpace() {
 		d, release := EvictionGuard(c.uuid)
 		switch d {
 		case GuardDrop:
-			skips["not evictable"]++
+			skips["orphan or pinned"]++
 			Forget(c.uuid)
 			continue
 		case GuardEvict:
 		default:
-			skips["busy"]++
+			skips["busy or not evictable now"]++
 			continue
 		}
 		// a read may have touched the entry while the guard checked the node
@@ -278,10 +279,14 @@ func (cr *CacheCleanup) evictForSpace() {
 		}
 		evicted++
 		freed += size
-		if pct, err = diskUsage(conf.PATH_CACHE); err != nil {
+		// pct keeps the last good measurement for the summary below
+		cur, merr := diskUsage(conf.PATH_CACHE)
+		if merr != nil {
+			err = merr
 			logger.Errorf("(CacheReaper) cannot measure the usage of %s: %s", conf.PATH_CACHE, err.Error())
 			break
 		}
+		pct = cur
 	}
 	logger.Infof("(CacheReaper) cache filesystem at %d%% (high watermark %d%%): evicted %d cached copies (%d bytes), usage now %d%%, skipped %s", before, cr.high, evicted, freed, pct, formatSkips(skips))
 	if err == nil && pct >= cr.low {

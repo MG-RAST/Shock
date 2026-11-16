@@ -171,19 +171,29 @@ func TestCacheEvictionGuard(t *testing.T) {
 		}
 	}
 
+	// lasting: dropped from the cache map
+	for id, why := range map[string]string{
+		"a1b2c3-pinned": "cache dir pinned",
+		"a1b2c3-orphan": "orphans are never evicted, only dropped",
+	} {
+		d, release := cacheEvictionGuard(id)
+		assert.Equal(t, cache.GuardDrop, d, why)
+		assert.Nil(t, release, why)
+		assert.True(t, lockFree(id), why)
+	}
+	// not evictable now, may change (a location stored, the copy node deleted,
+	// the data file linked later): kept for the next pass
 	for id, why := range map[string]string{
 		"a1b2c3-notstored": "location not stored",
 		"a1b2c3-volatile":  "location not persistent",
 		"a1b2c3-tsm":       "no location type FMOpen fetches from",
 		"a1b2c3-nomd5":     "no md5 to verify a download",
-		"a1b2c3-pinned":    "cache dir pinned",
 		"a1b2c3-realfile":  "data file is not a cached copy",
 		"a1b2c3-nodata":    "data file missing",
 		"a1b2c3-copied":    "data file referenced by a copy node",
-		"a1b2c3-orphan":    "orphans are never evicted, only dropped",
 	} {
 		d, release := cacheEvictionGuard(id)
-		assert.Equal(t, cache.GuardDrop, d, why)
+		assert.Equal(t, cache.GuardSkip, d, why)
 		assert.Nil(t, release, why)
 		assert.True(t, lockFree(id), why)
 	}
@@ -242,7 +252,7 @@ func TestEvictionIgnoresShockLocations(t *testing.T) {
 				}
 			} else {
 				assert.False(t, n.refetchable(), id)
-				assert.Equal(t, cache.GuardDrop, d, id)
+				assert.Equal(t, cache.GuardSkip, d, id)
 				assert.Nil(t, release, id)
 			}
 			assert.True(t, lockFree(id), id)
@@ -254,6 +264,42 @@ func TestEvictionIgnoresShockLocations(t *testing.T) {
 	assert.False(t, evictionFetchable("s3"), "FMOpen fetches only from type S3")
 	assert.True(t, evictionFetchable("S3"))
 	assert.True(t, evictionFetchable("Azure"))
+}
+
+// FMOpen gives up at the first location ID missing from the configuration:
+// such a location before the S3 one makes a copy not evictable (kept for a
+// later pass); after it, the S3 location is reached first.
+func TestEvictionStopsAtUnknownLocation(t *testing.T) {
+	useEvictionConf(t)
+	ms, _ := useMemStore(t, "a1b2c3d4-0000-4000-8000-00000unknown")
+	store = &guardStore{memStore: ms}
+	md5 := map[string]string{"md5": "d41d8cd98f00b204e9800998ecf8427e"}
+	for id, locs := range map[string][]string{
+		"a1b2c3-unknownfirst": {"old-archive", "s3"},
+		"a1b2c3-s3first":      {"s3", "old-archive"},
+	} {
+		n := &Node{Id: id, File: fileWith(md5, "")}
+		for _, l := range locs {
+			n.Locations = append(n.Locations, Location{ID: l, Stored: true})
+		}
+		ms.nodes[id] = n
+		withCachedCopy(t, id)
+	}
+
+	n := ms.nodes["a1b2c3-unknownfirst"]
+	assert.False(t, n.refetchable())
+	d, release := cacheEvictionGuard(n.Id)
+	assert.Equal(t, cache.GuardSkip, d)
+	assert.Nil(t, release)
+
+	n = ms.nodes["a1b2c3-s3first"]
+	assert.True(t, n.refetchable())
+	d, release = cacheEvictionGuard(n.Id)
+	if assert.Equal(t, cache.GuardEvict, d) {
+		release()
+	}
+	assert.True(t, lockFree("a1b2c3-unknownfirst") && lockFree("a1b2c3-s3first"))
+	assert.Empty(t, conf.TransitMap)
 }
 
 func fileWith(checksum map[string]string, path string) file.File {
