@@ -1,6 +1,8 @@
 package node
 
 import (
+	"crypto/md5"
+	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
@@ -136,3 +138,37 @@ func TestPathImportThroughUpdate(t *testing.T) {
 		t.Errorf("outside path: err %v, saved %v", err, f.savedAs(copyUUID))
 	}
 }
+
+// move_file renames the source into the node's own data file (it used to panic: the device check opened a temp
+// path that never exists and dereferenced the nil result)
+func TestPathImportMoveFile(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	saved := conf.PATH_LOCAL
+	defer func() { conf.PATH_LOCAL = saved }()
+	conf.PATH_LOCAL = filepath.Join(root, "local")
+	src := filepath.Join(conf.PATH_LOCAL, "m.txt")
+	mustWrite(t, src, "move me")
+	f := newFakeDB(t)
+	f.noOpen()
+	n := f.add(Node{Id: testUUID, Indexes: Indexes{}, File: file.File{Checksum: map[string]string{}}})
+	if err := os.MkdirAll(getPath(testUUID), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Update(map[string]string{"path": src, "action": "move_file"}, file.FormFiles{}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(src); !os.IsNotExist(err) {
+		t.Errorf("source still there: %v", err)
+	}
+	if got := content(dataFile(testUUID)); got != "move me" {
+		t.Errorf("data file %q", got)
+	}
+	got, _ := f.node(testUUID)
+	if got.File.Path != "" || got.File.Name != "m.txt" || got.File.Size != 7 ||
+		got.File.Checksum["md5"] != md5hex("move me") {
+		t.Errorf("saved file %+v", got.File)
+	}
+}
+
+func md5hex(s string) string { return fmt.Sprintf("%x", md5.Sum([]byte(s))) }
