@@ -220,7 +220,7 @@ const copySourceAttempts = 3
 // copySourceLockWait is how long lockCopySource tries to lock an owner (every copySourceLockPoll)
 // before it gives up with ErrSourceBusy; variables for the tests
 var (
-	copySourceLockWait = 5 * time.Second
+	copySourceLockWait = 60 * time.Second
 	copySourceLockPoll = 50 * time.Millisecond
 )
 
