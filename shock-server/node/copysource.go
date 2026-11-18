@@ -46,7 +46,7 @@ const copySourceAttempts = 3
 // Delete of the owner holds the owner's lock while it locks the copy nodes.
 // Replaced in tests.
 var (
-	copySourceLockWait = 5 * time.Second
+	copySourceLockWait = 60 * time.Second
 	copySourceLockPoll = 20 * time.Millisecond
 )
 

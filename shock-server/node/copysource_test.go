@@ -578,10 +578,11 @@ func TestDeleteWaiterAndNewLocker(t *testing.T) {
 
 // D13: PUT B copy_data=C and PUT C copy_data=B on two empty nodes at once.
 // Each holds its own lock and cannot get the other's: instead of waiting for
-// each other, they give up after copySourceLockWait (the production value)
+// each other, they give up after copySourceLockWait (5 s here; 60 s in production)
 // with ErrSourceBusy (HTTP 503). The one giving up first releases its node,
 // so the other may still get it in time and succeed; never both.
 func TestCrossCopyDataDoesNotHang(t *testing.T) {
+	shortLockWait(t, 5*time.Second)
 	s := useDelStore(t, http.StatusOK, delContent)
 	noOpenData(t)
 	b, c := "c0f1e2-cross-b", "c0f1e2-cross-c"
