@@ -241,21 +241,17 @@ func tryLockOwner(id string) bool {
 	}
 }
 
-// ownedDataFile matches a file.path ".../<uuid>/<uuid>.data"; both uuids must be equal
-var ownedDataFile = regexp.MustCompile(`/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.data$`)
-
 // dataOwner returns the id of the node whose data dir holds the data file of n: n itself if
-// file.path is empty, else the uuid of a file.path ending in "/<uuid>/<uuid>.data". Any other
-// file.path (keep_file) is external: the owner is n and there is nothing to restore.
+// file.path is empty, else the owner shockDataFile finds in file.path. Any other file.path
+// (keep_file) is external: the owner is n and there is nothing to restore.
 func dataOwner(n *Node) (owner string, external bool) {
 	if n.File.Path == "" {
 		return n.Id, false
 	}
-	m := ownedDataFile.FindStringSubmatch(n.File.Path)
-	if m == nil || m[1] != m[2] {
-		return n.Id, true
+	if o, _, ok := shockDataFile(n.File.Path); ok {
+		return o, false
 	}
-	return m[1], false
+	return n.Id, true
 }
 
 // sourceLoadError turns a failed load of the source node src into an error for the caller

@@ -49,8 +49,33 @@ func TestCheckLocalPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	saved := conf.PATH_LOCAL
-	defer func() { conf.PATH_LOCAL = saved }()
+	// Shock's own trees inside local_paths: data_path spelled unclean, cache_path through a symlink; the
+	// files in the trees are not named like data files, so only the tree check can refuse them
+	shockData := filepath.Join(in, "shockdata")
+	shockCache := filepath.Join(in, "shockcache")
+	write(filepath.Join(in, testUUID+".data"))
+	for _, p := range []string{filepath.Join(shockData, "60", "90", "b0", testUUID, "idx", "record.idx"),
+		filepath.Join(shockCache, "60", "90", "b0", testUUID, "x.txt"),
+		filepath.Join(in, "backup", "60", "90", "b0", testUUID, testUUID+".data"),
+		filepath.Join(in, "odd", testUUID, otherUUID+".data")} {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		write(p)
+	}
+	cacheLink := filepath.Join(root, "cachelink")
+	for _, l := range [][2]string{{shockCache, cacheLink},
+		{filepath.Join(shockData, "60", "90", "b0", testUUID, "idx", "record.idx"), filepath.Join(in, "link-data")},
+		{filepath.Join(in, "backup", "60", "90", "b0", testUUID, testUUID+".data"), filepath.Join(in, "innocent.fastq")}} {
+		if err := os.Symlink(l[0], l[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	saved := []string{conf.PATH_LOCAL, conf.PATH_DATA, conf.PATH_CACHE}
+	defer func() { conf.PATH_LOCAL, conf.PATH_DATA, conf.PATH_CACHE = saved[0], saved[1], saved[2] }()
+	conf.PATH_DATA = in + "//shockdata/"
+	conf.PATH_CACHE = cacheLink
 
 	cases := []struct {
 		name, cfg, path, want string
@@ -81,6 +106,13 @@ func TestCheckLocalPath(t *testing.T) {
 		{"file as root", in + "/ok.txt", in + "/ok.txt/x", "", errLocalPathsNotConfigured},
 		{"disabled", "/proc/shock-no-import", "/proc/shock-no-import/x", "", errLocalPathsNotConfigured},
 		{"second entry", out + "/none," + in, in + "/ok.txt", in + "/ok.txt", nil},
+		{"inside data_path", in, shockData + "/60/90/b0/" + testUUID + "/idx/record.idx", "", errNotInLocalPath},
+		{"inside symlinked cache_path", in, shockCache + "/60/90/b0/" + testUUID + "/x.txt", "", errNotInLocalPath},
+		{"symlink into data_path", in, in + "/link-data", "", errNotInLocalPath},
+		{"data file layout (refused for keep_file only, in Update)", in, in + "/backup/60/90/b0/" + testUUID + "/" + testUUID + ".data", in + "/backup/60/90/b0/" + testUUID + "/" + testUUID + ".data", nil},
+		{"symlink to a data file layout", in, in + "/innocent.fastq", in + "/backup/60/90/b0/" + testUUID + "/" + testUUID + ".data", nil},
+		{"uuid.data name only", in, in + "/" + testUUID + ".data", in + "/" + testUUID + ".data", nil},
+		{"dir and file uuids differ", in, in + "/odd/" + testUUID + "/" + otherUUID + ".data", in + "/odd/" + testUUID + "/" + otherUUID + ".data", nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -97,6 +129,14 @@ func TestCheckLocalPath(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// an empty cache_path refuses nothing
+	conf.PATH_LOCAL = in
+	conf.PATH_CACHE = ""
+	p := shockCache + "/60/90/b0/" + testUUID + "/x.txt"
+	if got, err := checkLocalPath(p); err != nil || got != p {
+		t.Errorf("empty cache_path: got %q, %v; want %q", got, err, p)
 	}
 }
 

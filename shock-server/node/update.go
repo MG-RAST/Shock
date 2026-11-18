@@ -15,6 +15,7 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
+	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/archive"
 	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
@@ -200,6 +201,14 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		var localPath string
 		localPath, err = checkLocalPath(params["path"])
 		if err != nil {
+			return
+		}
+		if params["action"] == "keep_file" && dataFileName.MatchString(filepath.Base(localPath)) {
+			// a file.path named <uuid>.data would be taken for that node's data file (FileReader, dataOwner,
+			// Load, and the copy queries of Delete and the reaper, which match the suffix /<uuid>.data);
+			// copy_file and move_file store the bytes in the node's own dir and are fine
+			logger.Infof("(Update) keep_file %s refused: %s is named like a Shock data file", params["path"], localPath)
+			err = errNotInLocalPath
 			return
 		}
 

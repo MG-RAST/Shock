@@ -247,12 +247,12 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 				}
 			}
 			r, err := n.FileReader()
-			defer r.Close()
 			if err != nil {
 				err_msg := "err@node_Read: (node.FileReader) id=" + id + ": " + err.Error()
 				logger.Error(err_msg)
 				return responder.RespondWithError(ctx, http.StatusInternalServerError, err_msg)
 			}
+			defer r.Close()
 			s := &request.Streamer{R: []file.SectionReader{}, W: ctx.HttpResponseWriter(), ContentType: "application/octet-stream", Filename: filename, Size: length, Filter: fFunc, Compression: compressionFormat}
 			s.R = append(s.R, io.NewSectionReader(r, seek, length))
 			if err = s.Stream(download_raw); err != nil {
@@ -300,12 +300,12 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 
 			// open file
 			r, err := n.FileReader()
-			defer r.Close()
 			if err != nil {
 				err_msg := "err@node_Read: (node.FileReader) id=" + id + ": " + err.Error()
 				logger.Error(err_msg)
 				return responder.RespondWithError(ctx, http.StatusInternalServerError, err_msg)
 			}
+			defer r.Close()
 
 			// load index obj and info
 			idxInfo, ok := n.Indexes[idxName]
@@ -495,12 +495,12 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 			// download full file
 		} else {
 			nf, err := n.FileReader()
-			defer nf.Close()
 			if err != nil {
 				err_msg := "err:@node_Read: (node.FileReader) " + err.Error()
 				logger.Error(err_msg)
 				return responder.RespondWithError(ctx, http.StatusInternalServerError, err_msg)
 			}
+			defer nf.Close()
 			var s *request.Streamer
 			if n.Type == "subset" {
 				s = &request.Streamer{R: []file.SectionReader{}, W: ctx.HttpResponseWriter(), ContentType: "application/octet-stream", Filename: filename, Size: n.File.Size, Filter: fFunc, Compression: compressionFormat}

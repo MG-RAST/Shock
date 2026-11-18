@@ -159,6 +159,11 @@ func Load(id string) (n *Node, err error) {
 	if n.File.Path != "" {
 		logger.Errorf("(Node.Load) filepath already set %s", n.File.Path)
 
+		// Legacy rewrite, kept as it is. FileReader and dataOwner do not depend on it: they apply
+		// shockDataFile to file.path, which takes any ".../<uuid>/<uuid>.data" with equal uuids
+		// (whatever the root and aa/bb/cc, rewritten here or not) for the data file of node <uuid>,
+		// getPath(uuid)/uuid.data. A path rewritten here whose last two names are not the same uuid
+		// is not a shockDataFile; FileReader opens the rewritten path as an external file.
 		// get first six characters to create path elements aa/bb/cc/nodeID
 		re := regexp.MustCompile(`(\w{2}\/\w{2}\/\w{2}\/[\w-]{36}\/.{36}\.data)$`)
 		match := re.FindAllString(n.File.Path, 1)

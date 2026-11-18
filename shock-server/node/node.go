@@ -296,7 +296,7 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 	if node.File.Virtual {
 		readers := []file.ReaderAt{}
 		nodes := Nodes{}
-		if _, err := dbFind(bson.M{"id": bson.M{"$in": node.File.VirtualParts}}, &nodes, "", nil); err != nil {
+		if _, err := findNodes(bson.M{"id": bson.M{"$in": node.File.VirtualParts}}, &nodes, "", nil); err != nil {
 			return nil, err
 		}
 		if len(nodes) > 0 {
@@ -309,6 +309,25 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 			}
 		}
 		return file.MultiReaderAt(readers...), nil
+	}
+	if node.File.Path != "" {
+		if _, rebased, ok := shockDataFile(node.File.Path); ok {
+			// a copy, subset or hand-over: the owner's data file under PATH_DATA, whatever root
+			// file.path names (Load rewrites it alike; dbFind, which loads virtual parts, does not)
+			return FMOpen(rebased)
+		}
+		// keep_file: FMOpen would take the file's basename for a node id; the file is opened as it is,
+		// there is nothing to restore, cache or put in transit
+		f, oerr := os.Open(node.File.Path)
+		if oerr != nil {
+			logger.Errorf("(FileReader) node %s: %s", node.Id, oerr.Error())
+			cause := oerr
+			if pe, isPE := oerr.(*os.PathError); isPE {
+				cause = pe.Err // file.path is not shown to clients (json:"-")
+			}
+			return nil, fmt.Errorf("(FileReader) cannot open the external file of node %s: %s", node.Id, cause.Error())
+		}
+		return f, nil
 	}
 	return FMOpen(node.FilePath())
 }

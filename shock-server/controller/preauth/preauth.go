@@ -69,7 +69,7 @@ func streamDownload(ctx context.Context, pid string, nodes []string, options map
 		// get filereader
 		nf, err := n.FileReader()
 		if err != nil {
-			nf.Close()
+			logger.Error("err:@preAuth: (node.FileReader) id=" + nid + ": " + err.Error())
 			continue
 		}
 		// add to file array

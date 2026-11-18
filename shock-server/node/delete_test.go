@@ -55,6 +55,21 @@ func newFakeDB(t *testing.T) *fakeDB {
 		if _, ok := q["file.virtual_parts"]; ok {
 			return 0, nil
 		}
+		if idq, ok := q["id"].(bson.M); ok {
+			if ids, ok := idq["$in"].([]string); ok { // the parts of a virtual node, in creation order
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				seen := map[string]bool{}
+				for _, id := range f.order {
+					if n, ok := f.nodes[id]; ok && contains(ids, id) && !seen[id] {
+						seen[id] = true
+						c := n
+						*results = append(*results, &c)
+					}
+				}
+				return len(*results), nil
+			}
+		}
 		re, ok := q["file.path"].(bson.RegEx)
 		if !ok {
 			t.Fatalf("unexpected query %v", q)
