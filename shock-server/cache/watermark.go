@@ -39,19 +39,41 @@ func usagePercent(blocks, bfree, bavail uint64) (pct int, err error) {
 	return int((used*100 + total - 1) / total), nil
 }
 
+// logUnsupported logs once that eviction for space is disabled (err is errDiskUsageUnsupported)
+func logUnsupported(err error) {
+	unsupportedOnce.Do(func() {
+		logger.Infof("(Cache-->EvictForSpace) %s; eviction for space is disabled", err.Error())
+	})
+}
+
+// AtHighWatermark reports whether EvictForSpace(high, ...) has work: the filesystem of cache_path is
+// at or above high percent used, or its usage cannot be measured (EvictForSpace reports the error).
+// It is false without cache_path and on platforms where eviction for space is disabled.
+func AtHighWatermark(high int) bool {
+	if conf.PATH_CACHE == "" {
+		return false
+	}
+	pct, err := diskUsage(conf.PATH_CACHE)
+	if err == errDiskUsageUnsupported {
+		logUnsupported(err)
+		return false
+	}
+	return err != nil || pct >= high
+}
+
 // EvictForSpace evicts cache copies, least recently used first, while the filesystem of cache_path
 // is at or above high percent used, until it is below low. Every guard of the cache_ttl eviction
 // applies (references, pins, locks, transit, orphans, refetchability); cache_ttl itself is replaced
-// by MinEvictAge. Each CacheMap entry is tried at most once per call.
+// by MinEvictAge. Each CacheMap entry is tried at most once per call. Nothing is evicted once the
+// evictions of the current pass were stopped (see Stopped; logged if the usage is at or above high),
+// and the loop ends when they are.
 func EvictForSpace(high int, low int) {
 	if conf.PATH_CACHE == "" {
 		return
 	}
 	pct, err := diskUsage(conf.PATH_CACHE)
 	if err == errDiskUsageUnsupported {
-		unsupportedOnce.Do(func() {
-			logger.Infof("(Cache-->EvictForSpace) %s; eviction for space is disabled", err.Error())
-		})
+		logUnsupported(err)
 		return
 	}
 	if err != nil {
@@ -59,6 +81,10 @@ func EvictForSpace(high int, low int) {
 		return
 	}
 	if pct < high {
+		return
+	}
+	if why := stopReason(); why != "" {
+		errorf("(Cache-->EvictForSpace) %s is %d%% used (high watermark %d%%), but eviction for space is skipped in this pass: %s", conf.PATH_CACHE, pct, high, why)
 		return
 	}
 	start := pct
@@ -81,6 +107,10 @@ func EvictForSpace(high int, low int) {
 	skips := map[string]int{}
 	for i, id := range candidates {
 		if pct < low {
+			break
+		}
+		if Stopped() { // the failed MongoDB calls of this pass used up refFailBudget
+			skips[skipStopped] += len(candidates) - i
 			break
 		}
 		if time.Since(uses[id]) < MinEvictAge {
@@ -116,7 +146,7 @@ func EvictForSpace(high int, low int) {
 	}
 	sort.Strings(reasons)
 	logger.Infof("(Cache-->EvictForSpace) %s: %d%% -> %d%% used, evicted %d cache copies (%d bytes), skipped: [%s]", conf.PATH_CACHE, start, pct, evicted, bytes, strings.Join(reasons, " "))
-	if err == nil && pct >= low {
+	if err == nil && pct >= low && !Stopped() {
 		logger.Errorf("(Cache-->EvictForSpace) WARNING: %s is still %d%% used (low watermark %d%%) and no cache copy is left to evict; the space is used by other files or by recently used cache copies", conf.PATH_CACHE, pct, low)
 	}
 }

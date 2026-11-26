@@ -88,18 +88,47 @@ MainLoop:
 			}
 		}
 		if conf.PATH_CACHE != "" {
-			// FILE REAPER: evict cache copies not accessed for cache_ttl hours (see cache.Remove for what is kept)
-			for _, ID := range cache.Expired(time.Duration(conf.CACHE_TTL) * time.Hour) {
-				logger.Debug(3, "(Reaper-->CacheMapLoop) %s not accessed for %d hours, evicting", ID, conf.CACHE_TTL)
-				if err := cache.Remove(ID); err != nil {
-					logger.Errorf("(Reaper-->CacheMapLoop) %s", err.Error())
-				}
-			}
-			// then, if the cache filesystem is at or above the high watermark, evict least recently used copies
-			cache.EvictForSpace(conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK)
+			cachePass()
 		}
 	}
 	return
+}
+
+// reaperErrorf logs the errors of cachePass; a seam for the tests
+var reaperErrorf = logger.Errorf
+
+// cachePass is the cache eviction of one reaper pass. If there is work (an expired cache copy, or
+// the cache filesystem at or above the high watermark or not measurable) the references to data
+// files are read once (buildRefSnapshot), here, before any node is locked, and used by every
+// reference check of the pass, the cache_ttl loop and EvictForSpace. A pass without work reads
+// nothing. If the snapshot fails the pass ends there, without evictions (one error line). It also
+// ends when the failed node lookups and reference checks of the pass used up the cache package's
+// time budget (cache.Stopped).
+func cachePass() {
+	cache.BeginPass()
+	expired := cache.Expired(time.Duration(conf.CACHE_TTL) * time.Hour)
+	if len(expired) == 0 && !cache.AtHighWatermark(conf.CACHE_HIGH_WATERMARK) {
+		return
+	}
+	s, err := buildRefSnapshot()
+	if err != nil {
+		reaperErrorf("(Reaper-->CacheMapLoop) cannot read which nodes refer to data files (reference snapshot, file.path query): %s; no cache copy is evicted in this pass (cache_ttl expiry and eviction for space)", err.Error())
+		return
+	}
+	setPassRefs(s)
+	defer setPassRefs(nil)
+	// FILE REAPER: evict cache copies not accessed for cache_ttl hours (see cache.Remove for what is kept)
+	for _, ID := range expired {
+		if cache.Stopped() {
+			break
+		}
+		logger.Debug(3, "(Reaper-->CacheMapLoop) %s not accessed for %d hours, evicting", ID, conf.CACHE_TTL)
+		if err := cache.Remove(ID); err != nil {
+			reaperErrorf("(Reaper-->CacheMapLoop) %s", err.Error())
+		}
+	}
+	// then, if the cache filesystem is at or above the high watermark, evict least recently used copies
+	cache.EvictForSpace(conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK)
 }
 
 func (nr *NodeReaper) getQuery() (query bson.M) {

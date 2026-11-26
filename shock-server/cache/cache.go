@@ -137,14 +137,82 @@ type NodeInfo struct {
 // Hooks provided by the node package (the cache package cannot import it).
 var (
 	// LookupNode loads the node from MongoDB; err != nil means unknown.
+	// remove calls it under the node lock of id; see refFailBudget for what its errors do to the pass.
 	LookupNode func(id string) (info NodeInfo, err error)
 	// Referenced reports whether another node's file.path ends in "/<id>.data"; err != nil means unknown.
+	// remove calls it under the node lock of id; see refFailBudget for what its errors do to the pass.
 	Referenced func(id string) (referenced bool, err error)
 	// LockNode locks the node without waiting; ok is false if it is locked by someone else.
 	LockNode func(id string) (unlock func(), ok bool)
 	// LockTransit locks the transit map; ok is false (and nothing is locked) if the node is in transit.
 	LockTransit func(id string) (unlock func(), ok bool)
 )
+
+// refFailBudget is how much time the failed MongoDB calls of remove (LookupNode and Referenced) may
+// take in one reaper pass, in total, before the eviction part of the pass ends. remove holds the
+// node lock of the candidate during both calls, so the time lost to failures is what is limited, not
+// their number: a query timeout costs its whole duration (the fresh check's maxTime; Load has none and
+// runs into the client's socket timeout), while a failure tied to one node (e.g. a decode error) costs
+// about nothing and does not stop the pass. Successes do not reset the sum. Each failed call is
+// timed on the monotonic clock (time.Since around the call), which runs twice as fast on the
+// production host: 2 min there is 1 min real, and one socket timeout (db.DbTimeout, 1200 s on that
+// clock) alone exceeds it.
+const refFailBudget = 2 * time.Minute
+
+// passClock is the clock that times the failed calls of remove (time.Now, so passClock().Sub(start)
+// is time.Since(start)); a seam for the tests
+var passClock = time.Now
+
+// errorf logs the errors of the pass state (the end of the evictions, eviction for space skipped); a
+// seam for the tests
+var errorf = logger.Errorf
+
+// pass is the state of the eviction part of the current reaper pass (the cache_ttl expiry, then
+// EvictForSpace); BeginPass resets it
+var pass struct {
+	sync.Mutex
+	failures int           // LookupNode and Referenced calls failed in this pass
+	failed   time.Duration // the time they took, in total
+	stopped  bool          // no more evictions in this pass
+	why      string        // why they were stopped
+}
+
+// BeginPass starts the eviction part of a reaper pass: evictions are allowed again and the time of
+// failed MongoDB calls starts at zero.
+func BeginPass() {
+	pass.Lock()
+	defer pass.Unlock()
+	pass.failures, pass.failed, pass.stopped, pass.why = 0, 0, false, ""
+}
+
+// Stopped reports whether evictions were ended for the rest of the current pass; the cache_ttl loop
+// and EvictForSpace stop when it is true.
+func Stopped() bool {
+	pass.Lock()
+	defer pass.Unlock()
+	return pass.stopped
+}
+
+// stopReason is why the evictions of the current pass were stopped ("" if they were not)
+func stopReason() string {
+	pass.Lock()
+	defer pass.Unlock()
+	return pass.why
+}
+
+// refFailed records a failed MongoDB call of remove (LookupNode or Referenced) that took took: once
+// the failed calls of the pass took refFailBudget in total, its evictions end (logged once).
+func refFailed(took time.Duration, err error) {
+	pass.Lock()
+	defer pass.Unlock()
+	pass.failures++
+	pass.failed += took
+	if pass.failed >= refFailBudget && !pass.stopped {
+		pass.stopped = true
+		pass.why = fmt.Sprintf("%d failed node lookups or reference checks took %s in this pass (budget %s; last: %s)", pass.failures, pass.failed, refFailBudget, err.Error())
+		errorf("(Cache-->Remove) %s; no more cache copies are evicted in this pass", pass.why)
+	}
+}
 
 // pinSuffix names the marker file <cache node dir>/<id><pinSuffix>. A pinned cache node dir
 // holds the target of another node's data symlink and is never removed by the cache code.
@@ -463,6 +531,7 @@ const (
 	skipNoData      = "data file missing"
 	skipNotCached   = "not a cache copy"
 	skipBsonInCache = "bson in cache"
+	skipStopped     = "pass stopped" // EvictForSpace only: not tried, the evictions of the pass were stopped
 )
 
 // remove evicts the cache copy of node ID and removes ID from the CacheMap. evicted reports whether
@@ -504,8 +573,10 @@ func remove(ID string, minAge time.Duration) (evicted bool, reason string, err e
 		}
 		defer unlock()
 	}
+	start := passClock()
 	info, err := LookupNode(ID)
 	if err != nil {
+		refFailed(passClock().Sub(start), err)
 		err = fmt.Errorf("(Cache-->Remove) cannot load node %s, not removing it: %s", ID, err.Error())
 		return false, skipError, err
 	}
@@ -518,8 +589,10 @@ func remove(ID string, minAge time.Duration) (evicted bool, reason string, err e
 		logger.Infof("(Cache-->Remove) node %s cannot be fetched again (no md5, or no stored persistent S3/Azure location FMOpen would reach), keeping its cache copy", ID)
 		return false, skipNotFetch, nil
 	}
+	start = passClock()
 	referenced, err := Referenced(ID)
 	if err != nil {
+		refFailed(passClock().Sub(start), err)
 		err = fmt.Errorf("(Cache-->Remove) cannot check references to node %s, not removing it: %s", ID, err.Error())
 		return false, skipError, err
 	}

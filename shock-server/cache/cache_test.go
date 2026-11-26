@@ -30,8 +30,9 @@ type fakeNode struct {
 	unstored   []string // location entries with stored=false
 	noMD5      bool
 	referenced bool
-	err        error // lookup error
-	refErr     error // reference check error
+	err        error         // lookup error
+	refErr     error         // reference check error
+	cost       time.Duration // how long each lookup and reference check of the node takes (on env.clock)
 }
 
 // env is a temp tree with data/ and cache/ plus a fake node table
@@ -39,6 +40,8 @@ type env struct {
 	t     *testing.T
 	root  string
 	nodes map[string]fakeNode
+	clock time.Time // passClock: advanced by fakeNode.cost
+	errs  []string  // what errorf logged
 }
 
 func setup(t *testing.T) *env {
@@ -64,6 +67,7 @@ func setup(t *testing.T) *env {
 		if !ok {
 			return NodeInfo{}, nil
 		}
+		e.clock = e.clock.Add(n.cost)
 		info := NodeInfo{Found: n.found, HasMD5: !n.noMD5}
 		for _, l := range n.locations {
 			info.Locations = append(info.Locations, NodeLocation{ID: l, Stored: true})
@@ -75,11 +79,19 @@ func setup(t *testing.T) *env {
 	}
 	Referenced = func(id string) (bool, error) {
 		n := e.nodes[id]
+		e.clock = e.clock.Add(n.cost)
 		return n.referenced, n.refErr
 	}
 	LockNode = nil
 	LockTransit = nil
-	t.Cleanup(func() { os.RemoveAll(root) })
+	e.clock = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	passClock = func() time.Time { return e.clock }
+	errorf = func(format string, a ...interface{}) { e.errs = append(e.errs, fmt.Sprintf(format, a...)) }
+	BeginPass() // every test starts a fresh reaper pass
+	t.Cleanup(func() {
+		passClock, errorf = time.Now, logger.Errorf
+		os.RemoveAll(root)
+	})
 	return e
 }
 

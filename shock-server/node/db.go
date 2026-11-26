@@ -164,13 +164,10 @@ func Load(id string) (n *Node, err error) {
 		// (whatever the root and aa/bb/cc, rewritten here or not) for the data file of node <uuid>,
 		// getPath(uuid)/uuid.data. A path rewritten here whose last two names are not the same uuid
 		// is not a shockDataFile; FileReader opens the rewritten path as an external file.
-		// get first six characters to create path elements aa/bb/cc/nodeID
-		re := regexp.MustCompile(`(\w{2}\/\w{2}\/\w{2}\/[\w-]{36}\/.{36}\.data)$`)
-		match := re.FindAllString(n.File.Path, 1)
-		if match == nil {
+		if p, ok := legacyPathRewrite(n.File.Path); !ok {
 			logger.Errorf("(Node.Load) Error matching file path %s", n.File.Path)
 		} else {
-			n.File.Path = filepath.Join(conf.PATH_DATA, match[0])
+			n.File.Path = p
 			logger.Errorf("(Node.Load) Set path to %s ", n.File.Path)
 
 		}
@@ -178,6 +175,21 @@ func Load(id string) (n *Node, err error) {
 	}
 
 	return
+}
+
+// legacyPathRe matches the aa/bb/cc/<dir>/<file>.data tail of a file.path (legacyPathRewrite)
+var legacyPathRe = regexp.MustCompile(`(\w{2}\/\w{2}\/\w{2}\/[\w-]{36}\/.{36}\.data)$`)
+
+// legacyPathRewrite is Load's rewrite of a non-empty file.path p: a path ending in
+// aa/bb/cc/<36 chars>/<36 chars>.data becomes filepath.Join(PATH_DATA, that tail); ok is false (p
+// is kept) if it does not end so.
+func legacyPathRewrite(p string) (rewritten string, ok bool) {
+	// get first six characters to create path elements aa/bb/cc/nodeID
+	match := legacyPathRe.FindAllString(p, 1)
+	if match == nil {
+		return p, false
+	}
+	return filepath.Join(conf.PATH_DATA, match[0]), true
 }
 
 func LoadNodes(ids []string) (n Nodes, err error) {
