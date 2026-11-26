@@ -29,16 +29,25 @@ func init() {
 }
 
 // dataFileRefQuery selects the nodes other than id whose file.path refers to id's data file. The
-// path is matched by its suffix "/<id>.data": data_path can be spelled differently in file.path.
-// This is the slow query: the regex is not anchored, so the file.path_1 index gives no bounds and
-// every call scans all of it (~10.5M keys in production). The cache reaper no longer uses it (see
-// refSnapshot); Delete and ExpireNodeFiles still do through findCopies, they need every copy. That
-// is a separate issue, not fixed here.
+// path is matched by its suffix "/<id>.data" (dataFileRefPattern): data_path can be spelled
+// differently in file.path. The regex is still not anchored and gives the file.path_1 index no
+// bounds of its own; $gt "" (true for every path the regex matches) does: the scan skips the empty
+// and missing paths (every node owning its data file stores ""). Only findCopies (Delete,
+// ExpireNodeFiles) runs it, hinted on file.path_1 and with maxTimeMS (findCopiesQuery): an index
+// scan of the non-empty file.path keys with the regex applied to the keys, a fetch of the matching
+// documents only (a few), and the $ne on id applied to those. Unhinted, the server planned this
+// shape on id_1 (for the $ne) and fetched every document: 10.57M per call, 11-13 h, still running
+// on the server long after the client gave up.
 func dataFileRefQuery(id string) bson.M {
 	return bson.M{
-		"file.path": bson.RegEx{Pattern: "/" + regexp.QuoteMeta(id) + `\.data$`},
+		"file.path": bson.M{"$gt": "", "$regex": dataFileRefPattern(id)},
 		"id":        bson.M{"$ne": id},
 	}
+}
+
+// dataFileRefPattern is the file.path regex of dataFileRefQuery: a suffix "/<id>.data"
+func dataFileRefPattern(id string) string {
+	return "/" + regexp.QuoteMeta(id) + `\.data$`
 }
 
 // cacheLookupNode loads the node: its locations and whether it has an md5
@@ -58,11 +67,28 @@ func cacheLookupNode(id string) (info cache.NodeInfo, err error) {
 	return
 }
 
-// refSnapshot is what the reaper knows, read once per pass, about which data files other nodes' file.path
-// names (see buildRefSnapshot)
+// refSnapshot is what the reaper knows, read once per pass, about the file.path values that name a
+// data file (see buildRefSnapshot). The snapshot reads file.path only, from the index (a covered
+// query, no document is fetched), so it has no node ids: it cannot tell a node's own legacy
+// file.path ".../<u>/<u>.data" from another node's reference to the data file of <u>. It counts.
 type refSnapshot struct {
-	ids   map[string]bool // <u> for every file.path ".../<u>.data" of a node other than <u>
-	roots map[string]bool // the prefix before "/<aa>/<bb>/<cc>/<u>/<u>.data" (aa/bb/cc of <u>) in any file.path
+	ids   map[string]*idRefs // for every id of the set given to buildRefSnapshot (the CacheMap at pass start), nothing else
+	roots map[string]bool    // the prefix before "/<aa>/<bb>/<cc>/<u>/<u>.data" (aa/bb/cc of <u>) in any file.path
+}
+
+// idRefs are the file.path values of the snapshot whose base name is <u>.data, for one <u>
+type idRefs struct {
+	n     int      // how many: one per node (file.path is one string, file.path_1 has one key per node)
+	paths []string // the one string while n is 1; none from 2 on (cacheReferenced needs none then)
+}
+
+// newRefSnapshot returns an empty snapshot that records the references to the data files of ids
+func newRefSnapshot(ids []string) *refSnapshot {
+	s := &refSnapshot{ids: make(map[string]*idRefs, len(ids)), roots: map[string]bool{}}
+	for _, id := range ids {
+		s.ids[id] = &idRefs{}
+	}
+	return s
 }
 
 // The snapshot of the running reaper pass. cachePass builds it before its evictions, outside any
@@ -87,11 +113,13 @@ func passRefs() *refSnapshot {
 	return refs
 }
 
-// add records the file.path p of node id. A base name <u>.data (dataFileName) after the last "/"
-// with u != id is a reference to the data file of u: for node uuids this is exactly what
-// dataFileRefQuery(u) matches (a suffix "/<u>.data", another node). A node's own legacy file.path
-// (u == id) is not a reference. Other base names are ignored.
-func (s *refSnapshot) add(id string, p string) {
+// add records the file.path p of some node. A base name <u>.data (dataFileName) after the last "/"
+// is what dataFileRefQuery(u) matches (a suffix "/<u>.data"), apart from its $ne: the node may be u
+// itself (an own legacy file.path) or another node (a reference). For u in the snapshot's set the
+// path is counted, and kept while it is the only one; other u are not recorded (memory: the
+// snapshot is bounded by the CacheMap, not by the Nodes collection). The data root is recorded from
+// every path. Other base names are ignored.
+func (s *refSnapshot) add(p string) {
 	i := strings.LastIndex(p, "/")
 	if i < 0 {
 		return
@@ -101,8 +129,13 @@ func (s *refSnapshot) add(id string, p string) {
 		return
 	}
 	u := strings.TrimSuffix(base, ".data")
-	if u != id {
-		s.ids[u] = true
+	if r := s.ids[u]; r != nil {
+		r.n++
+		if r.n == 1 {
+			r.paths = append(r.paths, p)
+		} else {
+			r.paths = nil // 2 or more: referenced without a fresh check (cacheReferenced), no path needed
+		}
 	}
 	if layout := "/" + u[0:2] + "/" + u[2:4] + "/" + u[4:6] + "/" + u + "/" + base; strings.HasSuffix(p, layout) {
 		s.roots[strings.TrimSuffix(p, layout)] = true
@@ -140,9 +173,14 @@ func refSnapshotFilter() bson.M {
 	return bson.M{"file.path": bson.M{"$gt": "", "$regex": `\.data$`}}
 }
 
-// refSnapshotQuery is the one query of the snapshot (iterated, see dbScanDataFileRefs)
+// refSnapshotQuery is the one query of the snapshot (iterated, see dbScanDataFileRefs). It is a
+// covered query on file.path_1: the filter and the projection use file.path only, _id is excluded,
+// and file.path is a single string (the index is not multikey), so the server answers from the
+// index keys and fetches no document (explain: IXSCAN {file.path: 1} under a covered projection, no
+// FETCH, totalDocsExamined 0). The hint keeps the planner on that index. Reading id as well made
+// every match a document fetch (id is not in file.path_1): it did not finish within 9 minutes.
 func refSnapshotQuery(c *mgo.Collection) *mgo.Query {
-	return c.Find(refSnapshotFilter()).Select(bson.M{"id": 1, "file.path": 1, "_id": 0}).SetMaxTime(refSnapshotMaxTime)
+	return c.Find(refSnapshotFilter()).Select(bson.M{"file.path": 1, "_id": 0}).Hint("file.path").SetMaxTime(refSnapshotMaxTime)
 }
 
 // refCheckQuery finds a node other than id whose file.path is one of paths: exact matches, point
@@ -152,8 +190,8 @@ func refCheckQuery(c *mgo.Collection, id string, paths []string) *mgo.Query {
 		Select(bson.M{"id": 1, "_id": 0}).Hint("file.path").Limit(1).SetMaxTime(refCheckMaxTime)
 }
 
-// dbScanDataFileRefs calls add with the id and file.path of every node refSnapshotQuery selects
-func dbScanDataFileRefs(add func(id string, path string)) error {
+// dbScanDataFileRefs calls add with the file.path of every node refSnapshotQuery selects
+func dbScanDataFileRefs(add func(path string)) error {
 	session := db.Connection.Session.Copy()
 	defer session.Close()
 	iter := refSnapshotQuery(session.DB(conf.MONGODB_DATABASE).C("Nodes")).Iter()
@@ -162,7 +200,7 @@ func dbScanDataFileRefs(add func(id string, path string)) error {
 		if !iter.Next(&d) {
 			break
 		}
-		add(d.Id, d.File.Path)
+		add(d.File.Path)
 	}
 	return iter.Close()
 }
@@ -185,15 +223,24 @@ var (
 	findDataFileRef  = dbFindDataFileRef
 )
 
-// buildRefSnapshot reads the references to data files with one query (refSnapshotQuery). Any error,
+// buildRefSnapshot reads the file.path values that name data files with one query
+// (refSnapshotQuery) and records those naming the data file of one of ids (see add). Any error,
 // also one in the middle of the iteration, returns no snapshot.
-func buildRefSnapshot() (*refSnapshot, error) {
-	s := &refSnapshot{ids: map[string]bool{}, roots: map[string]bool{}}
+func buildRefSnapshot(ids []string) (*refSnapshot, error) {
+	s := newRefSnapshot(ids)
 	n := 0
-	if err := scanDataFileRefs(func(id string, p string) { n++; s.add(id, p) }); err != nil {
+	if err := scanDataFileRefs(func(p string) { n++; s.add(p) }); err != nil {
 		return nil, err
 	}
-	logger.Infof("(Reaper) reference snapshot: %d file.path(s) ending in .data, the data files of %d node(s) used by other nodes, %s", n, len(s.ids), rootsSummary(sortedKeys(s.roots)))
+	one, more := 0, 0
+	for _, r := range s.ids {
+		if r.n == 1 {
+			one++
+		} else if r.n > 1 {
+			more++
+		}
+	}
+	logger.Infof("(Reaper) reference snapshot: %d file.path(s) ending in .data; of %d cached node(s), %d have their data file named by 2 or more file.paths (used by other nodes) and %d by one (checked exactly); %s", n, len(s.ids), more, one, rootsSummary(sortedKeys(s.roots)))
 	return s, nil
 }
 
@@ -227,15 +274,26 @@ func sortedKeys(m map[string]bool) (keys []string) {
 //   - own, if it ends in "/<id>.data": a copy of id itself whose file.path Load leaves alone (no
 //     aa/bb/cc layout) or rewrites with other aa/bb/cc; copies of such a copy get the same string.
 // Every other spelling is copied from a node that referred to id's data file before the snapshot
-// was read (keep_file refuses <uuid>.data names), and such references are normally in the snapshot.
+// was read (keep_file refuses <uuid>.data names), and the snapshot holds such a reference unless the
+// scan missed it (below): as one of 2 or more file.paths naming id's data file (cacheReferenced
+// answers "referenced" without a query), or, as the only one, by its exact string, which
+// cacheReferenced adds to these candidates together with Load's rewrite of it (checkPaths). Those
+// two strings are also all that node can change its own file.path to without a new reference (a PUT
+// or ACL change saves Load's rewrite, holding only that node's lock; the rewrite is idempotent), and
+// a copy made from it after the snapshot gets one of them (Update copies file.path as Load returns
+// it). So a reference that is in the snapshot is never lost; the one case the snapshot cannot decide
+// itself, a single file.path that may be id's own legacy file.path, is decided by the fresh check,
+// whose $ne excludes id's own node.
 // The snapshot is not a point-in-time read, though: the scan walks file.path_1 while nodes are
-// saved. A Save of a node with a legacy file.path (a PUT or ACL change writes back Load's rewrite,
-// holding only that node's lock) moves its index key; if the new key sorts before the scan position
-// and the old one after it, the scan misses that node. The fresh check still finds it when the
-// rewritten spelling is the second one above (the legacy path ended in id's own aa/bb/cc/<id>/<id>.data).
-// It does not when the legacy path had other aa/bb/cc or a directory other than <id> (the rewrite
-// is then PATH_DATA/<those>/..., not a candidate); only then can id be evicted while referenced.
-// The old per-candidate Count (dataFileRefQuery) scanned the same index and had the same exposure.
+// saved. Such a Save of a node with a legacy file.path moves its index key. If the new key sorts
+// after the scan position and the old one before it, the scan counts the node twice: that can only
+// make it say "referenced" (kept). If the new key sorts before the scan position and the old one
+// after it, the scan misses that node. The fresh check still finds it when the rewritten spelling is
+// the second one above (the legacy path ended in id's own aa/bb/cc/<id>/<id>.data), or when another
+// node with the same string was seen. It does not when the legacy path had other aa/bb/cc or a
+// directory other than <id> (the rewrite is then PATH_DATA/<those>/..., not a candidate); only then
+// can id be evicted while referenced. The old per-candidate Count (dataFileRefQuery) scanned the same
+// index and had the same exposure.
 // The data roots of the snapshot add the legacy spellings (/dpool/..., /boristore/...).
 // The fresh check covers new references only for copies made by this process: the node locks that
 // make a copy wait for (or finish before) the check are per process. This assumes that one Shock
@@ -257,29 +315,60 @@ func refCandidates(id string, own string, roots map[string]bool) []string {
 	return sortedKeys(set)
 }
 
-// cacheReferenced reports whether another node's file.path refers to id's data file: the snapshot
-// of the pass says so, or the fresh check finds one of id's refCandidates in another node's
-// file.path. remove calls it holding the node lock of id, and every new copy or subset node referring
-// to id's data file is created and saved under that lock (lockCopySource), so the fresh check sees
-// the ones created after the snapshot (by this process only, see refCandidates: node locks are per
-// process, and one Shock server writing the Nodes collection is assumed). The snapshot is the one
-// cachePass built for the pass; without one (outside a pass) the check fails.
+// checkPaths are the file.path values the fresh check of id looks up: refCandidates, the paths the
+// snapshot saw naming id's data file (seen), and Load's rewrite of each of them (legacyPathRewrite)
+func checkPaths(id string, own string, roots map[string]bool, seen []string) []string {
+	set := map[string]bool{}
+	for _, p := range refCandidates(id, own, roots) {
+		set[p] = true
+	}
+	for _, p := range seen {
+		set[p] = true
+		if r, ok := legacyPathRewrite(p); ok {
+			set[r] = true
+		}
+	}
+	return sortedKeys(set)
+}
+
+// cacheReferenced reports whether another node's file.path refers to id's data file, using the
+// snapshot cachePass built for the pass (without one, outside a pass, the check fails):
+//   - 2 or more file.paths of the snapshot name id's data file: referenced, without a query (each
+//     node has one file.path, so at least one of them is another node's);
+//   - otherwise the fresh check: one exact query for id's checkPaths (refCandidates plus the one path
+//     the snapshot saw, if any) in the file.path of a node other than id. A single path that is id's
+//     own legacy file.path is then "not referenced", another node's is "referenced".
+// remove calls it holding the node lock of id, and every new copy or subset node referring to id's
+// data file is created and saved under that lock (lockCopySource), so the fresh check sees the ones
+// created after the snapshot (by this process only, see refCandidates: node locks are per process,
+// and one Shock server writing the Nodes collection is assumed).
+// The snapshot records only the ids that were in the CacheMap when the pass started. For any other
+// id (added to the CacheMap during the pass) the check fails, and the copy is kept until the next
+// pass: without a record, references made before the snapshot in a spelling that is not a
+// refCandidate (other aa/bb/cc, no aa/bb/cc layout, a directory other than <id>) would not be looked
+// up. That is not as safe as a reference made after the snapshot, which is created under id's lock
+// in a candidate spelling or copied from a recorded one. (Such an entry was just added, so it is
+// recently used and normally not tried in that pass anyway.)
 func cacheReferenced(id string) (referenced bool, err error) {
 	s := passRefs()
 	if s == nil {
 		return false, errors.New("no reference snapshot (no reaper pass running)")
 	}
-	if s.ids[id] {
-		return true, nil
-	}
 	if !dataFileName.MatchString(id + ".data") {
 		return false, fmt.Errorf("%q is not a node id", id)
+	}
+	r := s.ids[id]
+	if r == nil {
+		return false, fmt.Errorf("%s was added to the CacheMap after the reference snapshot of this pass was read; kept until the next pass", id)
+	}
+	if r.n >= 2 {
+		return true, nil
 	}
 	n, err := loadNode(id)
 	if err != nil {
 		return false, err
 	}
-	return findDataFileRef(id, refCandidates(id, n.File.Path, s.roots))
+	return findDataFileRef(id, checkPaths(id, n.File.Path, s.roots, r.paths))
 }
 
 // cacheLockNode takes the node lock if it is free
@@ -351,25 +440,59 @@ func (node *Node) removeCacheDir() {
 	}
 }
 
+// findCopiesMaxTime bounds the copies query of Delete and ExpireNodeFiles on the server (maxTimeMS).
+// It is below the client's socket timeout in real time (db.DbTimeout 1200 s on the 2x host's
+// monotonic clock: 600 s real), so the server stops the query itself instead of running it on after
+// the client gave up. A timeout fails the delete before anything is changed.
+const findCopiesMaxTime = 5 * time.Minute
+
+// findCopiesQuery is the query of findCopies: dataFileRefQuery hinted on file.path_1 (never id_1 for
+// the $ne), with maxTimeMS. Explain: IXSCAN {file.path: 1} over the non-empty string keys with the
+// regex as its filter, then FETCH of the matching documents only, filtered by the $ne on id
+// (totalDocsExamined = the number of matches); no SORT (findCopies sorts the few results itself).
+func findCopiesQuery(c *mgo.Collection, id string) *mgo.Query {
+	return c.Find(dataFileRefQuery(id)).Hint("file.path").SetMaxTime(findCopiesMaxTime)
+}
+
+// dbFindCopies returns the nodes findCopiesQuery selects, in the order the server returns them
+func dbFindCopies(id string) (copies Nodes, err error) {
+	session := db.Connection.Session.Copy()
+	defer session.Close()
+	err = findCopiesQuery(session.DB(conf.MONGODB_DATABASE).C("Nodes"), id).All(&copies)
+	return
+}
+
 // Seams for the unit tests: MongoDB, downloads and the copy-node and copy-source locks
 var (
-	findNodes   = dbFind
-	deleteNodes = dbDelete
-	saveNode    = func(n *Node) error { return n.Save() }
-	loadNode    = Load
-	openData    = FMOpen
-	lockNode    = func(id string) error { return locker.NodeLockMgr.LockNode(id) }
-	unlockNode  = func(id string) { locker.NodeLockMgr.UnlockNode(id) }
-	tryLockNode = func(id string) bool { return locker.NodeLockMgr.TryLockNode(id) }
+	findNodes       = dbFind
+	findCopyNodes   = dbFindCopies
+	findVirtualRefs = dbFindVirtualRefs
+	deleteNodes     = dbDelete
+	saveNode        = func(n *Node) error { return n.Save() }
+	loadNode        = Load
+	openData        = FMOpen
+	lockNode        = func(id string) error { return locker.NodeLockMgr.LockNode(id) }
+	unlockNode      = func(id string) { locker.NodeLockMgr.UnlockNode(id) }
+	tryLockNode     = func(id string) bool { return locker.NodeLockMgr.TryLockNode(id) }
 )
 
-// findCopies returns the nodes whose file.path refers to the data file of node. The query scans the
-// Nodes collection (suffix regex); a failure or timeout is returned before anything is changed.
+// findCopies returns the nodes whose file.path refers to the data file of node, oldest first
+// (created_on, as dbFind's sort returned them before: handOverDataFile gives the data file to the
+// first copy with a file). The query (findCopiesQuery) scans the non-empty keys of file.path_1,
+// bounded by findCopiesMaxTime; a failure or timeout is returned before anything is changed.
+// Delete and ExpireNodeFiles call it holding the node lock, so the lock is held for the whole query,
+// up to findCopiesMaxTime: unlike the fresh check (refCheckMaxTime), this can exceed
+// copySourceLockWait (30 s real), and a copy or subset of the node being deleted then fails with
+// ErrSourceBusy meanwhile. Accepted: the query takes ~5 s measured (2.12M keys on a secondary), and
+// the copy can be retried; the node is usually going away anyway.
 func (node *Node) findCopies(caller string) (copies Nodes, err error) {
-	if _, err = findNodes(dataFileRefQuery(node.Id), &copies, "", nil); err != nil {
+	if copies, err = findCopyNodes(node.Id); err != nil {
 		err = fmt.Errorf("(%s) cannot check which nodes use the data file of %s (file.path query): %s; nothing was changed", caller, node.Id, err.Error())
 		logger.Errorf("%s", err.Error())
+		return nil, err
 	}
+	sortByCreated(copies)
+	copies.DBInit()
 	return
 }
 

@@ -5,7 +5,9 @@ import (
 	"io/ioutil"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
@@ -99,6 +101,82 @@ func dbFind(q bson.M, results *Nodes, order string, options map[string]int) (cou
 		}
 	}
 	results.DBInit()
+	return
+}
+
+// nodeQueryMaxTime bounds the queries of the reaper, Delete and copy creation other than the copies
+// query (the virtual-parts check, the expired nodes, the md5 match) on the server, below the
+// client's real socket timeout like findCopiesMaxTime. They are index lookups (milliseconds); the
+// bound is for a struggling server, so that it stops the query itself.
+const nodeQueryMaxTime = 5 * time.Minute
+
+// sortByCreated sorts nodes by created_on, oldest first, as dbFind's Sort("created_on") did (a
+// missing created_on decodes as the zero time and sorts first, as MongoDB sorts a missing field
+// first). Nodes with the same created_on keep the order the server returned them in; MongoDB's
+// order of such ties was not defined either.
+func sortByCreated(nodes Nodes) {
+	sort.SliceStable(nodes, func(i, j int) bool { return nodes[i].CreatedOn.Before(nodes[j].CreatedOn) })
+}
+
+// dbAllByCreated returns every node the query built by q selects, oldest first (sortByCreated), with
+// DBInit applied as dbFind does. The order is set here, not by the server: a server-side sort could
+// make the planner prefer created_on_1 over the hinted index, or exceed the in-memory sort limit.
+func dbAllByCreated(q func(c *mgo.Collection) *mgo.Query) (nodes Nodes, err error) {
+	session := db.Connection.Session.Copy()
+	defer session.Close()
+	if err = q(session.DB(conf.MONGODB_DATABASE).C("Nodes")).All(&nodes); err != nil {
+		return nil, err
+	}
+	sortByCreated(nodes)
+	nodes.DBInit()
+	return
+}
+
+// virtualRefsQuery finds one virtual node that has id among its parts (Delete refuses to delete
+// such a node): one document, the id only, Delete only needs to know whether there is one. Not
+// hinted: the filter has one indexable predicate (an equality on file.virtual_parts, which
+// file.virtual_parts_1 answers), no $ne and no sort, so the planner has no worse plan to pick; a
+// hint would only make every Delete fail ("bad hint") where that index is missing or still building.
+func virtualRefsQuery(c *mgo.Collection, id string) *mgo.Query {
+	return c.Find(bson.M{"file.virtual_parts": id}).Select(bson.M{"id": 1, "_id": 0}).Limit(1).SetMaxTime(nodeQueryMaxTime)
+}
+
+// oneFound maps the error of a One query to whether it found a document: mgo.ErrNotFound is
+// "none" (no error), any other error is unknown
+func oneFound(err error) (found bool, rerr error) {
+	if err == mgo.ErrNotFound {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// dbFindVirtualRefs reports whether a virtual node has id among its parts
+func dbFindVirtualRefs(id string) (found bool, err error) {
+	session := db.Connection.Session.Copy()
+	defer session.Close()
+	var d struct {
+		Id string `bson:"id"`
+	}
+	return oneFound(virtualRefsQuery(session.DB(conf.MONGODB_DATABASE).C("Nodes"), id).One(&d))
+}
+
+// md5MatchQuery finds the oldest basic node (created_on) with file.checksum.md5 md5
+// (CreateNodeUpload with checksum-md5 makes a copy of it), as dbFind's sort on created_on did, but
+// one document instead of every match (a common md5, e.g. the empty file's, matches many nodes).
+// Hinted on file.checksum.md5_1: the sort then cannot use created_on_1, and the server sorts the
+// matches in memory keeping only the top one (no fetch of every node in created_on order).
+func md5MatchQuery(c *mgo.Collection, md5 string) *mgo.Query {
+	return c.Find(bson.M{"file.checksum.md5": md5, "type": "basic"}).Hint("file.checksum.md5").Sort("created_on").Limit(1).SetMaxTime(nodeQueryMaxTime)
+}
+
+// dbFindByMD5 returns the oldest basic node with file.checksum.md5 md5 (none or one node)
+func dbFindByMD5(md5 string) (nodes Nodes, err error) {
+	session := db.Connection.Session.Copy()
+	defer session.Close()
+	if err = md5MatchQuery(session.DB(conf.MONGODB_DATABASE).C("Nodes"), md5).All(&nodes); err != nil {
+		return nil, err
+	}
+	nodes.DBInit()
 	return
 }
 

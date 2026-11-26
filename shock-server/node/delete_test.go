@@ -25,8 +25,8 @@ type fakeDB struct {
 	mu       sync.Mutex // the race tests use the fake from several goroutines
 	t        *testing.T
 	nodes    map[string]Node // what is "in MongoDB"
-	order    []string        // creation order (dbFind sorts by created_on)
-	findErr  error           // returned by the file.path query
+	order    []string        // insertion order: queries return nodes in it (findCopies then sorts by created_on)
+	findErr  error           // returned by the copies (file.path) query
 	saveHook func(n *Node) error
 	lockErr  map[string]error
 	opened   []string
@@ -34,13 +34,15 @@ type fakeDB struct {
 	saves    []string
 	deleted  []string
 	delErr   error  // returned once by the node delete
-	findHook func() // runs before every query (outside the fake's mutex)
+	findHook func() // runs before every copies query (outside the fake's mutex)
 }
 
 func newFakeDB(t *testing.T) *fakeDB {
 	f := &fakeDB{t: t, nodes: map[string]Node{}, lockErr: map[string]error{}}
-	saved := []interface{}{findNodes, deleteNodes, saveNode, openData, lockNode, unlockNode, loadNode, tryLockNode, copySourceLockWait}
+	saved := []interface{}{findNodes, deleteNodes, saveNode, openData, lockNode, unlockNode, loadNode, tryLockNode, copySourceLockWait, findCopyNodes, findVirtualRefs}
 	t.Cleanup(func() {
+		findCopyNodes = saved[9].(func(string) (Nodes, error))
+		findVirtualRefs = saved[10].(func(string) (bool, error))
 		findNodes = saved[0].(func(bson.M, *Nodes, string, map[string]int) (int, error))
 		deleteNodes = saved[1].(func(bson.M) error)
 		saveNode = saved[2].(func(*Node) error)
@@ -51,10 +53,8 @@ func newFakeDB(t *testing.T) *fakeDB {
 		tryLockNode = saved[7].(func(string) bool)
 		copySourceLockWait = saved[8].(time.Duration)
 	})
+	findVirtualRefs = func(id string) (bool, error) { return false, nil }
 	findNodes = func(q bson.M, results *Nodes, order string, options map[string]int) (int, error) {
-		if _, ok := q["file.virtual_parts"]; ok {
-			return 0, nil
-		}
 		if idq, ok := q["id"].(bson.M); ok {
 			if ids, ok := idq["$in"].([]string); ok { // the parts of a virtual node, in creation order
 				f.mu.Lock()
@@ -70,28 +70,32 @@ func newFakeDB(t *testing.T) *fakeDB {
 				return len(*results), nil
 			}
 		}
-		re, ok := q["file.path"].(bson.RegEx)
-		if !ok {
-			t.Fatalf("unexpected query %v", q)
-		}
+		t.Fatalf("unexpected query %v", q)
+		return 0, nil
+	}
+	// the copies query (findCopiesQuery): dataFileRefQuery as the server applies it, results in the
+	// fake's insertion order (findCopies sorts them by created_on)
+	findCopyNodes = func(self string) (Nodes, error) {
 		if f.findHook != nil {
 			f.findHook()
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.findErr != nil {
-			return 0, f.findErr
+			return nil, f.findErr
 		}
-		self := q["id"].(bson.M)["$ne"]
-		rx := regexp.MustCompile(re.Pattern)
+		q := dataFileRefQuery(self)
+		fp := q["file.path"].(bson.M)
+		rx := regexp.MustCompile(fp["$regex"].(string))
+		var results Nodes
 		for _, id := range f.order {
 			n, ok := f.nodes[id]
-			if ok && id != self && rx.MatchString(n.File.Path) {
+			if ok && id != q["id"].(bson.M)["$ne"] && n.File.Path > fp["$gt"].(string) && rx.MatchString(n.File.Path) {
 				c := n
-				*results = append(*results, &c)
+				results = append(results, &c)
 			}
 		}
-		return len(*results), nil
+		return results, nil
 	}
 	deleteNodes = func(q bson.M) error {
 		f.mu.Lock()

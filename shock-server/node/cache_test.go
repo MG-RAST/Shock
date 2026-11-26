@@ -88,11 +88,11 @@ func TestDataFileRefQuery(t *testing.T) {
 	if ne, ok := q["id"].(bson.M); !ok || ne["$ne"] != testUUID {
 		t.Errorf("id filter %v", q["id"])
 	}
-	re, ok := q["file.path"].(bson.RegEx)
-	if !ok {
+	fp, ok := q["file.path"].(bson.M)
+	if !ok || len(fp) != 2 || fp["$gt"] != "" || fp["$regex"] != dataFileRefPattern(testUUID) {
 		t.Fatalf("file.path filter %v", q["file.path"])
 	}
-	rx := regexp.MustCompile(re.Pattern) // the pattern uses only syntax common to RE2 and PCRE
+	rx := regexp.MustCompile(dataFileRefPattern(testUUID)) // the pattern uses only syntax common to RE2 and PCRE
 	for path, want := range map[string]bool{
 		"/data/shock/data/60/90/b0/" + testUUID + "/" + testUUID + ".data": true,
 		"/mnt/shock//data/60/90/b0/" + testUUID + "/" + testUUID + ".data": true,

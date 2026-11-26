@@ -122,9 +122,8 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 
 	checkSumMD5, hasCheckSumMD5 := params["checksum-md5"] //TODO make checksum generic using strings.Split("-") ?
 	if hasCheckSumMD5 {
-		matchingNodes := Nodes{}
-
-		_, err = dbFind(bson.M{"file.checksum.md5": checkSumMD5, "type": "basic"}, &matchingNodes, "", nil) // TODO search in public and owner nodes only
+		var matchingNodes Nodes
+		matchingNodes, err = dbFindByMD5(checkSumMD5) // the oldest match, if any; TODO search in public and owner nodes only
 		if err != nil {
 			return nil, err
 		}
@@ -419,12 +418,12 @@ func (node *Node) delete(skipIfBusy bool) (deleted bool, err error) {
 	defer locker.NodeLockMgr.UnlockNode(node.Id)
 
 	// check to make sure this node isn't referenced by a vnode
-	virtualNodes := Nodes{}
-	if _, err = findNodes(bson.M{"file.virtual_parts": node.Id}, &virtualNodes, "", nil); err != nil {
+	inVirtual, err := findVirtualRefs(node.Id)
+	if err != nil {
 		err = fmt.Errorf("(Node->Delete) cannot check which virtual nodes use %s: %s; nothing was changed", node.Id, err.Error())
 		return
 	}
-	if len(virtualNodes) != 0 {
+	if inVirtual {
 		err = errors.New(e.NodeReferenced)
 		return
 	}

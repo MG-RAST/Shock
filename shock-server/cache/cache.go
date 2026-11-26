@@ -139,7 +139,8 @@ var (
 	// LookupNode loads the node from MongoDB; err != nil means unknown.
 	// remove calls it under the node lock of id; see refFailBudget for what its errors do to the pass.
 	LookupNode func(id string) (info NodeInfo, err error)
-	// Referenced reports whether another node's file.path ends in "/<id>.data"; err != nil means unknown.
+	// Referenced reports whether another node's file.path ends in "/<id>.data"; err != nil means unknown
+	// (always for an id that was not in the CacheMap, IDs, when the pass started).
 	// remove calls it under the node lock of id; see refFailBudget for what its errors do to the pass.
 	Referenced func(id string) (referenced bool, err error)
 	// LockNode locks the node without waiting; ok is false if it is locked by someone else.
@@ -443,6 +444,18 @@ func lastUse(entry *Item) time.Time {
 		return entry.CreatedOn
 	}
 	return entry.Access
+}
+
+// IDs returns the IDs in the CacheMap, in no particular order. The reaper takes them at the start of
+// a pass: the reference snapshot records the references of these ids only (see Referenced).
+func IDs() (ids []string) {
+	CacheMapLock.RLock()
+	defer CacheMapLock.RUnlock()
+	ids = make([]string, 0, len(CacheMap))
+	for id := range CacheMap {
+		ids = append(ids, id)
+	}
+	return
 }
 
 // LRU returns the IDs in the CacheMap, least recently used first

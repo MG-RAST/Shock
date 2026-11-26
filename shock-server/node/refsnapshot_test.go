@@ -32,33 +32,43 @@ func TestRefSnapshotAdd(t *testing.T) {
 	defer os.RemoveAll(root)
 	a, b := testUUID, otherUUID
 	for _, c := range []struct {
-		name       string
-		node, path string
-		referenced string // the uuid now referenced, "" for none
-		root       string // the data root recorded, "" for none
+		name  string
+		path  string
+		named string // the uuid whose data file the path names (counted), "" for none
+		root  string // the data root recorded, "" for none
 	}{
-		{"copy under PATH_DATA", b, dataFile(a), a, conf.PATH_DATA},
-		{"copy under /dpool", b, layout(dpoolRoot, a), a, dpoolRoot},
-		{"copy under /boristore", b, layout(boristoreRoot, a), a, boristoreRoot},
-		{"Load-cleaned copy, PATH_DATA unclean", b, filepath.Join(conf.PATH_DATA+"/", "60/90/b0", a, a+".data"), a, conf.PATH_DATA},
-		{"own legacy path", a, layout(dpoolRoot, a), "", dpoolRoot},
-		{"own path under PATH_DATA", a, dataFile(a), "", conf.PATH_DATA},
-		{"non-uuid base name", b, root + "/local/sample.data", "", ""},
-		{"no aa/bb/cc layout", b, root + "/local/" + a + ".data", a, ""},
-		{"dir and file differ", b, getPath(b) + "/" + a + ".data", a, ""},
-		{"other aa/bb/cc", b, dpoolRoot + "/aa/bb/cc/" + a + "/" + a + ".data", a, ""},
-		{"no slash", b, a + ".data", "", ""},
-		{"suffix after .data", b, dataFile(a) + ".bak", "", ""},
-		{"x before the uuid", b, getPath(a) + "/x" + a + ".data", "", ""},
+		{"copy under PATH_DATA", dataFile(a), a, conf.PATH_DATA},
+		{"copy under /dpool", layout(dpoolRoot, a), a, dpoolRoot},
+		{"copy under /boristore", layout(boristoreRoot, a), a, boristoreRoot},
+		{"Load-cleaned copy, PATH_DATA unclean", filepath.Join(conf.PATH_DATA+"/", "60/90/b0", a, a+".data"), a, conf.PATH_DATA},
+		// no id in the covered scan: b's own legacy path and a copy of b look the same, both count
+		{"own legacy path of b, or a copy of b", layout(dpoolRoot, b), b, dpoolRoot},
+		{"own path of b under PATH_DATA, or a copy", dataFile(b), b, conf.PATH_DATA},
+		{"non-uuid base name", root + "/local/sample.data", "", ""},
+		{"no aa/bb/cc layout", root + "/local/" + a + ".data", a, ""},
+		{"dir and file differ", getPath(b) + "/" + a + ".data", a, ""},
+		{"other aa/bb/cc", dpoolRoot + "/aa/bb/cc/" + a + "/" + a + ".data", a, ""},
+		{"no slash", a + ".data", "", ""},
+		{"suffix after .data", dataFile(a) + ".bak", "", ""},
+		{"x before the uuid", getPath(a) + "/x" + a + ".data", "", ""},
 	} {
-		s := &refSnapshot{ids: map[string]bool{}, roots: map[string]bool{}}
-		s.add(c.node, c.path)
-		want := map[string]bool{}
-		if c.referenced != "" {
-			want[c.referenced] = true
-		}
-		if !reflect.DeepEqual(s.ids, want) {
-			t.Errorf("%s: %q of %s references %v, want %v", c.name, c.path, c.node, s.ids, want)
+		s := newRefSnapshot([]string{a, b})
+		s.add(c.path)
+		for _, u := range []string{a, b} {
+			r := s.ids[u]
+			want := idRefs{}
+			if u == c.named {
+				want = idRefs{n: 1, paths: []string{c.path}}
+			}
+			if !reflect.DeepEqual(*r, want) {
+				t.Errorf("%s: %q gives %s %+v, want %+v", c.name, c.path, u, *r, want)
+			}
+			// for node uuids the snapshot counts exactly what the old per-node regex matched (the $ne on
+			// id, which the snapshot cannot apply, is left to the fresh check)
+			old := regexp.MustCompile(dataFileRefPattern(u)).MatchString(c.path)
+			if (r.n == 1) != old {
+				t.Errorf("%s: snapshot counts %d for %s, dataFileRefPattern matches %v", c.name, r.n, u, old)
+			}
 		}
 		wantRoots := map[string]bool{}
 		if c.root != "" {
@@ -67,47 +77,92 @@ func TestRefSnapshotAdd(t *testing.T) {
 		if !reflect.DeepEqual(s.roots, wantRoots) {
 			t.Errorf("%s: roots %v, want %v", c.name, s.roots, wantRoots)
 		}
-		// for node uuids the snapshot means what the old per-node query matched
-		for _, u := range []string{a, b} {
-			old := regexp.MustCompile(dataFileRefQuery(u)["file.path"].(bson.RegEx).Pattern).MatchString(c.path) && c.node != u
-			if s.ids[u] != old {
-				t.Errorf("%s: snapshot says %s referenced %v, dataFileRefQuery %v", c.name, u, s.ids[u], old)
-			}
-		}
 	}
 }
 
-// queryFields reads the query shape of q (mgo keeps it unexported)
-func queryFields(q *mgo.Query) (filter, selector, hint interface{}, maxTimeMS int, limit int32) {
+// the snapshot counts every path naming the data file of an id of its set (one per node) and keeps
+// the string while it is the only one (from 2 on the id is referenced without a lookup); ids outside
+// the set are not recorded, their data roots are
+func TestRefSnapshotCountsOnlyTheSet(t *testing.T) {
+	root := tempPaths(t)
+	defer os.RemoveAll(root)
+	a, b, out := testUUID, otherUUID, refID(3)
+	s := newRefSnapshot([]string{a, b})
+	s.add(layout(dpoolRoot, a))
+	if r := s.ids[a]; r.n != 1 || !reflect.DeepEqual(r.paths, []string{layout(dpoolRoot, a)}) {
+		t.Errorf("%s after one path: %+v", a, *r)
+	}
+	for _, p := range []string{dataFile(a), dataFile(a), layout(boristoreRoot, out), root + "/local/" + out + ".data"} {
+		s.add(p)
+	}
+	if r := s.ids[a]; r.n != 3 || len(r.paths) != 0 {
+		t.Errorf("%s: %+v, want 3 and no path", a, *r)
+	}
+	if r := s.ids[b]; r.n != 0 || len(r.paths) != 0 {
+		t.Errorf("%s: %+v", b, *r)
+	}
+	if _, ok := s.ids[out]; ok || len(s.ids) != 2 {
+		t.Errorf("%s (not in the set) recorded: %v", out, s.ids)
+	}
+	if want := map[string]bool{conf.PATH_DATA: true, dpoolRoot: true, boristoreRoot: true}; !reflect.DeepEqual(s.roots, want) {
+		t.Errorf("roots %v, want %v", s.roots, want)
+	}
+}
+
+// queryShape is the shape of an mgo query as it is sent (mgo keeps it unexported)
+type queryShape struct {
+	filter, selector, hint, sort interface{}
+	maxTimeMS                    int
+	limit                        int32
+}
+
+func shapeOf(q *mgo.Query) queryShape {
 	get := func(f reflect.Value) interface{} {
 		return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem().Interface()
 	}
 	op := reflect.ValueOf(q).Elem().FieldByName("query").FieldByName("op")
 	opts := op.FieldByName("options")
-	return get(op.FieldByName("query")), get(op.FieldByName("selector")), get(opts.FieldByName("Hint")),
-		get(opts.FieldByName("MaxTimeMS")).(int), get(op.FieldByName("limit")).(int32)
+	return queryShape{get(op.FieldByName("query")), get(op.FieldByName("selector")), get(opts.FieldByName("Hint")),
+		get(opts.FieldByName("OrderBy")), get(opts.FieldByName("MaxTimeMS")).(int), get(op.FieldByName("limit")).(int32)}
 }
 
-// the two queries as sent: filter, projection, maxTimeMS (both), hint and limit (fresh check)
+// the queries as sent: filter, projection, hint, sort (only the md5 match's top-1), maxTimeMS (below
+// the client's real socket timeout) and limit, for the snapshot, the fresh check, findCopies and the
+// other queries of the reaper, Delete and copy creation
 func TestRefQueries(t *testing.T) {
 	c := &mgo.Collection{Database: &mgo.Database{Session: &mgo.Session{}, Name: "ShockDB"}, Name: "Nodes", FullName: "ShockDB.Nodes"}
-
-	filter, selector, hint, maxTime, limit := queryFields(refSnapshotQuery(c))
-	if !reflect.DeepEqual(filter, bson.M{"file.path": bson.M{"$gt": "", "$regex": `\.data$`}}) {
-		t.Errorf("snapshot filter %#v", filter)
-	}
-	if !reflect.DeepEqual(selector, bson.M{"id": 1, "file.path": 1, "_id": 0}) {
-		t.Errorf("snapshot projection %#v", selector)
-	}
-	if hint != nil || limit != 0 {
-		t.Errorf("snapshot hint %v, limit %d", hint, limit)
-	}
-	if maxTime != int(refSnapshotMaxTime/time.Millisecond) || maxTime == 0 {
-		t.Errorf("snapshot maxTimeMS %d", maxTime)
-	}
-	// the server must give up before the client: DbTimeout on a clock running twice as fast
-	if refSnapshotMaxTime >= db.DbTimeout/2 || refCheckMaxTime >= db.DbTimeout/2 {
-		t.Errorf("maxTime %s / %s not below the client's real socket timeout %s", refSnapshotMaxTime, refCheckMaxTime, db.DbTimeout/2)
+	ms := func(d time.Duration) int { return int(d / time.Millisecond) }
+	paths := []string{"/a/" + testUUID + ".data", "/b/" + testUUID + ".data"}
+	expired := (&NodeReaper{}).getQuery()
+	for name, q := range map[string]struct {
+		got  *mgo.Query
+		want queryShape
+	}{
+		// covered: only file.path is read, _id excluded, hinted on file.path_1
+		"snapshot": {refSnapshotQuery(c), queryShape{bson.M{"file.path": bson.M{"$gt": "", "$regex": `\.data$`}},
+			bson.M{"file.path": 1, "_id": 0}, bson.D{{Name: "file.path", Value: 1}}, nil, ms(refSnapshotMaxTime), 0}},
+		// mgo's Limit(1) is -1: a single batch of one document
+		"fresh check": {refCheckQuery(c, testUUID, paths), queryShape{bson.M{"file.path": bson.M{"$in": paths}, "id": bson.M{"$ne": testUUID}},
+			bson.M{"id": 1, "_id": 0}, bson.D{{Name: "file.path", Value: 1}}, nil, ms(refCheckMaxTime), -1}},
+		// whole nodes (the hand-over uses them), sorted by findCopies, not by the server
+		"findCopies": {findCopiesQuery(c, testUUID), queryShape{bson.M{"file.path": bson.M{"$gt": "", "$regex": "/" + regexp.QuoteMeta(testUUID) + `\.data$`}, "id": bson.M{"$ne": testUUID}},
+			nil, bson.D{{Name: "file.path", Value: 1}}, nil, ms(findCopiesMaxTime), 0}},
+		"Delete: virtual parts": {virtualRefsQuery(c, testUUID), queryShape{bson.M{"file.virtual_parts": testUUID},
+			bson.M{"id": 1, "_id": 0}, nil, nil, ms(nodeQueryMaxTime), -1}}, // not hinted: one equality, no $ne, no sort
+		"reaper: expired nodes": {expiredNodesQuery(c, expired), queryShape{expired,
+			nil, bson.D{{Name: "expiration", Value: 1}}, nil, ms(nodeQueryMaxTime), 0}},
+		// the oldest match only: hinted, so the server sorts the md5 matches (top-1) instead of walking created_on_1
+		"upload: md5 match": {md5MatchQuery(c, "0123456789abcdef0123456789abcdef"), queryShape{bson.M{"file.checksum.md5": "0123456789abcdef0123456789abcdef", "type": "basic"},
+			nil, bson.D{{Name: "file.checksum.md5", Value: 1}}, bson.D{{Name: "created_on", Value: 1}}, ms(nodeQueryMaxTime), -1}},
+	} {
+		got := shapeOf(q.got)
+		if !reflect.DeepEqual(got, q.want) {
+			t.Errorf("%s:\n got %#v\nwant %#v", name, got, q.want)
+		}
+		// the server must give up before the client: DbTimeout on a clock running twice as fast
+		if got.maxTimeMS == 0 || time.Duration(got.maxTimeMS)*time.Millisecond >= db.DbTimeout/2 {
+			t.Errorf("%s: maxTimeMS %d not below the client's real socket timeout %s", name, got.maxTimeMS, db.DbTimeout/2)
+		}
 	}
 	rx := regexp.MustCompile(refSnapshotFilter()["file.path"].(bson.M)["$regex"].(string))
 	for p, want := range map[string]bool{dataFile(testUUID): true, "/x/sample.data": true, "/x/a.data.bak": false, "/x/adata": false} {
@@ -115,23 +170,13 @@ func TestRefQueries(t *testing.T) {
 			t.Errorf("snapshot regex on %q: %v", p, !want)
 		}
 	}
-
-	paths := []string{"/a/" + testUUID + ".data", "/b/" + testUUID + ".data"}
-	filter, selector, hint, maxTime, limit = queryFields(refCheckQuery(c, testUUID, paths))
-	if !reflect.DeepEqual(filter, bson.M{"file.path": bson.M{"$in": paths}, "id": bson.M{"$ne": testUUID}}) {
-		t.Errorf("check filter %#v", filter)
-	}
-	if !reflect.DeepEqual(selector, bson.M{"id": 1, "_id": 0}) {
-		t.Errorf("check projection %#v", selector)
-	}
-	if !reflect.DeepEqual(hint, bson.D{{Name: "file.path", Value: 1}}) {
-		t.Errorf("check hint %#v", hint)
-	}
-	if limit != -1 { // mgo's Limit(1): a single batch of one document
-		t.Errorf("check limit %d", limit)
-	}
-	if maxTime != int(refCheckMaxTime/time.Millisecond) || maxTime == 0 {
-		t.Errorf("check maxTimeMS %d", maxTime)
+	// the copies regex: a suffix "/<id>.data"; every path it matches is > "" (the $gt bound loses none)
+	rx = regexp.MustCompile(dataFileRefPattern(testUUID))
+	for p, want := range map[string]bool{dataFile(testUUID): true, "/x/" + testUUID + ".data": true, "/" + testUUID + ".data": true,
+		testUUID + ".data": false, "/x/x" + testUUID + ".data": false, dataFile(testUUID) + ".bak": false, dataFile(otherUUID): false} {
+		if rx.MatchString(p) != want {
+			t.Errorf("copies regex on %q: %v", p, !want)
+		}
 	}
 }
 
@@ -200,7 +245,7 @@ func newRefEnv(t *testing.T) *refEnv {
 	e := &refEnv{t: t, f: f, checks: map[string][][]string{}, lookups: map[string]int{}}
 	saved := []interface{}{scanDataFileRefs, findDataFileRef, reaperErrorf, cache.LookupNode, conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK, conf.LocationsMap}
 	t.Cleanup(func() {
-		scanDataFileRefs = saved[0].(func(func(string, string)) error)
+		scanDataFileRefs = saved[0].(func(func(string)) error)
 		findDataFileRef = saved[1].(func(string, []string) (bool, error))
 		reaperErrorf = saved[2].(func(string, ...interface{}))
 		cache.LookupNode = saved[3].(func(string) (cache.NodeInfo, error))
@@ -211,13 +256,14 @@ func newRefEnv(t *testing.T) *refEnv {
 		cache.CacheMap = nil
 		os.RemoveAll(root)
 	})
-	scanDataFileRefs = func(add func(id string, path string)) error {
+	// the covered scan: file.path only, no id
+	scanDataFileRefs = func(add func(path string)) error {
 		e.scans++
 		e.lookupsAtScan = e.totalLookups()
 		f.mu.Lock()
 		for _, id := range f.order {
 			if n, ok := f.nodes[id]; ok && n.File.Path > "" && strings.HasSuffix(n.File.Path, ".data") {
-				add(id, n.File.Path)
+				add(n.File.Path)
 			}
 		}
 		f.mu.Unlock()
@@ -422,18 +468,19 @@ func TestCachePassFreshCheckFindsNewCopy(t *testing.T) {
 	}
 }
 
-// the cache_ttl loop and EvictForSpace share one snapshot; its roots go into every fresh check
+// the cache_ttl loop and EvictForSpace share one snapshot; its roots go into every fresh check, and
+// a path the snapshot saw once is looked up exactly, in both
 func TestCachePassSameSnapshotForSpace(t *testing.T) {
 	e := newRefEnv(t)
 	a, b, d := testUUID, copy2UUID, otherUUID
-	e.cached(Node{Id: a}, 5) // expired, referenced by a legacy /dpool copy
+	e.cached(Node{Id: a}, 5) // expired, referenced by a legacy /dpool copy (one path: fresh check)
 	e.cached(Node{Id: b}, 5) // expired
 	e.cached(Node{Id: d}, 2) // not expired (cache_ttl 3 h), evicted for space
 	cp := Node{Id: copyUUID}
 	cp.File.Path = layout(dpoolRoot, a)
 	e.f.add(cp)
 	bori := Node{Id: refID(9)}
-	bori.File.Path = layout(boristoreRoot, refID(9)) // an own legacy path: a root, no reference
+	bori.File.Path = layout(boristoreRoot, refID(9)) // not in the CacheMap: only its root is recorded
 	e.f.add(bori)
 	conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK = 0, 0
 	cachePass()
@@ -443,8 +490,11 @@ func TestCachePassSameSnapshotForSpace(t *testing.T) {
 	if e.evicted(a) || !e.evicted(b) || !e.evicted(d) {
 		t.Errorf("evicted: a %v b %v d %v", e.evicted(a), e.evicted(b), e.evicted(d))
 	}
-	if e.lookups[a] != 2 || len(e.checks[a]) != 0 {
-		t.Errorf("%s: %d lookups, fresh checks %v; want 2 lookups answered by the snapshot", a, e.lookups[a], e.checks[a])
+	if e.lookups[a] != 2 || len(e.checks[a]) != 2 || !contains(e.checks[a][0], layout(dpoolRoot, a)) || !contains(e.checks[a][1], layout(dpoolRoot, a)) {
+		t.Errorf("%s: %d lookups, fresh checks %v; want 2 of each, with the /dpool path", a, e.lookups[a], e.checks[a])
+	}
+	if passSnapshot() != nil {
+		t.Error("snapshot left behind")
 	}
 	for _, id := range []string{b, d} {
 		if len(e.checks[id]) != 1 {
@@ -544,5 +594,224 @@ func TestLoadRewriteIsCandidate(t *testing.T) {
 		if ok != (want != "") || (ok && p != want) || (!ok && p != in) {
 			t.Errorf("%q: %q %v, want %q", in, p, ok, want)
 		}
+	}
+}
+
+// the snapshot has no node ids: a single path naming U's data file may be U's own legacy file.path.
+// The fresh check (id $ne U) looks it up and finds no other node: U is evicted.
+func TestCachePassOwnLegacyPathNotReferenced(t *testing.T) {
+	e := newRefEnv(t)
+	root := filepath.Dir(conf.PATH_DATA)
+	for i, own := range []string{layout(dpoolRoot, refID(1)), root + "/legacy/" + refID(2) + ".data"} {
+		u := refID(1 + i)
+		n := Node{Id: u}
+		n.File.Path = own
+		e.cached(n, 5)
+		e.checks = map[string][][]string{}
+		cachePass()
+		if !e.evicted(u) || cache.CacheMap[u] != nil {
+			t.Errorf("own path %q: %s kept", own, u)
+		}
+		if len(e.checks[u]) != 1 || !contains(e.checks[u][0], own) {
+			t.Errorf("own path %q: fresh checks %v, want one with it", own, e.checks[u])
+		}
+	}
+}
+
+// one path of another node naming U's data file in a spelling that is not a refCandidate: the fresh
+// check looks it up because the snapshot saw it, finds it and keeps U
+func TestCachePassSinglePathOfOtherNodeReferenced(t *testing.T) {
+	e := newRefEnv(t)
+	root := filepath.Dir(conf.PATH_DATA)
+	u := refID(1)
+	odd := root + "/local/" + u + ".data" // no aa/bb/cc: no candidate spelling
+	if contains(refCandidates(u, "", map[string]bool{dpoolRoot: true, boristoreRoot: true, conf.PATH_DATA: true}), odd) {
+		t.Fatalf("%q is a candidate; the test needs one that is not", odd)
+	}
+	e.cached(Node{Id: u}, 5)
+	cp := Node{Id: copyUUID}
+	cp.File.Path = odd
+	e.f.add(cp)
+	cachePass()
+	if e.evicted(u) || cache.CacheMap[u] == nil {
+		t.Errorf("%s evicted although %s refers to it", u, copyUUID)
+	}
+	if len(e.checks[u]) != 1 || !contains(e.checks[u][0], odd) {
+		t.Errorf("fresh checks %v, want one with %q", e.checks[u], odd)
+	}
+}
+
+// a node seen once by the snapshot may save Load's rewrite of its file.path before U's check (a PUT
+// holds only that node's lock); the rewrite is looked up too, so the reference is not lost
+func TestCachePassSnapshotPathRewrittenAfterScan(t *testing.T) {
+	e := newRefEnv(t)
+	root := filepath.Dir(conf.PATH_DATA)
+	u := refID(1)
+	legacy := root + "/r/zz/zz/zz/" + u + "/" + u + ".data" // other aa/bb/cc: neither it nor its rewrite is a candidate
+	rewritten, ok := legacyPathRewrite(legacy)
+	if !ok || contains(refCandidates(u, "", map[string]bool{root + "/r": true}), rewritten) {
+		t.Fatalf("rewrite %q %v: the test needs one that is not a candidate", rewritten, ok)
+	}
+	e.cached(Node{Id: u}, 5)
+	cp := Node{Id: copyUUID}
+	cp.File.Path = legacy
+	e.f.add(cp)
+	e.afterScan = func() { // a Save of the copy's Load result, after the scan
+		cp.File.Path = rewritten
+		e.f.mu.Lock()
+		e.f.nodes[cp.Id] = cp
+		e.f.mu.Unlock()
+	}
+	cachePass()
+	if e.evicted(u) || cache.CacheMap[u] == nil {
+		t.Errorf("%s evicted although %s refers to it as %q", u, copyUUID, rewritten)
+	}
+	if len(e.checks[u]) != 1 || !contains(e.checks[u][0], legacy) || !contains(e.checks[u][0], rewritten) {
+		t.Errorf("fresh checks %v, want one with %q and %q", e.checks[u], legacy, rewritten)
+	}
+}
+
+// two paths naming U's data file: one belongs to another node, U is referenced without a fresh
+// check or a node load (also when one of them is U's own legacy file.path)
+func TestCachePassTwoPathsReferencedWithoutCheck(t *testing.T) {
+	e := newRefEnv(t)
+	u, v := refID(1), refID(2)
+	e.cached(Node{Id: u}, 5)
+	for i, p := range []string{dataFile(u), layout(dpoolRoot, u)} {
+		cp := Node{Id: refID(10 + i)}
+		cp.File.Path = p
+		e.f.add(cp)
+	}
+	own := Node{Id: v}
+	own.File.Path = layout(dpoolRoot, v)
+	e.cached(own, 5)
+	cp := Node{Id: refID(12)}
+	cp.File.Path = layout(boristoreRoot, v)
+	e.f.add(cp)
+	loads := 0
+	saved := loadNode
+	defer func() { loadNode = saved }()
+	loadNode = func(id string) (*Node, error) { loads++; return saved(id) }
+	cachePass()
+	for _, id := range []string{u, v} {
+		if e.evicted(id) || cache.CacheMap[id] == nil {
+			t.Errorf("%s evicted", id)
+		}
+	}
+	if e.nchecks != 0 || loads != 0 {
+		t.Errorf("%d fresh checks %v, %d node loads; want none", e.nchecks, e.checks, loads)
+	}
+}
+
+// an id added to the CacheMap after the pass took its ids is not in the snapshot: its check fails
+// without a query and the copy is kept (here EvictForSpace tries it); the next pass has it
+func TestCachePassIDAddedDuringPassKept(t *testing.T) {
+	e := newRefEnv(t)
+	u, late := refID(1), refID(2)
+	loads := map[string]int{} // the reference check's node loads (cache.LookupNode is e.lookups)
+	saved := loadNode
+	defer func() { loadNode = saved }()
+	loadNode = func(id string) (*Node, error) { loads[id]++; return saved(id) }
+	e.cached(Node{Id: u}, 5)
+	e.afterScan = func() { e.cached(Node{Id: late}, 5) }
+	conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK = 0, 0
+	cachePass()
+	if !e.evicted(u) || loads[u] != 1 {
+		t.Errorf("%s: evicted %v, %d reference-check loads; want evicted after 1", u, e.evicted(u), loads[u])
+	}
+	if e.evicted(late) || cache.CacheMap[late] == nil || e.lookups[late] != 1 || len(e.checks[late]) != 0 || loads[late] != 0 {
+		t.Errorf("%s: evicted %v, in CacheMap %v, %d lookups, fresh checks %v, %d reference-check loads; want kept after one lookup, no check, no load", late, e.evicted(late), cache.CacheMap[late] != nil, e.lookups[late], e.checks[late], loads[late])
+	}
+	e.afterScan = nil
+	cachePass()
+	if !e.evicted(late) || len(e.checks[late]) != 1 || loads[late] != 1 {
+		t.Errorf("next pass: %s evicted %v, fresh checks %v, %d reference-check loads", late, e.evicted(late), e.checks[late], loads[late])
+	}
+	// the check itself: an id outside the set fails, without a load or a query
+	setPassRefs(newRefSnapshot([]string{u}))
+	defer setPassRefs(nil)
+	n, l := e.nchecks, loads[late]
+	if _, err := cacheReferenced(late); err == nil || !strings.Contains(err.Error(), "added to the CacheMap after the reference snapshot") || e.nchecks != n || loads[late] != l {
+		t.Errorf("check outside the set: %v, %d fresh checks, %d loads", err, e.nchecks-n, loads[late]-l)
+	}
+}
+
+// reaperPassEnv runs NodeReaper.pass over a refEnv with a fake expired-node query; order records
+// the snapshot (cachePass) and the expired-node query in the order they ran
+func reaperPassEnv(t *testing.T, expired func() (Nodes, error)) (e *refEnv, order *[]string) {
+	e = newRefEnv(t)
+	order = &[]string{}
+	saved := []interface{}{findExpiredNodes, conf.NODE_DATA_REMOVAL, conf.PATH_CACHE}
+	t.Cleanup(func() {
+		findExpiredNodes = saved[0].(func(bson.M) (Nodes, error))
+		conf.NODE_DATA_REMOVAL = saved[1].(bool)
+		conf.PATH_CACHE = saved[2].(string)
+	})
+	conf.NODE_DATA_REMOVAL = false
+	scan := scanDataFileRefs
+	scanDataFileRefs = func(add func(path string)) error { *order = append(*order, "snapshot"); return scan(add) }
+	findExpiredNodes = func(filter bson.M) (Nodes, error) {
+		if filter["$and"] == nil { // getQuery
+			t.Errorf("expired-node filter %v", filter)
+		}
+		*order = append(*order, "expired nodes")
+		return expired()
+	}
+	return
+}
+
+// M1: the cache pass runs before the expired nodes are read and deleted: eviction does not wait
+// behind expired nodes (each with a copies query, every pass)
+func TestReaperPassCacheBeforeExpiry(t *testing.T) {
+	var e *refEnv
+	e, order := reaperPassEnv(t, func() (Nodes, error) {
+		n, _ := e.f.node(refID(2))
+		return Nodes{&n}, nil
+	})
+	e.cached(Node{Id: refID(1)}, 5) // expired cache copy: evicted by the cache pass
+	e.f.add(Node{Id: refID(2)})     // expired node: deleted
+	copiesQueries := 0
+	e.f.findHook = func() {
+		if !e.evicted(refID(1)) {
+			t.Error("copies query of an expired node before the cache eviction")
+		}
+		copiesQueries++
+	}
+	(&NodeReaper{}).pass()
+	if got := strings.Join(*order, ","); got != "snapshot,expired nodes" {
+		t.Errorf("order %s, want the snapshot first", got)
+	}
+	if !e.evicted(refID(1)) || strings.Join(e.f.deleted, ",") != refID(2) || copiesQueries != 1 || len(e.logs) != 0 {
+		t.Errorf("evicted %v, deleted %v, %d copies queries, logs %q", e.evicted(refID(1)), e.f.deleted, copiesQueries, e.logs)
+	}
+}
+
+// the expired-node query fails: logged once (naming the expiration_1 index), no node expires in
+// that pass, and the cache pass (run before it) still evicts
+func TestReaperPassExpiredNodesError(t *testing.T) {
+	e, order := reaperPassEnv(t, func() (Nodes, error) {
+		return nil, errors.New("error processing query: planner returned error: bad hint")
+	})
+	e.cached(Node{Id: refID(1)}, 5)
+	(&NodeReaper{}).pass()
+	if got := strings.Join(*order, ","); got != "snapshot,expired nodes" {
+		t.Errorf("order %s, want the snapshot first", got)
+	}
+	if !e.evicted(refID(1)) || cache.CacheMap[refID(1)] != nil {
+		t.Errorf("%s not evicted", refID(1))
+	}
+	if len(e.logs) != 1 || !strings.Contains(e.logs[0], "cannot read the expired nodes") || !strings.Contains(e.logs[0], "expiration_1") ||
+		!strings.Contains(e.logs[0], "bad hint") || !strings.Contains(e.logs[0], "no node expires in this pass") {
+		t.Errorf("logs %q, want one naming expiration_1", e.logs)
+	}
+	if len(e.f.deleted) != 0 {
+		t.Errorf("deleted %v", e.f.deleted)
+	}
+	// without a cache path there is no cache pass; the expired-node query still runs
+	conf.PATH_CACHE = ""
+	*order = nil
+	(&NodeReaper{}).pass()
+	if got := strings.Join(*order, ","); got != "expired nodes" {
+		t.Errorf("no cache path: order %s", got)
 	}
 }
