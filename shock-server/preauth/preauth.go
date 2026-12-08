@@ -27,6 +27,10 @@ type PreAuth struct {
 	Nodes     []string          `bson:"nodes" json:"nodes"`
 	Options   map[string]string `bson:"options" json:"options"`
 	ValidTill time.Time         `bson:"validtill" json:"validtill"`
+	// Creator is the uuid of the user who created the preauth ("public" for
+	// an anonymous one). Delivery grants only what the creator can still
+	// read. Records written before this field existed have none.
+	Creator string `bson:"creator,omitempty" json:"creator,omitempty"`
 }
 
 // Initialize is an explicit init. Requires db.Initialize
@@ -38,15 +42,21 @@ func Initialize() {
 		Keys: bson.D{{Key: "id", Value: 1}}, Options: options.Index().SetUnique(true)})
 }
 
-// New preauth takes the id, type, node ids, and a map of options
-func New(id string, t string, nids []string, opts map[string]string) (p *PreAuth, err error) {
-	p = &PreAuth{Id: id, Type: t, Nodes: nids, Options: opts, ValidTill: time.Now().AddDate(0, 1, 0)}
+// New preauth takes the id, type, node ids, a map of options and the uuid of
+// the creating user ("public" for an anonymous user)
+func New(id string, t string, nids []string, opts map[string]string, creator string) (p *PreAuth, err error) {
+	p = &PreAuth{Id: id, Type: t, Nodes: nids, Options: opts, ValidTill: time.Now().AddDate(0, 1, 0), Creator: creator}
 	ctx, cancel := db.Ctx()
 	defer cancel()
 	if _, err = collection().ReplaceOne(ctx, db.M{"id": p.Id}, p, options.Replace().SetUpsert(true)); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// Expired reports whether the preauth is past its ValidTill.
+func (p *PreAuth) Expired() bool {
+	return !time.Now().Before(p.ValidTill)
 }
 
 // Load preauth by id

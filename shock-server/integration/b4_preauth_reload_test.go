@@ -499,7 +499,7 @@ func TestB4PreauthKeptOnUnsupportedOptions(t *testing.T) {
 	} {
 		// such options are never stored by the API; write the preauth directly
 		pid := "b4badopt" + c.key
-		_, err := preauth.New(pid, "download", []string{id}, map[string]string{"filename": "x", c.key: c.val})
+		_, err := preauth.New(pid, "download", []string{id}, map[string]string{"filename": "x", c.key: c.val}, "")
 		prB4Fatal(t, assert.NoError(t, err))
 		for i := 0; i < 2; i++ {
 			r := prB4Fetch(t, serverURL+"/preauth/"+pid)
