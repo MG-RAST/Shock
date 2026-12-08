@@ -96,12 +96,12 @@ func Auth(header string) (u *user.User, err error) {
 	if err != nil {
 		// well-formed header, but no user matches the username and password
 		if db.IsNotFound(err) {
-			return nil, errors.New(e.InvalidCredentials)
+			return nil, e.ErrCredentialsRejected
 		}
 		if conf.DEBUG_AUTH {
-			err = fmt.Errorf("(Basic/Auth) user.FindByUsernamePassword returned: %s", err.Error())
+			return nil, fmt.Errorf("(Basic/Auth) user.FindByUsernamePassword returned: %w: %s", e.ErrAuthUnavailable, err.Error())
 		}
-		return
+		return nil, fmt.Errorf("(basic) MongoDB: %w: %s", e.ErrAuthUnavailable, err.Error())
 	}
 	return
 }

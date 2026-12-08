@@ -60,45 +60,72 @@ func Initialize() error {
 	return nil
 }
 
-// Authenticate _
+// Classes of authentication errors returned by Authenticate (test with
+// errors.Is). A header that no method recognises gives e.InvalidAuth.
+var (
+	// ErrUnavailable: the credential could not be checked (token server,
+	// key server or MongoDB failed); the client may retry.
+	ErrUnavailable = e.ErrAuthUnavailable
+	// ErrInvalidCredentials: the credential was checked and rejected.
+	ErrInvalidCredentials = e.ErrInvalidCredentials
+)
+
+// Authenticate returns the user for header. If no method accepts it, the
+// error is ErrInvalidCredentials when a method that owns the credential's
+// format rejected it (even if another method was unavailable), else
+// ErrUnavailable when a method could not check it, else
+// ErrInvalidCredentials when a method rejected it, else e.InvalidAuth.
 func Authenticate(header string) (u *user.User, err error) {
 	u = authCache.lookup(header)
 	if u != nil {
 		return
 	}
 
-	badCredentials := false
+	rejected, unavailable, badCredentials := false, false, false
 	for _, auth := range authMethods {
 		var expires time.Time
 		u, expires, err = auth(header)
+		if err == nil && u == nil {
+			// a failure, never an anonymous request
+			err = fmt.Errorf("%w: auth method returned no user", e.ErrAuthUnavailable)
+		}
 		if err != nil {
 
 			if conf.DEBUG_AUTH && len(authMethods) == 1 {
-				err = fmt.Errorf("(Authenticate) authMethod returned: %s", err.Error())
-				return
+				err = fmt.Errorf("(Authenticate) authMethod returned: %w", err)
+				return nil, err
 			}
 
-			if err.Error() == e.InvalidCredentials {
+			switch {
+			case errors.Is(err, e.ErrCredentialsRejected):
+				rejected = true
+			case errors.Is(err, e.ErrInvalidCredentials) || err.Error() == e.InvalidCredentials:
 				badCredentials = true
+			case errors.Is(err, e.ErrAuthUnavailable):
+				unavailable = true
 			}
 			// log actual error, return consistant invalid auth to user
 			logger.Error("Err@auth.Authenticate: " + err.Error())
 			continue
 		}
 
-		if u != nil {
-			authCache.add(header, u, expires)
-		}
+		authCache.add(header, u, expires)
 		return
 
 	}
 
+	switch {
+	case rejected:
+		err = e.ErrInvalidCredentials
+	case unavailable:
+		err = e.ErrAuthUnavailable
+	case badCredentials:
+		err = e.ErrInvalidCredentials
+	default:
+		err = errors.New(e.InvalidAuth)
+	}
 	if conf.DEBUG_AUTH {
-		err = fmt.Errorf("(Authenticate) No authMethod matched (count: %d)", len(authMethods))
-		return
+		err = fmt.Errorf("(Authenticate) No authMethod matched (count: %d): %w", len(authMethods), err)
 	}
-	if badCredentials {
-		return nil, errors.New(e.InvalidCredentials)
-	}
-	return nil, errors.New(e.InvalidAuth)
+	return nil, err
 }
