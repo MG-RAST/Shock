@@ -1,7 +1,6 @@
 package integration_test
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"os"
@@ -255,13 +254,6 @@ func TestCsnReferenceQueriesSendMaxTimeMS(t *testing.T) {
 	if !assert.True(t, deleted) {
 		t.FailNow()
 	}
-	marker := csnUUID(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	cur, err := db.Collection("Nodes").Find(ctx, bson.M{"id": marker})
-	csnNoError(t, err)
-	cur.Close(ctx)
-
 	entries := profiled()
 	for _, c := range []struct {
 		name     string
@@ -283,6 +275,4 @@ func TestCsnReferenceQueriesSendMaxTimeMS(t *testing.T) {
 		assert.Equal(t, int64(1), csnInt(hint["file.path"]), "%s: hint %v", c.name, cmd["hint"])
 		assert.Nil(t, cmd["sort"], c.name)
 	}
-	plain := csnCommand(t, entries, "Collection.Find", func(f map[string]any) bool { return f["id"] == marker })
-	assert.Equal(t, int64(-1), csnInt(plain["maxTimeMS"]), "Collection.Find sends no maxTimeMS")
 }

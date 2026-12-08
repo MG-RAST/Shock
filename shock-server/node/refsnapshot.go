@@ -190,6 +190,11 @@ func checkPaths(id string, own string, roots map[string]bool, seen []string) []s
 	return sortedKeys(set)
 }
 
+// errNotInSnapshot is the answer of cacheReferenced for an id that was not in
+// the CacheMap when the pass started: routine on a busy cache, not a failed
+// check.
+var errNotInSnapshot = errors.New("added to the cache map after the reference snapshot of this pass was read; kept until the next pass")
+
 // cacheReferenced reports whether another node's file.path refers to id's
 // data file, using the snapshot of the running pass (outside a pass the check
 // fails). own is id's file.path, loaded under its lock.
@@ -205,7 +210,7 @@ func checkPaths(id string, own string, roots map[string]bool, seen []string) []s
 // or subset node referring to id's data file is created under that lock
 // (lockCopySource), so the fresh check sees the ones created after the
 // snapshot. An id that was not in the CacheMap when the pass started is not in
-// the snapshot: the check fails and the copy is kept until the next pass.
+// the snapshot: errNotInSnapshot, and the copy is kept until the next pass.
 func cacheReferenced(id string, own string) (referenced bool, err error) {
 	s := passRefs()
 	if s == nil {
@@ -216,7 +221,7 @@ func cacheReferenced(id string, own string) (referenced bool, err error) {
 	}
 	r := s.ids[id]
 	if r == nil {
-		return false, fmt.Errorf("%s was added to the cache map after the reference snapshot of this pass was read; kept until the next pass", id)
+		return false, errNotInSnapshot
 	}
 	if r.n >= 2 {
 		return true, nil

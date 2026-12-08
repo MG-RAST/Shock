@@ -331,7 +331,8 @@ func TestTwoPathsReferencedWithoutCheck(t *testing.T) {
 }
 
 // an id added to the cache map after the snapshot was read is kept, without
-// a query; so is any id outside a pass
+// a query and without a charge to the pass; any id outside a pass is kept
+// too, as a failed check
 func TestIDAddedAfterSnapshotKept(t *testing.T) {
 	e := newRefEnv(t)
 	u, late := uid("late-u"), uid("late")
@@ -341,9 +342,11 @@ func TestIDAddedAfterSnapshotKept(t *testing.T) {
 	inPass(t, u)
 	assert.Equal(t, cache.GuardSkip, e.guard(late))
 	assert.Empty(t, e.checks[late])
-	if assert.Len(t, e.charged, 2) {
-		assert.Contains(t, e.charged[1], "added to the cache map after the reference snapshot")
+	if assert.Len(t, e.charged, 1, "an id outside the snapshot is not a failed check") {
+		assert.Contains(t, e.charged[0], "no reference snapshot")
 	}
+	_, err := cacheReferenced(late, "")
+	assert.Equal(t, errNotInSnapshot, err)
 	assert.Equal(t, cache.GuardEvict, e.guard(u))
 }
 

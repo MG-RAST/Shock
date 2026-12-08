@@ -95,7 +95,9 @@ var refFailed = cache.RefFailed
 //     is not conclusive, an exact query made under the node lock).
 //
 // Failed database calls (the node lookup, the reference check) are charged
-// to the time budget of the pass (cache.RefFailed).
+// to the time budget of the pass (cache.RefFailed). An id that is not in the
+// snapshot of the pass (cached after it was read) is no failure: it is kept
+// until the next pass.
 //
 // While the eviction runs the node lock is held and the node is marked in
 // transit, so FMOpen waits instead of downloading into the directory being
@@ -152,6 +154,9 @@ func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 	}
 	start = time.Now()
 	referenced, err := cacheReferenced(id, n.File.Path)
+	if err == errNotInSnapshot {
+		return decide(cache.GuardSkip, err.Error())
+	}
 	if err != nil {
 		refFailed(time.Since(start), err)
 		logger.Errorf("(CacheReaper) cannot check which nodes refer to the data file of %s: %s", id, err.Error())

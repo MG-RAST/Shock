@@ -15,10 +15,15 @@ import (
 func passFixture(t *testing.T, ages map[string]time.Duration) (f *spaceFixture, logs *[]string) {
 	t.Helper()
 	f = newSpaceFixture(t, ages)
-	prevErrorf, prevRefs := errorf, References
+	prevErrorf, prevRefs, prevRetry := errorf, References, snapshotRetry
 	logs = &[]string{}
 	errorf = func(format string, a ...interface{}) { *logs = append(*logs, fmt.Sprintf(format, a...)) }
-	t.Cleanup(func() { errorf, References = prevErrorf, prevRefs; BeginPass() })
+	idleSnapshot, idleLogged = time.Time{}, false
+	t.Cleanup(func() {
+		errorf, References, snapshotRetry = prevErrorf, prevRefs, prevRetry
+		idleSnapshot, idleLogged = time.Time{}, false
+		BeginPass()
+	})
 	BeginPass()
 	return
 }
@@ -176,6 +181,7 @@ func TestPassReadsReferencesOnlyWithWork(t *testing.T) {
 
 	usage, cr.ttl = 50, time.Hour // both expired
 	events = nil
+	snapshotRetry = 0 // the pass above evicted nothing
 	cr.pass()
 	assert.Equal(t, "references 2", events[0])
 	assert.Equal(t, "end", events[len(events)-1])
@@ -197,4 +203,80 @@ func TestPassReadsReferencesOnlyWithWork(t *testing.T) {
 	cr.pass()
 	assert.Empty(t, events)
 	assert.False(t, strings.Contains(strings.Join(*logs, "\n"), "guard"))
+}
+
+// Below the high watermark, a pass that read the references and evicted
+// nothing is not repeated for snapshotRetry (logged once); at or above the
+// high watermark the references are always read, and a pass that evicted
+// something is followed by a normal one.
+func TestPassSkipsSnapshotAfterIdlePass(t *testing.T) {
+	h := time.Hour
+	f, _ := passFixture(t, map[string]time.Duration{"ff0000-a": 2 * h, "ff0000-b": 3 * h})
+	usage := 50
+	diskUsage = func(string) (int, error) { return usage, nil }
+	prevInfof := infof
+	var infos []string
+	infof = func(format string, a ...interface{}) { infos = append(infos, fmt.Sprintf(format, a...)) }
+	t.Cleanup(func() { infof = prevInfof })
+	decision := GuardSkip
+	EvictionGuard = func(id string) (Decision, func()) { return decision, func() {} }
+	snapshots := 0
+	References = func(ids []string) (func(), error) { snapshots++; return func() {}, nil }
+	cr := &CacheCleanup{ttl: time.Hour, high: 90, low: 80}
+
+	cr.pass() // both expired, the guard keeps them
+	assert.Equal(t, 1, snapshots)
+	assert.Empty(t, infos)
+	cr.pass()
+	cr.pass()
+	assert.Equal(t, 1, snapshots, "no snapshot within snapshotRetry of an idle pass")
+	if assert.Len(t, infos, 1, "logged once") {
+		assert.Contains(t, infos[0], "evicted nothing")
+	}
+
+	usage = 95 // at or above the high watermark the snapshot is always taken
+	cr.pass()
+	cr.pass()
+	assert.Equal(t, 3, snapshots)
+
+	usage = 50
+	cr.pass()
+	assert.Equal(t, 3, snapshots)
+	snapshotRetry = 0 // the time has passed
+	cr.pass()
+	assert.Equal(t, 4, snapshots)
+
+	// a pass that evicts is not idle
+	only(t, "ff0000-a", func() {
+		decision = GuardEvict
+		cr.pass()
+		decision = GuardSkip
+	})
+	snapshotRetry = h
+	assert.Equal(t, 5, snapshots)
+	assert.False(t, f.cached("ff0000-a"))
+	cr.pass()
+	assert.Equal(t, 6, snapshots, "the pass after an eviction reads the references")
+	cr.pass()
+	assert.Equal(t, 6, snapshots)
+	assert.True(t, f.cached("ff0000-b"))
+}
+
+// A failed usage measurement is logged on every pass, once, with or without
+// an expired entry.
+func TestPassLogsFailedUsageMeasurement(t *testing.T) {
+	h := time.Hour
+	_, logs := passFixture(t, map[string]time.Duration{"ab0000-a": 2 * h})
+	diskUsage = func(string) (int, error) { return 0, errors.New("statfs failed") }
+	EvictionGuard = func(id string) (Decision, func()) { return GuardSkip, nil }
+	cr := &CacheCleanup{ttl: 10 * h, high: 90, low: 80}
+	cr.pass()
+	cr.pass()
+	if assert.Len(t, *logs, 2, "nothing expired: one line per pass") {
+		assert.Contains(t, (*logs)[1], "cannot measure the usage")
+		assert.Contains(t, (*logs)[1], "statfs failed")
+	}
+	cr.high = 0 // eviction for space disabled: nothing is measured
+	cr.pass()
+	assert.Len(t, *logs, 2)
 }

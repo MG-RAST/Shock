@@ -25,9 +25,25 @@ var References func(ids []string) (end func(), err error)
 // pass. Successes do not reset the sum.
 const refFailBudget = 2 * time.Minute
 
-// errorf logs the end of the evictions of a pass and the eviction for space it
-// skips because of that; replaced in tests.
-var errorf = logger.Errorf
+// errorf logs the end of the evictions of a pass, the eviction for space it
+// skips because of that and a pass without a usage measurement; infof logs
+// the passes skipped for snapshotRetry. Replaced in tests.
+var (
+	errorf = logger.Errorf
+	infof  = logger.Infof
+)
+
+// snapshotRetry is how long, below the high watermark, no reference snapshot
+// is taken after a pass that took one and evicted nothing; shortened in tests.
+var snapshotRetry = time.Hour
+
+// idleSnapshot is the end of the last pass if it took a reference snapshot
+// and evicted nothing (zero otherwise); idleLogged is whether a pass skipped
+// because of it was logged. Only the reaper goroutine uses them.
+var (
+	idleSnapshot time.Time
+	idleLogged   bool
+)
 
 // pass is the state of the current reaper pass (cleanExpiredCache, then
 // evictForSpace); BeginPass resets it.
@@ -35,6 +51,7 @@ var pass struct {
 	sync.Mutex
 	failures int           // failed guard calls in this pass
 	failed   time.Duration // the time they took, in total
+	evicted  int           // copies evicted in this pass
 	stopped  bool          // no more evictions in this pass
 	why      string        // why they were stopped
 }
@@ -44,7 +61,7 @@ var pass struct {
 func BeginPass() {
 	pass.Lock()
 	defer pass.Unlock()
-	pass.failures, pass.failed, pass.stopped, pass.why = 0, 0, false, ""
+	pass.failures, pass.failed, pass.evicted, pass.stopped, pass.why = 0, 0, 0, false, ""
 }
 
 // Stopped reports whether the evictions of the current pass were ended (see
@@ -77,6 +94,20 @@ func RefFailed(took time.Duration, err error) {
 		pass.why = fmt.Sprintf("%d failed node lookups or reference checks took %s in this pass (budget %s; last: %s)", pass.failures, pass.failed, refFailBudget, err.Error())
 		errorf("(CacheReaper) %s; no more cached copies are evicted in this pass", pass.why)
 	}
+}
+
+// noteEvicted counts a copy evicted in the current pass.
+func noteEvicted() {
+	pass.Lock()
+	defer pass.Unlock()
+	pass.evicted++
+}
+
+// evictedInPass is the number of copies evicted in the current pass.
+func evictedInPass() int {
+	pass.Lock()
+	defer pass.Unlock()
+	return pass.evicted
 }
 
 // IDs returns the ids in the CacheMap, in no particular order.

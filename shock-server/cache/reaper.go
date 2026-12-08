@@ -139,25 +139,51 @@ func (cr *CacheCleanup) pass() {
 			return
 		}
 		defer end()
+		defer func() {
+			idleSnapshot, idleLogged = time.Time{}, false
+			if evictedInPass() == 0 {
+				idleSnapshot = time.Now()
+			}
+		}()
 	}
 	cr.cleanExpiredCache()
 	cr.evictForSpace()
 }
 
-// hasWork reports whether a pass has anything to try: an expired CacheMap
-// entry, or the cache filesystem at or above the high watermark (a failed
-// measurement is reported by evictForSpace, which then evicts nothing).
+// hasWork reports whether a pass has anything to try: the cache filesystem at
+// or above the high watermark, or an expired CacheMap entry. A failed
+// measurement is logged here when the pass ends here (otherwise by
+// evictForSpace, which then evicts nothing). Below the high watermark, expired
+// entries are no work for snapshotRetry after a pass that read the references
+// and evicted nothing: an entry the guard never lets go (no md5, no stored
+// remote location) stays expired for good.
 func (cr *CacheCleanup) hasWork(now time.Time) bool {
-	for _, uuid := range IDs() {
-		if cr.expired(uuid, now) {
+	var usageErr error
+	if cr.high > 0 {
+		pct, err := diskUsage(conf.PATH_CACHE)
+		if err == nil && pct >= cr.high {
 			return true
 		}
+		usageErr = err
 	}
-	if cr.high <= 0 {
-		return false
+	work := false
+	for _, uuid := range IDs() {
+		if cr.expired(uuid, now) {
+			work = true
+			break
+		}
 	}
-	pct, err := diskUsage(conf.PATH_CACHE)
-	return err == nil && pct >= cr.high
+	if work && References != nil && !idleSnapshot.IsZero() && now.Sub(idleSnapshot) < snapshotRetry {
+		if !idleLogged {
+			idleLogged = true
+			infof("(CacheReaper) the last pass read the references and evicted nothing: expired cached copies are not tried again before %s (or the high watermark)", idleSnapshot.Add(snapshotRetry).Format(time.RFC3339))
+		}
+		work = false
+	}
+	if !work && usageErr != nil {
+		errorf("(CacheReaper) cannot measure the usage of %s: %s", conf.PATH_CACHE, usageErr.Error())
+	}
+	return work
 }
 
 // expired reports whether the CacheMap entry of uuid exists and has not been
@@ -211,6 +237,7 @@ func (cr *CacheCleanup) cleanExpiredCache() {
 					logger.Errorf("(CacheReaper) Failed to evict expired item %s: %s", uuid, err.Error())
 				} else if evicted {
 					removed++
+					noteEvicted()
 				}
 			}
 			release()
@@ -328,6 +355,7 @@ func (cr *CacheCleanup) evictForSpace() {
 			continue
 		}
 		evicted++
+		noteEvicted()
 		freed += size
 		// pct keeps the last good measurement for the summary below
 		cur, merr := diskUsage(conf.PATH_CACHE)
