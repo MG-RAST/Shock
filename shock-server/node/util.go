@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/ioutil"
 	"log"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -76,7 +75,21 @@ func SortByteArray(b []byte) []byte {
 //  Open opens the named file for reading from local disk
 //  Open file on list of remote stores
 
+// fmOpenTransitPoll is how often FMOpen checks whether another request's
+// transfer of the node (download, upload, eviction) has ended; replaced in
+// tests.
+var fmOpenTransitPoll = time.Second
+
 // FMOpen drop in replacement for os.Open that attempts to download files from locations stored in MongoDB
+//
+// If the file at filepath (the data file PATH_DATA/aa/bb/cc/<uuid>/<uuid>.data
+// of node <uuid>) cannot be opened, the node is marked in transit (after
+// waiting for a transfer of another request to end), the file is opened again
+// in case that transfer restored it, and otherwise it is fetched from the
+// node's locations in order: a location ID missing from Locations.yaml or of
+// an unsupported type is logged and skipped, a failed download is logged and
+// the next location tried. A file that landed in the cache (a symlink into the
+// node's cache dir) is registered with the cache reaper.
 func FMOpen(filepath string) (f *os.File, err error) {
 
 	// try to read file from disk
@@ -119,12 +132,21 @@ func FMOpen(filepath string) (f *os.File, err error) {
 			break
 		}
 		TransitMapMutex.Unlock()
-		time.Sleep(1 * time.Second)
+		time.Sleep(fmOpenTransitPoll)
 	}
 	nodeInstance.SetInTransit()
 	TransitMapMutex.Unlock()
 
 	defer nodeInstance.UnSetInTransitLocked() // this is locked internally
+
+	// Another request may have restored the file since the open above: one
+	// this request waited for, or one that ended before this one checked.
+	if f, err = os.Open(filepath); err == nil {
+		if conf.PATH_CACHE != "" {
+			cache.Touch(uuid)
+		}
+		return
+	}
 
 	// create the directory infrastructure for node and index
 	err = nodeInstance.Mkdir()
@@ -137,9 +159,10 @@ LocationLoop:
 	for _, location := range nodeInstance.Locations {
 
 		locationConfig, ok := conf.LocationsMap[location.ID]
-		if !ok {
-			err = fmt.Errorf("(FMOpen) location unknown %s", location.ID)
-			return
+		if !ok || locationConfig == nil {
+			// e.g. the hostname that older servers stamped on nodes they imported
+			logger.Errorf("(FMOpen) node %s: location %q is not configured, skipped", uuid, location.ID)
+			continue
 		}
 
 		var md5sum string
@@ -155,8 +178,8 @@ LocationLoop:
 			err, md5sum = AzureDownload(uuid, nodeInstance, locationConfig)
 
 		case "Shock":
-			// this should be expanded to handle Shock servers sharing the same Mongo instance
-			err, md5sum = ShockDownload(uuid, nodeInstance, locationConfig)
+			// the peer's ?export archive: data file and index files
+			err, md5sum = ShockImport(uuid, nodeInstance, locationConfig)
 
 		// case "IRods"
 		// 	err, md5sum = IRodsDownload(uuid, nodeInstance, locationConfig)
@@ -187,7 +210,7 @@ LocationLoop:
 			return
 		}
 
-		if md5sum != nodeMd5 {
+		if !strings.EqualFold(md5sum, nodeMd5) {
 			// err is nil here: the download itself succeeded
 			logger.Errorf("(FMOpen) %s download of %s from %s: md5sum=%s AND nodeMd5= %s", locationConfig.Type, uuid, location.ID, md5sum, nodeMd5)
 			discardDownload(uuid)
@@ -198,8 +221,9 @@ LocationLoop:
 		duration := time.Now().Sub(begin)
 		logger.Infof("(FMOpen) %s downloaded, UUID: %s, duration: %d, size:%d", locationConfig.Type, uuid, int(duration.Seconds()), int(nodeInstance.File.Size))
 
-		// register the new copy with the cache reaper
-		if conf.PATH_CACHE != "" {
+		// register a copy in the cache with the cache reaper; a regular file
+		// in the data dir (ShockImport with host_mode=master) is not one
+		if conf.PATH_CACHE != "" && cache.LinksInto(filepath, uuid) {
 			cache.Add(uuid, nodeInstance.File.Size)
 		}
 
@@ -750,97 +774,6 @@ func DaosDownload(uuid string, nodeInstance *Node) (err error, md5sum string) {
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
-
-// ShockDownload download a file from a Shock server
-func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfig) (err error, md5sum string) {
-
-	itemkey := fmt.Sprintf("%s.data", uuid)
-
-	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
-	if err != nil {
-		logger.Errorf("(ShockDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
-
-	var dst io.Writer
-	md5h := md5.New()
-	dst = io.MultiWriter(tmpfile, md5h)
-
-	// a transport helps with proxies, TLS configuration, keep-alives, compression, and other settings
-	transport := &http.Transport{
-		MaxIdleConns:       10,
-		IdleConnTimeout:    30 * time.Second,
-		DisableCompression: false,
-	}
-	client := &http.Client{Transport: transport}
-
-	// we expect the form "authorization: mgrast 12345678A123456789012345" the auth has to make sense for the remote Shock instance
-	authkey := location.AuthKey
-
-	url := fmt.Sprintf("%s/%s?download", location.URL, uuid)
-
-	// create a request to enable adding auth to header
-
-	request, err := http.NewRequest("GET", url, nil)
-	// ...
-	request.Header.Add("authorization", authkey)
-	resp, err := client.Do(request)
-
-	// For control over proxies, TLS configuration, keep-alives, compression, and other settings, create a Transport:
-
-	// tr := &http.Transport{
-	// 	MaxIdleConns:       10,
-	// 	IdleConnTimeout:    30 * time.Second,
-	// 	DisableCompression: true,
-	// }
-	// client := &http.Client{Transport: tr}
-	// resp, err := client.Get("https://example.com")
-
-	// Get the data
-
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-
-	// Check server response
-	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("bad status: %s", resp.Status)
-		return
-	}
-
-	// Writer the body to file
-	_, err = io.Copy(dst, resp.Body)
-	if err != nil {
-		logger.Errorf("(ShockDownload) Unable to download item %q for %s, %v", itemkey, uuid, err)
-		return
-	}
-
-	md5sum = fmt.Sprintf("%x", md5h.Sum(nil))
-
-	err = handleDataFile(tmpfile.Name(), uuid, "ShockDownload")
-	if err != nil {
-		logger.Debug(3, "(ShockDownload) error moving directory structure and symkink into place for : %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	// end of SHOCK specific part
-
-	// now download the indices
-	tmpfile.Close()
-
-	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
-	if err != nil {
-		log.Printf("(ShockDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
-
-	// END HERE - index file download not supported
-	return
-}
 
 // Unzip will decompress a zip archive, moving all files and folders q
 // within the zip file (parameter 1) to an output directory (parameter 2).

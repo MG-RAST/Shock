@@ -75,8 +75,19 @@ func (node *Node) IndexFiles() []string {
 	return getIndexFiles(node.Id)
 }
 
+// FilePath returns the path of the data file of node. A file.path naming a
+// Shock data file (see dataOwner: copy and subset nodes, also nodes whose
+// file.path was written by an older server under another data root such as
+// /dpool/... or /boristore/...) gives the owner's data file under the current
+// data root, getPath(owner)/<owner>.data; any other file.path (keep_file) is
+// returned as stored. The node is not changed: the stored file.path stays as
+// it is, and the reference queries (dataReferenceQuery, usesDataOf) keep
+// matching it by its "/<owner>.data" suffix.
 func (node *Node) FilePath() string {
 	if node.File.Path != "" {
+		if owner, external := dataOwner(node); !external {
+			return getPath(owner) + "/" + owner + ".data"
+		}
 		return node.File.Path
 	}
 	return getPath(node.Id) + "/" + node.Id + ".data"

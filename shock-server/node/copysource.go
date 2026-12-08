@@ -4,8 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
-	"strings"
+	"regexp"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/db"
@@ -50,21 +49,28 @@ var (
 	copySourceLockPoll = 20 * time.Millisecond
 )
 
+// shockDataFilePattern matches a file.path ending in "/<uuid>/<uuid>.data";
+// dataOwner also requires both uuids to be equal. This is the rule of the
+// 2021 servers (helper.go shockDataFile there): neither the data root nor the
+// aa/bb/cc levels are checked, since copies were written under other data
+// roots (/dpool/..., /boristore/...).
+var shockDataFilePattern = regexp.MustCompile(`/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.data$`)
+
 // dataOwner returns the id of the node that owns the data file of n: n
 // itself if its file.path is empty, the node named by a file.path ending in
-// "/<uuid>/<uuid>.data" (n is a copy or subset node), or n itself with
-// external true for any other file.path (keep_file of a local path).
+// "/<uuid>/<uuid>.data" with both uuids equal (n is a copy or subset node, or
+// a node whose own data file was recorded under an old data root), or n
+// itself with external true for any other file.path (keep_file of a local
+// path). The file.path is matched as stored, not cleaned.
 func dataOwner(n *Node) (owner string, external bool) {
 	if n.File.Path == "" {
 		return n.Id, false
 	}
-	p := path.Clean(n.File.Path)
-	base := path.Base(p)
-	id := strings.TrimSuffix(base, ".data")
-	if id == base || len(id) < 6 || path.Base(path.Dir(p)) != id {
+	m := shockDataFilePattern.FindStringSubmatch(n.File.Path)
+	if m == nil || m[1] != m[2] {
 		return n.Id, true
 	}
-	return id, false
+	return m[1], false
 }
 
 // lockCopySource loads node srcID, the source of a copy (copy_data) or subset
