@@ -3,13 +3,13 @@ package node
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/google/uuid"
 )
@@ -82,6 +82,16 @@ func (node *Node) FilePath() string {
 	return getPath(node.Id) + "/" + node.Id + ".data"
 }
 
+// OpenLocalData opens the data file of the node for reading without
+// downloading it: a keep_file import through local_paths (see
+// openLocalImport), any other file at FilePath.
+func (node *Node) OpenLocalData() (*os.File, error) {
+	if node.keptFile() {
+		return openLocalImport(node.File.Path, conf.PATH_LOCAL)
+	}
+	return os.Open(node.FilePath())
+}
+
 // misc
 func (node *Node) setId() {
 	node.Id = uuid.NewString()
@@ -145,7 +155,8 @@ func getIndexFiles(id string) (files []string) {
 
 	files, err := filepath.Glob(indexpath + "/*")
 	if err != nil {
-		log.Fatal(err)
+		// only a malformed pattern (a data path containing glob syntax)
+		logger.Errorf("(getIndexFiles) %s: %s", indexpath, err.Error())
 	}
 
 	return

@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
@@ -14,7 +15,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/go-chi/chi/v5"
-	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 // PUT: /node/{id} -> multipart-form
@@ -104,8 +104,7 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		rights := copy_data_node.Acl.Check(u.Uuid)
-		if copy_data_node.Acl.Owner != u.Uuid && u.Admin == false && copy_data_node.Acl.Owner != "public" && rights["read"] == false {
+		if !copy_data_node.CanRead(u) {
 			logger.Error("err@node_Update: (Authenticate) id=" + copy_data_id + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return
@@ -120,8 +119,7 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		rights := parentNode.Acl.Check(u.Uuid)
-		if parentNode.Acl.Owner != u.Uuid && u.Admin == false && parentNode.Acl.Owner != "public" && rights["read"] == false {
+		if !parentNode.CanRead(u) {
 			logger.Error("err@node_Update: (Authenticate) id=" + parentNode_id + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return

@@ -24,17 +24,11 @@ func checkLocalPath(path string, allowed string) (resolved string, err error) {
 	}
 	cleaned := filepath.Clean(path)
 
-	var roots []string
-	for _, p := range strings.Split(allowed, ",") {
-		p = filepath.Clean(strings.TrimSpace(p))
-		if filepath.IsAbs(p) {
-			roots = append(roots, p)
-		}
-	}
+	roots := localRoots(allowed)
 	if len(roots) == 0 {
 		return "", errors.New("local files path uploads must be configured. Please contact your Shock administrator")
 	}
-	notAllowed := errors.New("file not in local files path. Please contact your Shock administrator")
+	notAllowed := errNotLocalPath
 
 	if !insideAny(cleaned, roots) {
 		return "", notAllowed
@@ -48,16 +42,35 @@ func checkLocalPath(path string, allowed string) (resolved string, err error) {
 		return "", err
 	}
 
-	var resolvedRoots []string
-	for _, r := range roots {
-		if rr, rerr := filepath.EvalSymlinks(r); rerr == nil {
-			resolvedRoots = append(resolvedRoots, rr)
-		}
-	}
-	if !insideAny(resolved, resolvedRoots) {
+	if !insideAny(resolved, resolvedRoots(roots)) {
 		return "", notAllowed
 	}
 	return resolved, nil
+}
+
+var errNotLocalPath = errors.New("file not in local files path. Please contact your Shock administrator")
+
+// localRoots returns the cleaned absolute entries of the comma separated
+// list allowed; empty and relative entries are ignored.
+func localRoots(allowed string) (roots []string) {
+	for _, p := range strings.Split(allowed, ",") {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if filepath.IsAbs(p) {
+			roots = append(roots, p)
+		}
+	}
+	return
+}
+
+// resolvedRoots returns roots with symlinks resolved, without the entries
+// that cannot be resolved.
+func resolvedRoots(roots []string) (resolved []string) {
+	for _, r := range roots {
+		if rr, err := filepath.EvalSymlinks(r); err == nil {
+			resolved = append(resolved, rr)
+		}
+	}
+	return
 }
 
 // insideAny reports whether the cleaned absolute path p lies strictly below

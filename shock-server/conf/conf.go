@@ -98,7 +98,7 @@ type idxOpts struct {
 	sparse   bool
 }
 
-//const VERSION string = "[% VERSION %]"
+// const VERSION string = "[% VERSION %]"
 var VERSION string
 
 var VERSIONS = map[string]int{
@@ -487,7 +487,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddString(&PATH_SITE, "/usr/local/shock/site", "Paths", "site", "", "")
 	c_store.AddString(&PATH_DATA, "/usr/local/shock/data", "Paths", "data", "", "")
 	c_store.AddString(&PATH_LOGS, "/var/log/shock", "Paths", "logs", "", "")
-	c_store.AddString(&PATH_LOCAL, "/var/tmp", "Paths", "local_paths", "", "")
+	c_store.AddString(&PATH_LOCAL, "", "Paths", "local_paths", "", "comma separated directories that path uploads may import from; empty disables path uploads")
 	c_store.AddString(&PATH_PIDFILE, "", "Paths", "pidfile", "", "")
 
 	// cache
@@ -586,7 +586,55 @@ func ParseConfiguration() (err error) {
 		}
 	}
 
+	if err = checkLocalPaths(); err != nil {
+		return
+	}
+
 	return
+}
+
+// checkLocalPaths refuses a local_paths entry that contains or lies inside
+// the data path or the cache path: a path upload could import Shock's own
+// files (other nodes' data), and move_file or keep_file would hand them to
+// the importing user. Entries and paths are compared as configured and with
+// symlinks resolved. Relative entries are ignored, as for path uploads.
+func checkLocalPaths() error {
+	for _, l := range strings.Split(PATH_LOCAL, ",") {
+		l = strings.TrimSpace(l)
+		if !filepath.IsAbs(l) {
+			continue
+		}
+		for _, p := range []struct{ name, path string }{{"data", PATH_DATA}, {"cache_path", PATH_CACHE}} {
+			if p.path == "" {
+				continue
+			}
+			if pathsOverlap(l, p.path) {
+				return fmt.Errorf("invalid [Paths] local_paths entry %q: it contains or lies inside the %s directory %q; path uploads must not reach Shock's own files", l, p.name, p.path)
+			}
+		}
+	}
+	return nil
+}
+
+// pathsOverlap reports whether a and b (absolute) are equal or one lies below
+// the other, compared cleaned and, where they exist, with symlinks resolved.
+func pathsOverlap(a, b string) bool {
+	below := func(x, y string) bool {
+		return x == y || y == string(filepath.Separator) || strings.HasPrefix(x, y+string(filepath.Separator))
+	}
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if below(a, b) || below(b, a) {
+		return true
+	}
+	ra, aerr := filepath.EvalSymlinks(a)
+	rb, berr := filepath.EvalSymlinks(b)
+	if aerr != nil {
+		ra = a
+	}
+	if berr != nil {
+		rb = b
+	}
+	return below(ra, rb) || below(rb, ra)
 }
 
 // checkCacheSettings validates the [Cache] settings used with a cache_path:
