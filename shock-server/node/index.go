@@ -28,7 +28,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, ctx context.Context) {
 
 	// get node - this is read only
 	var n *Node
-	n, err = Load(nid)
+	n, err = loadNode(nid)
 	if err != nil {
 		return
 	}
@@ -47,7 +47,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, ctx context.Context) {
 		}
 		indexFormat = "bai"
 	} else if isColumn {
-		f, err = os.Open(n.FilePath())
+		f, err = n.OpenFile()
 		if err != nil {
 			return
 		}
@@ -115,7 +115,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, ctx context.Context) {
 			err = fmt.Errorf("invalid index type: %s", idxType)
 			return
 		}
-		f, err = os.Open(n.FilePath())
+		f, err = n.OpenFile()
 		if err != nil {
 			return
 		}
@@ -140,7 +140,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, ctx context.Context) {
 	defer locker.NodeLockMgr.UnlockNode(nid)
 
 	// refresh node
-	n, err = Load(nid)
+	n, err = loadNode(nid)
 	if err != nil {
 		return
 	}

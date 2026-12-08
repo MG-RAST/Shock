@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -71,10 +72,22 @@ func shockOwned(p string) string {
 	return ""
 }
 
+// inLocalRoot reports whether the clean path c lies below one entry of local_paths (roots), as configured or
+// with symlinks resolved
+func inLocalRoot(c string, roots []localRoot) bool {
+	for _, r := range roots {
+		if inside(c, r.clean) || inside(c, r.real) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkLocalPath returns the path with symlinks resolved if p is a regular file below one entry of local_paths,
-// both as given (after Clean) and after resolving symlinks in p and in the entry, and the resolved path is not
-// Shock's own (shockOwned). Every refusal returns errNotInLocalPath (details only in the log), so a client
-// learns nothing about files outside local_paths.
+// both as given (after Clean; below the entry as configured or with its symlinks resolved, as keep_file
+// stores it) and after resolving symlinks in p and in the entry, and the resolved path is not Shock's own
+// (shockOwned). Every refusal returns errNotInLocalPath (details only in the log), so a client learns nothing
+// about files outside local_paths.
 func checkLocalPath(p string) (string, error) {
 	roots := localRoots(conf.PATH_LOCAL)
 	if len(roots) == 0 {
@@ -84,14 +97,7 @@ func checkLocalPath(p string) (string, error) {
 		return "", errNotInLocalPath
 	}
 	c := filepath.Clean(p)
-	lexical := false
-	for _, r := range roots {
-		if inside(c, r.clean) {
-			lexical = true
-			break
-		}
-	}
-	if !lexical {
+	if !inLocalRoot(c, roots) {
 		return "", errNotInLocalPath
 	}
 	real, err := filepath.EvalSymlinks(c)
@@ -162,6 +168,43 @@ func openLocalPath(real string) (f *os.File, fi os.FileInfo, err error) {
 	return f, fi, nil
 }
 
+// keptOutsideLogged makes openKeptFile log its first unchecked open only (once per process)
+var keptOutsideLogged sync.Once
+
+// openKeptFile opens p, the file.path of a keep_file node (stored with symlinks resolved), for reading. A path
+// below an entry of local_paths is checked like the import (checkLocalPath, openLocalPath). A path below no
+// entry (kept under other local_paths, or with local_paths unset) is opened as before the check existed,
+// with the last component not followed, a FIFO not blocking and fstat showing a regular file; the first such
+// open is logged as a warning. A missing file returns the open (or lstat) error, e.g. no such file or
+// directory; any other refusal errNotInLocalPath.
+func openKeptFile(id, p string) (*os.File, error) {
+	c := filepath.Clean(p)
+	if !inLocalRoot(c, localRoots(conf.PATH_LOCAL)) {
+		keptOutsideLogged.Do(func() {
+			logger.Errorf("(openKeptFile) warning: node %s: kept file outside local_paths opened without the local_paths check (logged once per process; other nodes may follow)", id)
+		})
+		f, err := os.OpenFile(c, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, err
+		}
+		if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+			f.Close()
+			logger.Infof("(openKeptFile) node %s: %s refused: not a regular file", id, c)
+			return nil, errNotInLocalPath
+		}
+		return f, nil
+	}
+	real, err := checkLocalPath(c)
+	if err != nil {
+		if _, lerr := os.Lstat(c); os.IsNotExist(lerr) {
+			return nil, lerr
+		}
+		return nil, err
+	}
+	f, _, err := openLocalPath(real)
+	return f, err
+}
+
 // beforeMove runs in moveLocalFile between the check of the source name and the rename; nil in production (a
 // test seam)
 var beforeMove func()
@@ -169,16 +212,18 @@ var beforeMove func()
 // renameat2 is unix.Renameat2 (a test seam)
 var renameat2 = unix.Renameat2
 
-// renameNoReplace renames oldpath to newpath, never replacing an existing newpath (RENAME_NOREPLACE). A
-// filesystem or kernel without RENAME_NOREPLACE (EINVAL: e.g. NFS, ZFS before 2.2; ENOSYS: Linux before
-// 3.15) gets the same check, not atomic: newpath must not exist, then a plain rename.
-func renameNoReplace(oldpath, newpath string) error {
-	err := renameat2(unix.AT_FDCWD, oldpath, unix.AT_FDCWD, newpath, unix.RENAME_NOREPLACE)
+// renameNoReplace renames oldpath (relative to olddirfd) to newpath (relative to newdirfd), never replacing
+// an existing newpath (RENAME_NOREPLACE). A filesystem or kernel without RENAME_NOREPLACE (EINVAL: e.g. NFS,
+// ZFS before 2.2; ENOSYS: Linux before 3.15) gets the same check, not atomic: newpath must not exist, then a
+// plain rename.
+func renameNoReplace(olddirfd int, oldpath string, newdirfd int, newpath string) error {
+	err := renameat2(olddirfd, oldpath, newdirfd, newpath, unix.RENAME_NOREPLACE)
 	if err == unix.EINVAL || err == unix.ENOSYS {
-		if _, lerr := os.Lstat(newpath); !os.IsNotExist(lerr) {
+		var st unix.Stat_t
+		if lerr := unix.Fstatat(newdirfd, newpath, &st, unix.AT_SYMLINK_NOFOLLOW); lerr != unix.ENOENT {
 			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EEXIST}
 		}
-		return os.Rename(oldpath, newpath)
+		err = unix.Renameat(olddirfd, oldpath, newdirfd, newpath)
 	}
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}
@@ -186,25 +231,51 @@ func renameNoReplace(oldpath, newpath string) error {
 	return nil
 }
 
-// moveLocalFile renames src, opened and checked by openLocalPath (fi), to dst (move_file). Right before the
-// rename the name src must still be that file; the rename replaces nothing, and afterwards dst must be that
-// file and regular. Otherwise the file at dst is moved back to src (replacing nothing; if that fails too it
-// stays at dst and is logged) and the move is refused with errNotInLocalPath.
+// moveLocalFile renames src, opened and checked by openLocalPath (fi), to dst (move_file). The directory of
+// src is opened (its last component not followed) and its descriptor's path (/proc/self/fd/N) must pass
+// checkLocalPath's rules for src's name in it; all later steps use that descriptor, so a parent directory
+// swapped meanwhile changes nothing. Right before the rename the name in that directory must still be the
+// opened file; the rename replaces nothing, and afterwards dst must be that file and regular. Otherwise the
+// file at dst is moved back into that directory (replacing nothing; if that fails too it stays at dst and is
+// logged) and the move is refused with errNotInLocalPath.
 func moveLocalFile(src, dst string, fi os.FileInfo) error {
-	if li, err := os.Lstat(src); err != nil || !os.SameFile(li, fi) {
+	base := filepath.Base(src)
+	d, err := os.OpenFile(filepath.Dir(src), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		logger.Infof("(moveLocalFile) %s refused: its directory: %s", src, err.Error())
+		return errNotInLocalPath
+	}
+	defer d.Close()
+	dirfd := int(d.Fd())
+	opened, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", dirfd))
+	if err != nil || strings.HasSuffix(opened, " (deleted)") {
+		logger.Infof("(moveLocalFile) %s refused: its directory opened as %q (%v)", src, opened, err)
+		return errNotInLocalPath
+	}
+	if why := localPathRefused(filepath.Join(opened, base), localRoots(conf.PATH_LOCAL)); why != "" {
+		logger.Infof("(moveLocalFile) %s refused: its directory opened as %s, %s", src, opened, why)
+		return errNotInLocalPath
+	}
+	var st unix.Stat_t
+	want, ok := fi.Sys().(*syscall.Stat_t)
+	if err := unix.Fstatat(dirfd, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || !ok ||
+		uint64(st.Dev) != uint64(want.Dev) || uint64(st.Ino) != uint64(want.Ino) {
 		logger.Infof("(moveLocalFile) %s refused: no longer the file that was opened", src)
 		return errNotInLocalPath
 	}
 	if beforeMove != nil {
 		beforeMove()
 	}
-	if err := renameNoReplace(src, dst); err != nil {
+	if err := renameNoReplace(dirfd, base, unix.AT_FDCWD, dst); err != nil {
+		if le, isLE := err.(*os.LinkError); isLE {
+			le.Old = src
+		}
 		return err
 	}
 	if li, err := os.Lstat(dst); err == nil && li.Mode().IsRegular() && os.SameFile(li, fi) {
 		return nil
 	}
-	if err := renameNoReplace(dst, src); err != nil {
+	if err := renameNoReplace(unix.AT_FDCWD, dst, dirfd, base); err != nil {
 		logger.Errorf("(moveLocalFile) %s was replaced during the move; the file moved instead cannot be moved back, it stays at %s: %s", src, dst, err.Error())
 	} else {
 		logger.Errorf("(moveLocalFile) %s was replaced during the move; the file moved instead was moved back", src)

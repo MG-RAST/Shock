@@ -286,10 +286,10 @@ func TestRenameNoReplace(t *testing.T) {
 			} else if err := unix.Renameat2(unix.AT_FDCWD, a, unix.AT_FDCWD, c, unix.RENAME_NOREPLACE); err != unix.EEXIST {
 				t.Skipf("no RENAME_NOREPLACE here: %v", err)
 			}
-			if err := renameNoReplace(a, c); err == nil || content(c) != "c" || content(a) != "a" {
+			if err := renameNoReplace(unix.AT_FDCWD, a, unix.AT_FDCWD, c); err == nil || content(c) != "c" || content(a) != "a" {
 				t.Errorf("onto existing: err %v, c %q, a %q", err, content(c), content(a))
 			}
-			if err := renameNoReplace(a, b); err != nil || content(b) != "a" || present(a) {
+			if err := renameNoReplace(unix.AT_FDCWD, a, unix.AT_FDCWD, b); err != nil || content(b) != "a" || present(a) {
 				t.Errorf("onto free name: err %v, b %q, a present %v", err, content(b), present(a))
 			}
 		})

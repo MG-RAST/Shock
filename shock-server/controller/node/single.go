@@ -616,6 +616,18 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 		var uploadPath string
 		if (post_opts["post_data"] == 1) && n.HasFile() && !n.HasFileLock() {
 			uploadPath = n.FilePath()
+			if n.HasExternalFile() {
+				// keep_file: the client opens a name; give it the name of the descriptor OpenFile opened
+				// and checked, not file.path
+				ef, err := n.OpenFile()
+				if err != nil {
+					err_msg := "err:@node_Read POST: " + err.Error()
+					logger.Error(err_msg)
+					return responder.RespondWithError(ctx, http.StatusInternalServerError, err_msg)
+				}
+				defer ef.Close()
+				uploadPath = fmt.Sprintf("/proc/self/fd/%d", ef.Fd())
+			}
 		}
 
 		var nodeAttr map[string]interface{}

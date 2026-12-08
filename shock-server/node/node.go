@@ -199,7 +199,7 @@ func CreateNodeUpload(u *user.User, params map[string]string, files file.FormFil
 
 func CreateNodesFromArchive(u *user.User, params map[string]string, files file.FormFiles, archiveId string) (nodes []*Node, err error) {
 	// get parent node
-	archiveNode, err := Load(archiveId)
+	archiveNode, err := loadNode(archiveId)
 	if err != nil {
 		return nil, err
 	}
@@ -239,8 +239,20 @@ func CreateNodesFromArchive(u *user.User, params map[string]string, files file.F
 		}
 	}
 
+	// an external file (keep_file) is unpacked from the file openExternalFile opened and checked, by the
+	// name of its descriptor, not through file.path
+	archivePath := archiveNode.FilePath()
+	if archiveNode.HasExternalFile() {
+		af, err := archiveNode.openExternalFile()
+		if err != nil {
+			return nil, err
+		}
+		defer af.Close()
+		archivePath = fmt.Sprintf("/proc/self/fd/%d", af.Fd())
+	}
+
 	// get files / delete unpack dir when done
-	fileList, unpackDir, err := archive.FilesFromArchive(aFormat, archiveNode.FilePath())
+	fileList, unpackDir, err := archive.FilesFromArchive(aFormat, archivePath)
 	defer os.RemoveAll(unpackDir)
 	if err != nil {
 		return nil, err
@@ -316,24 +328,49 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 			return FMOpen(rebased)
 		}
 		// keep_file: FMOpen would take the file's basename for a node id; the file is opened as it is,
-		// there is nothing to restore, cache or put in transit. Every open is checked like the import
-		// (checkLocalPath, then openLocalPath on the resolved path): the path may have changed since.
-		var f *os.File
-		real, oerr := checkLocalPath(node.File.Path)
-		if oerr == nil {
-			f, _, oerr = openLocalPath(real)
-		}
+		// there is nothing to restore, cache or put in transit
+		f, oerr := node.openExternalFile()
 		if oerr != nil {
-			logger.Errorf("(FileReader) node %s: %s", node.Id, oerr.Error())
-			cause := oerr
-			if pe, isPE := oerr.(*os.PathError); isPE {
-				cause = pe.Err // file.path is not shown to clients (json:"-")
-			}
-			return nil, fmt.Errorf("(FileReader) cannot open the external file of node %s: %s", node.Id, cause.Error())
+			return nil, oerr // a nil reader, not a nil *os.File in it
 		}
 		return f, nil
 	}
 	return FMOpen(node.FilePath())
+}
+
+// HasExternalFile reports whether the node's file is an external file (keep_file, or a copy of one): file.path
+// is set and not a Shock data file
+func (node *Node) HasExternalFile() bool {
+	if node.File.Path == "" {
+		return false
+	}
+	_, _, ok := shockDataFile(node.File.Path)
+	return !ok
+}
+
+// openExternalFile opens the external file of the node (HasExternalFile) for reading. Every open is checked
+// (openKeptFile): the path may have changed since the import. The error does not show file.path.
+func (node *Node) openExternalFile() (*os.File, error) {
+	f, oerr := openKeptFile(node.Id, node.File.Path)
+	if oerr != nil {
+		logger.Errorf("(FileReader) node %s: %s", node.Id, oerr.Error())
+		cause := oerr
+		if pe, isPE := oerr.(*os.PathError); isPE {
+			cause = pe.Err // file.path is not shown to clients (json:"-")
+		}
+		return nil, fmt.Errorf("(FileReader) cannot open the external file of node %s: %s", node.Id, cause.Error())
+	}
+	return f, nil
+}
+
+// OpenFile opens the node's file for reading by its path, for consumers that read the file itself rather
+// than through FileReader: an external file like FileReader (openExternalFile), any other as before
+// (os.Open of FilePath)
+func (node *Node) OpenFile() (*os.File, error) {
+	if node.HasExternalFile() {
+		return node.openExternalFile()
+	}
+	return os.Open(node.FilePath())
 }
 
 func (node *Node) DynamicIndex(name string) (idx index.Index, err error) {
