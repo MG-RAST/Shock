@@ -172,11 +172,11 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 			if n.File.Virtual {
 				if err := node.CheckSourcesReadable(u, n.File.VirtualParts); err != nil {
 					logger.Error("err@node_ReadMany: (download_url) id=" + n.Id + ": " + err.Error())
+					// left out like nodes without a file
 					if errors.Is(err, node.ErrSourceUnauthorized) {
-						responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
-					} else {
-						responder.RespondWithError(w, r, http.StatusInternalServerError, err.Error())
+						continue
 					}
+					responder.RespondWithError(w, r, http.StatusInternalServerError, err.Error())
 					return
 				}
 			}

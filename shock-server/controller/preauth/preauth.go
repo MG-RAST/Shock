@@ -65,6 +65,13 @@ func fetchError(w http.ResponseWriter, r *http.Request, status int, msg string) 
 	responder.RespondWithError(w, r, status, err_msg)
 }
 
+// fetchUnauthorized refuses a download with a generic message; the detail
+// (creator, node) is only logged. The preauth is not consumed.
+func fetchUnauthorized(w http.ResponseWriter, r *http.Request, detail string) {
+	logger.Error("err:@preAuth: " + detail + ": " + e.UnAuth)
+	responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+}
+
 // loadCreator returns the user a preauth was created by, or nil for a record
 // written before creators were stored. On failure it responds and returns
 // ok=false; the preauth is not consumed.
@@ -78,7 +85,7 @@ func loadCreator(w http.ResponseWriter, r *http.Request, creator string) (u *use
 	u, err := user.FindByUuid(creator)
 	if err != nil {
 		if db.IsNotFound(err) {
-			fetchError(w, r, http.StatusUnauthorized, "creator "+creator+": "+e.UnAuth)
+			fetchUnauthorized(w, r, "creator "+creator)
 		} else {
 			fetchError(w, r, http.StatusInternalServerError, "(user.FindByUuid) creator "+creator+": "+err.Error())
 		}
@@ -93,19 +100,19 @@ func loadCreator(w http.ResponseWriter, r *http.Request, creator string) (u *use
 func creatorCanRead(w http.ResponseWriter, r *http.Request, u *user.User, n *node.Node) bool {
 	if u == nil {
 		if n.File.Virtual {
-			fetchError(w, r, http.StatusUnauthorized, "node "+n.Id+": "+e.UnAuth)
+			fetchUnauthorized(w, r, "node "+n.Id)
 			return false
 		}
 		return true
 	}
 	if !n.CanRead(u) {
-		fetchError(w, r, http.StatusUnauthorized, "node "+n.Id+": "+e.UnAuth)
+		fetchUnauthorized(w, r, "node "+n.Id)
 		return false
 	}
 	if n.File.Virtual {
 		if err := node.CheckSourcesReadable(u, n.File.VirtualParts); err != nil {
 			if errors.Is(err, node.ErrSourceUnauthorized) {
-				fetchError(w, r, http.StatusUnauthorized, "node "+n.Id+": "+e.UnAuth)
+				fetchUnauthorized(w, r, "node "+n.Id)
 			} else {
 				fetchError(w, r, http.StatusInternalServerError, "(node.CheckSourcesReadable) node "+n.Id+": "+err.Error())
 			}

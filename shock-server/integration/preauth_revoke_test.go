@@ -164,11 +164,13 @@ func pavWrite(t *testing.T, nodes []string, creator string) (string, string) {
 	return serverURL + "/preauth/" + pid, pid
 }
 
-// pavAssertRefused checks that fetching u gives 401 and leaves the preauth.
+// pavAssertRefused checks that fetching u gives 401 with a generic message
+// (no creator or node id) and leaves the preauth.
 func pavAssertRefused(t *testing.T, u, pid string) {
 	t.Helper()
 	status, b := pavDo(t, "GET", u, "", nil, "")
 	assert.Equal(t, http.StatusUnauthorized, status, "body %.300s", b)
+	assert.Equal(t, []string{"User Unauthorized"}, pavErrors(t, b))
 	assert.NotNil(t, pavStored(t, pid), "a refused preauth must not be consumed")
 }
 
@@ -264,14 +266,81 @@ func TestPavPreauthVirtualSourceRevoked(t *testing.T) {
 	pavACL(t, user2Auth, "DELETE", "read", src, user1UUID)
 	pavAssertRefused(t, u, pid)
 	pavAssertRefused(t, qu, qpid)
-	// and no new query-based preauth is handed out
+	// and no new query-based preauth is handed out: the node is left out
 	status, b := pavDo(t, "GET", "/node?query&pavtag="+tag+"&download_url", user1Auth, nil, "")
-	assert.Equal(t, http.StatusUnauthorized, status, "body %.300s", b)
+	assert.Equal(t, http.StatusBadRequest, status, "body %.300s", b)
+	assert.Equal(t, []string{"err@node_ReadMany: (download_url) no available files found"}, pavErrors(t, b))
 
 	pavACL(t, user2Auth, "PUT", "read", src, user1UUID)
 	pavAssertDelivers(t, u, pid, content)
 	status, b = pavDo(t, "GET", qu, "", nil, "")
 	assert.Equal(t, http.StatusOK, status, "body %.300s", b)
+}
+
+// A query download_url leaves out a matched virtual node with an unreadable
+// source, as it leaves out nodes without a file, and keeps the others.
+func TestPavPreauthQuerySkipsUnreadableVirtual(t *testing.T) {
+	content := []byte("pav query mixed\n")
+	tag := pavTag(t)
+	plain := pavCreate(t, user1Auth, map[string]string{"attributes_str": `{"pavtag":"` + tag + `"}`}, content)
+	src := pavCreate(t, user2Auth, nil, []byte("pav user2 source\n"))
+	pavACL(t, user2Auth, "PUT", "read", src, user1UUID)
+	pavVirtual(t, user1Auth, src, tag)
+	pavACL(t, user2Auth, "DELETE", "read", src, user1UUID)
+
+	_, pid := pavPreauth(t, user1Auth, "/node?query&pavtag="+tag+"&download_url")
+	if p := pavStored(t, pid); assert.NotNil(t, p) {
+		assert.Equal(t, []string{plain}, p.Nodes)
+	}
+}
+
+// Sources of a virtual source are checked too: V2 over V1 over S. The API
+// cannot build V2 (and nested virtual nodes cannot be read: MultiReaderAt
+// needs Stat), so V2 is written to the database directly; the checks must
+// refuse it before any read is attempted.
+func TestPavPreauthNestedVirtualSourceRevoked(t *testing.T) {
+	src := pavCreate(t, user2Auth, nil, []byte("pav nested source\n"))
+	pavACL(t, user2Auth, "PUT", "read", src, user1UUID)
+	v1 := pavVirtual(t, user1Auth, src, "")
+	v2 := pavVirtual(t, user1Auth, src, "")
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	res, err := db.Collection("Nodes").UpdateOne(ctx, db.M{"id": v2}, db.M{"$set": db.M{"file.virtual_parts": []string{v1}}})
+	if !assert.NoError(t, err) || !assert.Equal(t, int64(1), res.ModifiedCount) {
+		return
+	}
+	u, pid := pavPreauth(t, user1Auth, "/node/"+v2+"?download_url")
+
+	pavACL(t, user2Auth, "DELETE", "read", src, user1UUID)
+	pavAssertRefused(t, u, pid)
+	status, b := pavDo(t, "GET", "/node/"+v2+"?download", user1Auth, nil, "")
+	assert.Equal(t, http.StatusUnauthorized, status, "body %.300s", b)
+	assert.Equal(t, []string{"User Unauthorized"}, pavErrors(t, b))
+}
+
+// A virtual node cannot be built over a public-read virtual node whose source
+// the caller may not read.
+func TestPavCreateOverPublicVirtualWithPrivateSource(t *testing.T) {
+	src := pavCreate(t, user1Auth, nil, []byte("pav private nested\n"))
+	v1 := pavVirtual(t, user1Auth, src, "")
+	pavACL(t, user1Auth, "PUT", "public_read", v1, "")
+
+	for _, auth := range []string{user2Auth, ""} {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		w.WriteField("type", "virtual")
+		w.WriteField("source", v1)
+		w.Close()
+		status, b := pavDo(t, "POST", "/node", auth, &buf, w.FormDataContentType())
+		if status == http.StatusOK {
+			var sr standardResponse
+			var nd nodeData
+			if json.Unmarshal(b, &sr) == nil && json.Unmarshal(sr.Data, &nd) == nil && nd.Id != "" {
+				cleanupNode(t, adminAuth, nd.Id)
+			}
+		}
+		assert.Equal(t, http.StatusUnauthorized, status, "body %.300s", b)
+	}
 }
 
 // An anonymous creator's preauth works only while the node is public-read.
@@ -314,7 +383,7 @@ func TestPavPreauthQueryAnonymous(t *testing.T) {
 	v := pavVirtual(t, user1Auth, src, vtag)
 	pavACL(t, user1Auth, "PUT", "public_read", v, "")
 	status, b = pavDo(t, "GET", "/node?query&pavtag="+vtag+"&download_url", "", nil, "")
-	assert.Equal(t, http.StatusUnauthorized, status, "body %.300s", b)
+	assert.Equal(t, http.StatusBadRequest, status, "body %.300s", b)
 	status, b = pavDo(t, "GET", "/node/"+v+"?download_url", "", nil, "")
 	assert.Equal(t, http.StatusUnauthorized, status, "body %.300s", b)
 }

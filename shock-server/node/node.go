@@ -144,19 +144,29 @@ func VirtualSources(params map[string]string) []string {
 }
 
 // CheckSourcesReadable returns an error wrapping ErrSourceUnauthorized if u may
-// not read every existing node in ids. Unknown ids are left to the caller.
+// not read every existing node in ids, and, for virtual nodes among them, every
+// node they are built from, at any depth. Unknown ids are left to the caller.
 func CheckSourcesReadable(u *user.User, ids []string) (err error) {
-	if len(ids) == 0 {
-		return
-	}
-	nodes := Nodes{}
-	if _, err = dbFind(db.M{"id": db.M{"$in": ids}}, &nodes, "", nil); err != nil {
-		return
-	}
-	for _, n := range nodes {
-		if !n.CanRead(u) {
-			logger.Error("err@CheckSourcesReadable: (Authenticate) id=" + n.Id + ": " + e.UnAuth)
-			return fmt.Errorf("%w: source node %s", ErrSourceUnauthorized, n.Id)
+	seen := map[string]bool{}
+	for len(ids) > 0 {
+		nodes := Nodes{}
+		if _, err = dbFind(db.M{"id": db.M{"$in": ids}}, &nodes, "", nil); err != nil {
+			return
+		}
+		ids = nil
+		for _, n := range nodes {
+			if seen[n.Id] {
+				continue
+			}
+			seen[n.Id] = true
+			if !n.CanRead(u) {
+				logger.Error("err@CheckSourcesReadable: (Authenticate) id=" + n.Id + ": " + e.UnAuth)
+				return fmt.Errorf("%w: source node %s", ErrSourceUnauthorized, n.Id)
+			}
+			if n.File.Virtual {
+				// each node is expanded once, so cycles end
+				ids = append(ids, n.File.VirtualParts...)
+			}
 		}
 	}
 	return
@@ -379,6 +389,9 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 				if r, err := n.FileReader(); err == nil {
 					readers = append(readers, r)
 				} else {
+					for _, opened := range readers {
+						opened.Close()
+					}
 					return nil, err
 				}
 			}
