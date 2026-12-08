@@ -182,3 +182,11 @@ func ensureDataFile(n *Node) error {
 	}
 	return nil
 }
+
+// OwnsDataFile reports whether the data file of n is its own
+// (<node dir>/<id>.data): not the data file of another node (copy and subset
+// nodes) and not an external path (keep_file), see dataOwner.
+func (n *Node) OwnsDataFile() bool {
+	owner, external := dataOwner(n)
+	return owner == n.Id && !external
+}
