@@ -109,6 +109,31 @@ func (node *Node) keptFile() bool {
 	return external
 }
 
+// KeptFile reports whether the node's file is kept in place by a keep_file
+// import (see keptFile). Such a file is only read through OpenLocalData,
+// never by its path.
+func (node *Node) KeptFile() bool {
+	return node.keptFile()
+}
+
+// ErrKeptFileBam is returned for a bam index or samtools request on a kept
+// file: samtools reads the index next to the file, in the file's directory.
+var ErrKeptFileBam = errors.New("bam indices and samtools are not supported for a file kept in place with keep_file, import it with copy_file or move_file instead")
+
+// StatLocalData returns the FileInfo of the data file of the node: of a kept
+// file as opened through local_paths, of any other file of FilePath.
+func (node *Node) StatLocalData() (os.FileInfo, error) {
+	if !node.keptFile() {
+		return os.Stat(node.FilePath())
+	}
+	f, err := node.OpenLocalData()
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
 // checkKeepFile refuses to keep a file in place whose resolved path would be
 // read as a data file in the data dir layout: one named <uuid>.data, or any
 // path that dataOwner does not classify as external.

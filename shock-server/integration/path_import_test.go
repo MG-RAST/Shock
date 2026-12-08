@@ -5,9 +5,13 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -182,4 +186,54 @@ func TestNioPathImportRefused(t *testing.T) {
 	}
 	sr, _ := nioImport(t, fifo, "copy_file")
 	assert.Equal(t, http.StatusBadRequest, sr.Status)
+}
+
+// download_post of a kept file posts the file opened through local_paths;
+// once a directory component leads out of local_paths nothing is posted. A
+// bai index or samtools request on a kept file answers 400 (samtools would
+// open the file by path).
+func TestNioKeepFileDownloadPostAndBam(t *testing.T) {
+	dir := nioImportDir(t)
+	src := nioWrite(t, dir, "sub/post.bam", "kept content")
+	outside := t.TempDir()
+	nioWrite(t, outside, "post.bam", "outside content")
+	sr, nd := nioImport(t, src, "keep_file")
+	if !assert.Equal(t, http.StatusOK, sr.Status, "errors: %v", sr.Error) {
+		return
+	}
+
+	sr = parseStandardResponse(t, doRequest(t, "GET", "/node/"+nd.Id+"?download&index=bai", user1Auth, nil, ""))
+	assert.Equal(t, http.StatusBadRequest, sr.Status, "samtools view of a kept file")
+	sr = parseStandardResponse(t, doRequest(t, "PUT", "/node/"+nd.Id+"/index/bai", user1Auth, nil, ""))
+	assert.Equal(t, http.StatusBadRequest, sr.Status, "bai index of a kept file")
+
+	target, _ := url.Parse(serverURL)
+	var posts atomic.Int32
+	rp := httputil.NewSingleHostReverseProxy(target)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		r.Header.Set("Authorization", user1Auth)
+		rp.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	postPath := "/node/" + nd.Id + "?download_post&post_url=" + url.QueryEscape(proxy.URL)
+
+	sr = parseStandardResponse(t, doRequest(t, "GET", postPath, user1Auth, nil, ""))
+	if assert.Equal(t, http.StatusOK, sr.Status, "errors: %v", sr.Error) {
+		copied := parseNodeData(t, sr)
+		cleanupNode(t, user1Auth, copied.Id)
+		assert.Equal(t, "post.bam", copied.File.Name)
+		code, body := nioDownload(t, copied.Id)
+		assert.Equal(t, http.StatusOK, code)
+		assert.Equal(t, "kept content", body)
+	}
+
+	sub := filepath.Join(dir, "sub")
+	if !assert.NoError(t, os.Rename(sub, sub+".orig")) || !assert.NoError(t, os.Symlink(outside, sub)) {
+		return
+	}
+	posts.Store(0)
+	sr = parseStandardResponse(t, doRequest(t, "GET", postPath, user1Auth, nil, ""))
+	assert.NotEqual(t, http.StatusOK, sr.Status)
+	assert.Equal(t, int32(0), posts.Load(), "nothing posted")
 }

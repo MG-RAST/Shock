@@ -12,7 +12,7 @@ import (
 )
 
 // sameDevice refuses a move_file import whose file is not on the device of
-// the node's data dir dir, where a rename cannot work.
+// the directory dir it is renamed into, where a rename cannot work.
 func (li *localImport) sameDevice(dir string) error {
 	var src, dst unix.Stat_t
 	if err := unix.Fstat(int(li.f.Fd()), &src); err != nil {
@@ -32,10 +32,33 @@ func (li *localImport) sameDevice(dir string) error {
 	return nil
 }
 
+// renameat2 is unix.Renameat2; replaced in tests.
+var renameat2 = unix.Renameat2
+
+// renameNoReplace renames oldpath (relative to olddirfd) to newpath (relative
+// to newdirfd) with RENAME_NOREPLACE. Filesystems without RENAME_NOREPLACE
+// (the NFS client, ZFS before 2.2, CIFS) answer EINVAL or ENOSYS; then it
+// checks that newpath does not exist, without following a symlink and
+// relative to newdirfd, and does a plain renameat. moveLocalImport checks
+// the inode of what arrived either way.
+func renameNoReplace(olddirfd int, oldpath string, newdirfd int, newpath string) error {
+	err := renameat2(olddirfd, oldpath, newdirfd, newpath, unix.RENAME_NOREPLACE)
+	if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOSYS) {
+		return err
+	}
+	var st unix.Stat_t
+	if serr := unix.Fstatat(newdirfd, newpath, &st, unix.AT_SYMLINK_NOFOLLOW); serr == nil {
+		return unix.EEXIST
+	} else if !errors.Is(serr, unix.ENOENT) {
+		return serr
+	}
+	return unix.Renameat(olddirfd, oldpath, newdirfd, newpath)
+}
+
 // moveLocalImport moves the opened file li to dst (a path that must not
 // exist yet). It opens the file's parent directory through the root, checks
 // that the name there still is the opened file (device and inode, without
-// following a symlink) and renames it with RENAME_NOREPLACE into a fresh
+// following a symlink) and renames it with renameNoReplace into a fresh
 // directory under PATH_DATA/temp. If what arrived there is not that file (it
 // was replaced between the check and the rename) it is moved back, again
 // without replacing anything, and the import fails; otherwise it is renamed
@@ -71,12 +94,12 @@ func moveLocalImport(li *localImport, dst string) (err error) {
 	if localImportMoveHook != nil {
 		localImportMoveHook()
 	}
-	if err = unix.Renameat2(pfd, base, unix.AT_FDCWD, tmp, unix.RENAME_NOREPLACE); err != nil {
+	if err = renameNoReplace(pfd, base, unix.AT_FDCWD, tmp); err != nil {
 		return err
 	}
 
 	moveBack := func(reason error) error {
-		if berr := unix.Renameat2(unix.AT_FDCWD, tmp, pfd, base, unix.RENAME_NOREPLACE); berr != nil {
+		if berr := renameNoReplace(unix.AT_FDCWD, tmp, pfd, base); berr != nil {
 			logger.Errorf("(moveLocalImport) cannot move %s back to %s (%s), it stays at %s: %s", base, li.resolved, reason.Error(), tmp, berr.Error())
 			return fmt.Errorf("%s; moving it back failed, it was left at %s", reason.Error(), tmp)
 		}
@@ -90,7 +113,7 @@ func moveLocalImport(li *localImport, dst string) (err error) {
 	if got.Dev != want.Dev || got.Ino != want.Ino || got.Mode&unix.S_IFMT != unix.S_IFREG {
 		return moveBack(fmt.Errorf("%s changed while it was imported", li.resolved))
 	}
-	if err = unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE); err != nil {
+	if err = renameNoReplace(unix.AT_FDCWD, tmp, unix.AT_FDCWD, dst); err != nil {
 		return moveBack(err)
 	}
 	return nil

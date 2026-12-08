@@ -307,8 +307,25 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	itemkey := fmt.Sprintf("%s.data", uuid)
 	filepath := node.FilePath()
 
+	// a keep_file import is opened through local_paths and handed to the
+	// script as file descriptor 3
+	var kept *os.File
+	if node.keptFile() {
+		if kept, err = node.OpenLocalData(); err != nil {
+			logger.Debug(1, "(%s) cannot open kept file: %s [Err: %s]", functionName, filepath, err.Error())
+			return
+		}
+		defer kept.Close()
+		filepath = "/dev/fd/3"
+	}
+
 	// Check if file exists
-	fileInfo, err := os.Stat(filepath)
+	var fileInfo os.FileInfo
+	if kept != nil {
+		fileInfo, err = kept.Stat()
+	} else {
+		fileInfo, err = os.Stat(filepath)
+	}
 	if err != nil {
 		logger.Debug(1, "(%s) file not found: %s [Err: %s]", functionName, filepath, err.Error())
 		return
@@ -319,6 +336,9 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 		location.Bucket, location.Region, filepath, itemkey, location.URL)
 	args := strings.Fields(argString)
 	cmd := exec.Command(args[0], args[1:]...)
+	if kept != nil {
+		cmd.ExtraFiles = []*os.File{kept}
+	}
 
 	// passing parameters to external program via ENV variables
 	envAuth := fmt.Sprintf("AWS_ACCESS_KEY_ID=%s", location.AuthKey)

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/node/file"
+	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/stretchr/testify/assert"
 )
@@ -385,4 +387,148 @@ func TestKeepFileArchiveUnpack(t *testing.T) {
 	mustOK(t, os.Rename(filepath.Join(sub+".orig", "a.tar"), filepath.Join(base, "secret/a.tar")))
 	_, err = CreateNodesFromArchiveFor(me, nil, map[string]string{"archive_format": "tar"}, nil, n.Id)
 	assert.Error(t, err)
+}
+
+// runIndexer runs AsyncIndexer for idxType of node id and returns the error
+// it recorded in the index lock ("" on success).
+func runIndexer(id, idxType string) string {
+	locker.IndexLockMgr.Add(id, idxType)
+	AsyncIndexer(idxType, id, 0, nil)
+	defer locker.IndexLockMgr.Remove(id, idxType)
+	if info := locker.IndexLockMgr.Get(id, idxType); info != nil {
+		if info.Error == "" {
+			return "not finished"
+		}
+		return info.Error
+	}
+	return ""
+}
+
+// keep_file through a local_paths entry that is a symlink stores the
+// resolved path; the node stays readable, indexable and copyable (the stored
+// path used to fail the lexical check against the configured entry).
+func TestKeepFileThroughSymlinkedRoot(t *testing.T) {
+	base := importLayout(t)
+	useLogger()
+	mustOK(t, os.Symlink(filepath.Join(base, "import"), filepath.Join(base, "alias")))
+	conf.PATH_LOCAL = filepath.Join(base, "alias")
+	s, _ := useMemStore(t, "a1b2c3d4-0000-4000-8000-00000keeplnk")
+
+	n := newImportNode(t)
+	n.Acl.SetOwner("me")
+	mustOK(t, n.SetFileFromPath(filepath.Join(base, "alias/sub/f.txt"), "keep_file"))
+	assert.Equal(t, filepath.Join(base, "import/sub/f.txt"), n.File.Path)
+	mustOK(t, s.Upsert(n))
+
+	r, err := n.FileReader()
+	mustOK(t, err)
+	assert.Equal(t, "good", readAllClose(t, r.(io.ReadCloser)))
+	f, err := n.OpenLocalData()
+	mustOK(t, err)
+	assert.Equal(t, "good", readAllClose(t, f))
+
+	assert.Equal(t, "", runIndexer(n.Id, "line"))
+	_, err = os.Stat(filepath.Join(n.IndexPath(), "line.idx"))
+	assert.NoError(t, err, "line index built")
+
+	cp := newImportNode(t)
+	mustOK(t, s.Upsert(cp))
+	mustOK(t, cp.Update(map[string]string{"copy_data": n.Id}, file.FormFiles{}, true))
+	assert.Equal(t, n.File.Path, cp.File.Path)
+	r, err = cp.FileReader()
+	mustOK(t, err)
+	assert.Equal(t, "good", readAllClose(t, r.(io.ReadCloser)))
+}
+
+// fakeTool puts an executable shell script named name with body on PATH.
+func fakeTool(t *testing.T, name, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	mustOK(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0o700))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// swapSub replaces import/sub by a symlink to secret, so that
+// import/sub/<name> leads to secret/<name>.
+func swapSub(t *testing.T, base string) {
+	t.Helper()
+	sub := filepath.Join(base, "import/sub")
+	mustOK(t, os.Rename(sub, sub+".orig"))
+	mustOK(t, os.Symlink(filepath.Join(base, "secret"), sub))
+}
+
+// keepNode imports import/sub/<name> with keep_file into a stored node.
+func keepNode(t *testing.T, s *memStore, base, name, content string) *Node {
+	t.Helper()
+	p := filepath.Join(base, "import/sub", name)
+	mustOK(t, os.WriteFile(p, []byte(content), 0o600))
+	mustOK(t, os.WriteFile(filepath.Join(base, "secret", name), []byte("secret"), 0o600))
+	n := newImportNode(t)
+	mustOK(t, n.SetFileFromPath(p, "keep_file"))
+	mustOK(t, s.Upsert(n))
+	return n
+}
+
+// S3Upload hands a kept file to the upload script as descriptor 3 opened
+// through local_paths; after a directory component is swapped for a symlink
+// leading out, nothing is uploaded.
+func TestS3UploadKeptFile(t *testing.T) {
+	base := importLayout(t)
+	useLogger()
+	s, _ := useMemStore(t, "a1b2c3d4-0000-4000-8000-00000keeps3u")
+	out := filepath.Join(t.TempDir(), "uploaded")
+	t.Setenv("FAKE_S3_OUT", out)
+	fakeTool(t, "boto-s3-upload.py", `for a in "$@"; do case "$a" in --filepath=*) f="${a#--filepath=}";; esac; done
+echo "$f" > "$FAKE_S3_OUT.arg"
+cat "$f" > "$FAKE_S3_OUT" || exit 1
+printf '%d\n' $(wc -c < "$FAKE_S3_OUT")
+`)
+	n := keepNode(t, s, base, "up.txt", "kept")
+	loc := &conf.LocationConfig{ID: "s3", Bucket: "b", Region: "r", URL: "http://s3"}
+
+	err, verified := S3Upload(n.Id, n, loc)
+	mustOK(t, err)
+	assert.True(t, verified)
+	got, _ := os.ReadFile(out)
+	assert.Equal(t, "kept", string(got))
+	arg, _ := os.ReadFile(out + ".arg")
+	assert.Equal(t, "/dev/fd/3\n", string(arg))
+
+	mustOK(t, os.Remove(out))
+	swapSub(t, base)
+	err, verified = S3Upload(n.Id, n, loc)
+	assert.Error(t, err)
+	assert.False(t, verified)
+	got, _ = os.ReadFile(out)
+	assert.NotContains(t, string(got), "secret")
+}
+
+// A bai index of a kept file is refused without running samtools on the path.
+func TestBamIndexKeptFileRefused(t *testing.T) {
+	base := importLayout(t)
+	useLogger()
+	s, _ := useMemStore(t, "a1b2c3d4-0000-4000-8000-00000keepbai")
+	ran := filepath.Join(t.TempDir(), "ran")
+	t.Setenv("FAKE_SAMTOOLS_RAN", ran)
+	fakeTool(t, "samtools", `echo "$@" >> "$FAKE_SAMTOOLS_RAN"`+"\n")
+	n := keepNode(t, s, base, "a.bam", "bam")
+	assert.Equal(t, ErrKeptFileBam.Error(), runIndexer(n.Id, "bai"))
+	_, err := os.Stat(ran)
+	assert.True(t, os.IsNotExist(err), "samtools not run")
+}
+
+// StatLocalData (versions upgrade) stats a kept file through local_paths
+// and fails once a directory component leads out of it.
+func TestStatLocalDataKeptFile(t *testing.T) {
+	base := importLayout(t)
+	s, _ := useMemStore(t, "a1b2c3d4-0000-4000-8000-00000keepsta")
+	n := keepNode(t, s, base, "st.txt", "sixsix")
+	fi, err := n.StatLocalData()
+	mustOK(t, err)
+	assert.Equal(t, int64(6), fi.Size())
+	swapSub(t, base)
+	fi, err = n.StatLocalData()
+	if err == nil {
+		t.Fatalf("stat through a swapped directory: size %d", fi.Size())
+	}
 }

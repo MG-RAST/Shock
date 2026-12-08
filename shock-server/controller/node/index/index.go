@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
@@ -19,7 +20,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/go-chi/chi/v5"
-	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 type getRes struct {
@@ -214,6 +214,11 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				err_msg := "Index type bai requires .bam file."
 				logger.Error("err@node_Index: (index/bai) id=" + nid + ": " + err_msg)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+				return
+			}
+			if n.KeptFile() {
+				logger.Error("err@node_Index: (index/bai) id=" + nid + ": " + node.ErrKeptFileBam.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, node.ErrKeptFileBam.Error())
 				return
 			}
 		}
