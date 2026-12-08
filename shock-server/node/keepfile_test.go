@@ -91,6 +91,10 @@ func TestShockDataFile(t *testing.T) {
 func TestKeepFileReader(t *testing.T) {
 	root := tempPaths(t)
 	defer os.RemoveAll(root)
+	saved := conf.PATH_LOCAL
+	defer func() { conf.PATH_LOCAL = saved }()
+	// every read of a kept file is checked like the import
+	conf.PATH_LOCAL = filepath.Join(root, "local")
 	f := newFakeDB(t) // FMOpen loads nodes through loadNode: from the fake DB
 	for _, ext := range []string{
 		filepath.Join(root, "local", "transfer", "x", "sample.fastq"),
@@ -249,10 +253,17 @@ func TestVirtualNodeReaderFails(t *testing.T) {
 }
 
 // a missing external file is a clean error: a nil reader, no download attempt for a node named like
-// the file (no node dir for it), and the path is not in the message
+// the file (no node dir for it), and the path is not in the message (the check refuses it like any
+// path it cannot resolve; the cause is in the log)
 func TestKeepFileMissing(t *testing.T) {
 	root := tempPaths(t)
 	defer os.RemoveAll(root)
+	saved := conf.PATH_LOCAL
+	defer func() { conf.PATH_LOCAL = saved }()
+	conf.PATH_LOCAL = filepath.Join(root, "local")
+	if err := os.MkdirAll(conf.PATH_LOCAL, 0755); err != nil {
+		t.Fatal(err)
+	}
 	f := newFakeDB(t)
 	// a node named like the file, with a location: the old FMOpen would try to restore it
 	x := withFile(Node{Id: otherUUID})
@@ -265,7 +276,7 @@ func TestKeepFileMissing(t *testing.T) {
 		a := withFile(Node{Id: testUUID})
 		a.File.Path = ext
 		r, err := a.FileReader()
-		wantErr(t, "FileReader", err, "cannot open the external file of node "+testUUID+": no such file or directory")
+		wantErr(t, "FileReader", err, "cannot open the external file of node "+testUUID+": "+errNotInLocalPath.Error())
 		if strings.Contains(err.Error(), ext) {
 			t.Errorf("error shows file.path: %v", err)
 		}

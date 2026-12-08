@@ -316,8 +316,13 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 			return FMOpen(rebased)
 		}
 		// keep_file: FMOpen would take the file's basename for a node id; the file is opened as it is,
-		// there is nothing to restore, cache or put in transit
-		f, oerr := os.Open(node.File.Path)
+		// there is nothing to restore, cache or put in transit. Every open is checked like the import
+		// (checkLocalPath, then openLocalPath on the resolved path): the path may have changed since.
+		var f *os.File
+		real, oerr := checkLocalPath(node.File.Path)
+		if oerr == nil {
+			f, _, oerr = openLocalPath(real)
+		}
 		if oerr != nil {
 			logger.Errorf("(FileReader) node %s: %s", node.Id, oerr.Error())
 			cause := oerr

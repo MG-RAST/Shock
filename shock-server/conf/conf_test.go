@@ -1,6 +1,48 @@
 package conf
 
-import "testing"
+import (
+	"io/ioutil"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/MG-RAST/golib/goconfig/config"
+)
+
+// local_paths absent from the config file: path imports are off (it used to default to the world-writable
+// /var/tmp); set, it is taken as configured
+func TestLocalPathsDefault(t *testing.T) {
+	dir, err := ioutil.TempDir("", "conftest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	savedArgs, savedLocal := os.Args, PATH_LOCAL
+	defer func() { os.Args, PATH_LOCAL = savedArgs, savedLocal }()
+	os.Args = []string{"shock-server"} // getConfiguration parses the command line
+	for body, want := range map[string]string{
+		"[Paths]\ndata=/srv/shock/data\n":                             "",
+		"[Paths]\nlocal_paths=/srv/transfer\n":                        "/srv/transfer",
+		"[Paths]\nlocal_paths=/srv/transfer,/srv/other\n":             "/srv/transfer,/srv/other",
+		"[Paths]\ndata=/srv/shock/data\n\n[Other]\nforce_yes=false\n": "",
+	} {
+		p := filepath.Join(dir, "shock-server.conf")
+		if err := ioutil.WriteFile(p, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := config.ReadDefault(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		PATH_LOCAL = "unset"
+		if _, err := getConfiguration(c); err != nil {
+			t.Fatal(err)
+		}
+		if PATH_LOCAL != want {
+			t.Errorf("%q: local_paths %q, want %q", body, PATH_LOCAL, want)
+		}
+	}
+}
 
 func TestValidateCache(t *testing.T) {
 	saved := []interface{}{PATH_CACHE, CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK}

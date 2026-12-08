@@ -1539,13 +1539,15 @@ func handleIdxZipFile(fp *os.File, uuid string, funcName string) (err error) {
 	cacheindexpath := uuid2CachePath(uuid)
 	indexpath := uuid2Path(uuid)
 
-	indextemppath := fmt.Sprintf("%s/%s", conf.PATH_LOCAL, indexfile) // use the PATH_LOCAL to configure tmp dir
-
-	file, err := os.Create(indextemppath)
+	// a new temp file in Shock's own temp dir (data_path/temp), not in local_paths: that is a list, and
+	// importing users can write there
+	file, err := ioutil.TempFile(conf.PATH_DATA+"/temp", indexfile+".")
 	if err != nil {
-		logger.Infof("(%s) attempting create index temp dir: %s FAILED", funcName, indextemppath)
+		logger.Infof("(%s) attempting create index temp file in %s/temp: FAILED: %s", funcName, conf.PATH_DATA, err.Error())
 		return
 	}
+	indextemppath := file.Name()
+	defer os.Remove(indextemppath)
 	defer file.Close()
 
 	if _, err := io.Copy(file, fp); err != nil {
@@ -1553,17 +1555,17 @@ func handleIdxZipFile(fp *os.File, uuid string, funcName string) (err error) {
 	}
 	file.Close()
 
-	_, err = Unzip(indexfile, cacheindexpath) // unzip into idx folder
+	_, err = Unzip(indextemppath, cacheindexpath) // unzip into idx folder
 	if err != nil {
 		// debug output
-		err = fmt.Errorf("(%s) error decompressing d: %s", err.Error())
+		err = fmt.Errorf("(%s) error decompressing d: %s", funcName, err.Error())
 		return
 	}
 	// remove the zip file
 	err = os.Remove(indextemppath)
 	if err != nil {
 		// debug output
-		err = fmt.Errorf("(%s) error removing temp file d: %s", err.Error())
+		err = fmt.Errorf("(%s) error removing temp file d: %s", funcName, err.Error())
 		return
 	}
 
