@@ -96,6 +96,12 @@ func Auth(header string) (u *user.User, err error) {
 	if err != nil {
 		// well-formed header, but no user matches the username and password
 		if db.IsNotFound(err) {
+			if conf.AUTH_GLOBUS_TOKEN_URL != "" && conf.AUTH_GLOBUS_PROFILE_URL != "" {
+				// globus also takes Basic headers: the user may exist
+				// only there, so this rejection must not win over a
+				// globus outage
+				return nil, e.ErrInvalidCredentials
+			}
 			return nil, e.ErrCredentialsRejected
 		}
 		if conf.DEBUG_AUTH {

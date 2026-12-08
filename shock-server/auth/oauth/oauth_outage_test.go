@@ -60,6 +60,7 @@ func TestAuthTokenOutageStatus(t *testing.T) {
 		{"502", authstServer(t, http.StatusBadGateway, "").URL, e.ErrAuthUnavailable},
 		{"404", authstServer(t, http.StatusNotFound, "").URL, e.ErrAuthUnavailable},
 		{"bad JSON", authstServer(t, http.StatusOK, "<html>").URL, e.ErrAuthUnavailable},
+		{"400", authstServer(t, http.StatusBadRequest, "").URL, e.ErrInvalidCredentials},
 		{"401", authstServer(t, http.StatusUnauthorized, "").URL, e.ErrInvalidCredentials},
 		{"403", authstServer(t, http.StatusForbidden, "").URL, e.ErrInvalidCredentials},
 		{"no login", authstServer(t, http.StatusOK, `{"login":""}`).URL, e.ErrInvalidCredentials},

@@ -37,10 +37,10 @@ type token struct {
 // hanging. Tests replace it.
 var httpClient = &http.Client{Timeout: 10 * time.Second}
 
-// statusError classifies an unexpected response status: 401 and 403 reject
-// the credentials, anything else means they could not be checked.
+// statusError classifies an unexpected response status: 400, 401 and 403
+// reject the credentials, anything else means they could not be checked.
 func statusError(resp *http.Response) error {
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
 		return fmt.Errorf("(globus) %s: Authentication failed: response status %s: %w", e.InvalidAuth, resp.Status, e.ErrInvalidCredentials)
 	}
 	return fmt.Errorf("(globus) Authentication failed: Unexpected response status: %s: %w", resp.Status, e.ErrAuthUnavailable)
@@ -183,9 +183,14 @@ func clientId(t string) (c string, err error) {
 	if err = json.Unmarshal(body, &dat); err != nil {
 		return "", unavailable("JSON Unmarshal", err)
 	}
-	c, ok := dat["client_id"].(string)
-	if !ok || c == "" {
-		return "", unavailable("token lookup", errors.New("response has no client_id"))
+	v, found := dat["client_id"]
+	c, ok := v.(string)
+	if found && !ok {
+		return "", unavailable("token lookup", errors.New("client_id in response is not a string"))
+	}
+	if c == "" {
+		// the token server knows no client for this token
+		return "", fmt.Errorf("(globus) %s: response has no client_id: %w", e.InvalidAuth, e.ErrInvalidCredentials)
 	}
 	return c, nil
 }

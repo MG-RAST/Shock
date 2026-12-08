@@ -68,7 +68,7 @@ func Auth(header string) (*user.User, error) {
 
 // authToken validiates token by fetching user information.
 // Errors wrap e.ErrInvalidCredentials when the server rejects the token
-// (401, 403, no login) and e.ErrAuthUnavailable when it cannot be checked.
+// (400, 401, 403, no login) and e.ErrAuthUnavailable when it cannot be checked.
 func authToken(token string, url string) (u *user.User, err error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -101,7 +101,7 @@ func authToken(token string, url string) (u *user.User, err error) {
 					return nil, fmt.Errorf("(oauth) MongoDB: %w: %s", e.ErrAuthUnavailable, err.Error())
 				}
 			}
-		} else if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		} else if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
 			return nil, fmt.Errorf("(oauth) %s: %w", e.InvalidAuth, e.ErrInvalidCredentials)
 		} else {
 			return nil, fmt.Errorf("(oauth) Authentication failed: Unexpected response status: %s: %w", resp.Status, e.ErrAuthUnavailable)

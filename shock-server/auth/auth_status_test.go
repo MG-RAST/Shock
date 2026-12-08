@@ -154,7 +154,8 @@ func TestAuthenticateDebugKeepsClass(t *testing.T) {
 
 // TestAuthenticateRealMethods runs Initialize with real methods whose token
 // servers are down: a credential rejected by the method that owns its format
-// is 401, anything else is 503.
+// is 401, anything else is 503. Basic headers are also taken by globus, so
+// local basic auth owns them only when globus is not configured.
 func TestAuthenticateRealMethods(t *testing.T) {
 	dead := httptest.NewServer(nil)
 	deadURL := dead.URL
@@ -196,7 +197,7 @@ func TestAuthenticateRealMethods(t *testing.T) {
 	for _, c := range []struct{ header, want string }{
 		{"OAuth " + secret, "ok"},                             // service account, oauth not needed
 		{"OAuth shocksvc_authst-revoked", "invalid"},          // owner (service) rejects; oauth down
-		{"Basic YTpi", "invalid"},                             // a:b, owner (basic) rejects; globus down
+		{"Basic YTpi", "unavailable"},                         // a:b, not a local user; globus (down) may know it
 		{"OAuth sometoken", "unavailable"},                    // only oauth could check it
 		{"Globus-Goauthtoken client_id=x|y=z", "unavailable"}, // only globus could check it
 		{"Weird header", "unrecognised"},
@@ -210,10 +211,20 @@ func TestAuthenticateRealMethods(t *testing.T) {
 		}
 	}
 
+	// without globus, basic owns Basic headers: its rejection wins over the
+	// oauth outage
+	conf.AUTH_GLOBUS_TOKEN_URL, conf.AUTH_GLOBUS_PROFILE_URL = "", ""
+	if err := Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Authenticate("Basic YTpi")
+	assert.Equal(t, "invalid", authstClass(err))
+	assert.ErrorIs(t, err, e.ErrInvalidCredentials)
+
 	// MongoDB down: the service account cannot be loaded
 	user.MockSetMongoInfo = func(*user.User) error { return errors.New("server selection timeout") }
 	authCache.m = make(map[string]cacheValue)
-	_, err := Authenticate("OAuth " + secret)
+	_, err = Authenticate("OAuth " + secret)
 	assert.Equal(t, "unavailable", authstClass(err))
 	// basic auth with MongoDB down
 	basic.MockFindByUsernamePassword = func(string, string) (*user.User, error) {
