@@ -116,9 +116,48 @@ func reaperInterval(ttl time.Duration, expireWait int) time.Duration {
 func (cr *CacheCleanup) Handle() {
 	for {
 		time.Sleep(cr.interval)
-		cr.cleanExpiredCache()
-		cr.evictForSpace()
+		cr.pass()
 	}
+}
+
+// pass is one reaper pass: the expired copies, then the eviction for space.
+// Only if it has work (an expired entry, or the cache filesystem at or above
+// the high watermark) are the references to the cached data files read, once
+// (References, for the ids in the CacheMap now), before any node is locked;
+// every EvictionGuard call of the pass uses them. If that fails the pass
+// evicts nothing (one error line). The pass also stops evicting when its
+// failed guard calls used up refFailBudget (see Stopped).
+func (cr *CacheCleanup) pass() {
+	BeginPass()
+	if EvictionGuard == nil || !cr.hasWork(time.Now()) {
+		return
+	}
+	if References != nil {
+		end, err := References(IDs())
+		if err != nil {
+			errorf("(CacheReaper) cannot read which nodes refer to the cached data files (reference snapshot): %s; no cached copy is evicted in this pass", err.Error())
+			return
+		}
+		defer end()
+	}
+	cr.cleanExpiredCache()
+	cr.evictForSpace()
+}
+
+// hasWork reports whether a pass has anything to try: an expired CacheMap
+// entry, or the cache filesystem at or above the high watermark (a failed
+// measurement is reported by evictForSpace, which then evicts nothing).
+func (cr *CacheCleanup) hasWork(now time.Time) bool {
+	for _, uuid := range IDs() {
+		if cr.expired(uuid, now) {
+			return true
+		}
+	}
+	if cr.high <= 0 {
+		return false
+	}
+	pct, err := diskUsage(conf.PATH_CACHE)
+	return err == nil && pct >= cr.high
 }
 
 // expired reports whether the CacheMap entry of uuid exists and has not been
@@ -153,6 +192,9 @@ func (cr *CacheCleanup) cleanExpiredCache() {
 
 	removed := 0
 	for _, uuid := range candidates {
+		if Stopped() {
+			break
+		}
 		if !cr.expired(uuid, now) {
 			continue
 		}
@@ -216,6 +258,10 @@ func (cr *CacheCleanup) evictForSpace() {
 	if before < cr.high {
 		return
 	}
+	if why := stopReason(); why != "" {
+		errorf("(CacheReaper) cache filesystem of %s at %d%% (high watermark %d%%), but eviction for space is skipped in this pass: %s", conf.PATH_CACHE, before, cr.high, why)
+		return
+	}
 
 	type candidate struct {
 		uuid string
@@ -236,8 +282,12 @@ func (cr *CacheCleanup) evictForSpace() {
 	pct := before
 	evicted, freed := 0, int64(0)
 	skips := map[string]int{}
-	for _, c := range candidates {
+	for i, c := range candidates {
 		if pct < cr.low {
+			break
+		}
+		if Stopped() {
+			skips["pass stopped"] += len(candidates) - i
 			break
 		}
 		used, size, ok := lastUse(c.uuid)
@@ -289,7 +339,7 @@ func (cr *CacheCleanup) evictForSpace() {
 		pct = cur
 	}
 	logger.Infof("(CacheReaper) cache filesystem at %d%% (high watermark %d%%): evicted %d cached copies (%d bytes), usage now %d%%, skipped %s", before, cr.high, evicted, freed, pct, formatSkips(skips))
-	if err == nil && pct >= cr.low {
+	if err == nil && pct >= cr.low && !Stopped() {
 		logger.Warningf("(CacheReaper) cache filesystem of %s still at %d%% (low watermark %d%%) with no evictable cached copy left", conf.PATH_CACHE, pct, cr.low)
 	}
 }

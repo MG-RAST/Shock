@@ -1,16 +1,15 @@
 package node
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
-	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 var (
@@ -21,6 +20,7 @@ var (
 func InitReaper() {
 	Ttl = NewNodeReaper()
 	cache.EvictionGuard = cacheEvictionGuard
+	cache.References = beginRefPass
 }
 
 // evictionFetchableTypes are the location types a cached copy may be evicted
@@ -64,12 +64,20 @@ func (n *Node) refetchable() bool {
 
 // dataReferenceQuery matches the other nodes whose file.path names the data
 // file of id (copy and subset nodes), whatever the data root was spelled like.
+// The suffix regex is not anchored and gives the file.path_1 index no bounds
+// of its own; $gt "" (true for every path the regex matches) does: the index
+// scan skips the empty and missing paths (every node owning its data file
+// stores ""). findCopies runs it hinted and with a time limit.
 func dataReferenceQuery(id string) db.M {
 	return db.M{
-		"file.path": db.M{"$regex": "/" + regexp.QuoteMeta(id+".data") + "$"},
+		"file.path": db.M{"$gt": "", "$regex": "/" + regexp.QuoteMeta(id+".data") + "$"},
 		"id":        db.M{"$ne": id},
 	}
 }
+
+// refFailed charges a failed database call of the guard to the time budget
+// of the pass; replaced in tests.
+var refFailed = cache.RefFailed
 
 // cacheEvictionGuard is the cache.EvictionGuard of the server. The cached copy
 // of node id is evicted only if all of these hold:
@@ -82,7 +90,12 @@ func dataReferenceQuery(id string) db.M {
 //   - the cache dir is not pinned and the node's data file is a symlink into
 //     it (otherwise there is no cached copy);
 //   - the node can be fetched again (refetchable);
-//   - no other node references the node's data file (copy/subset nodes).
+//   - no other node references the node's data file (copy/subset nodes;
+//     cacheReferenced, with the reference snapshot of the pass and, where it
+//     is not conclusive, an exact query made under the node lock).
+//
+// Failed database calls (the node lookup, the reference check) are charged
+// to the time budget of the pass (cache.RefFailed).
 //
 // While the eviction runs the node lock is held and the node is marked in
 // transit, so FMOpen waits instead of downloading into the directory being
@@ -118,11 +131,13 @@ func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 		return d, nil
 	}
 
+	start := time.Now()
 	n, err := Load(id)
 	if err != nil {
 		if db.IsNotFound(err) {
 			return decide(cache.GuardDrop, "node not in the database (orphan, left to the cleanup tool)")
 		}
+		refFailed(time.Since(start), err)
 		logger.Errorf("(CacheReaper) cannot load node %s: %s", id, err.Error())
 		return decide(cache.GuardSkip, "cannot load node")
 	}
@@ -135,13 +150,15 @@ func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 	if !n.refetchable() {
 		return decide(cache.GuardSkip, "no md5, or no stored persistent S3 or Azure location that FMOpen reaches")
 	}
-	refs := Nodes{}
-	if _, err = dbFind(dataReferenceQuery(id), &refs, "", nil); err != nil {
-		logger.Errorf("(CacheReaper) cannot look up nodes referencing %s: %s", id, err.Error())
-		return decide(cache.GuardSkip, "reference lookup failed")
+	start = time.Now()
+	referenced, err := cacheReferenced(id, n.File.Path)
+	if err != nil {
+		refFailed(time.Since(start), err)
+		logger.Errorf("(CacheReaper) cannot check which nodes refer to the data file of %s: %s", id, err.Error())
+		return decide(cache.GuardSkip, "reference check failed")
 	}
-	if len(refs) != 0 {
-		return decide(cache.GuardSkip, fmt.Sprintf("data file referenced by node %s", refs[0].Id))
+	if referenced {
+		return decide(cache.GuardSkip, "data file referenced by another node")
 	}
 	return decide(cache.GuardEvict, "")
 }
@@ -165,10 +182,11 @@ func (nr *NodeReaper) Handle() {
 // pass deletes the expired nodes (or their data files) and then collects the
 // old entries of the lock managers, also when no node expired.
 func (nr *NodeReaper) pass() {
-	// query to get expired nodes
-	nodes := Nodes{}
-	query := nr.getQuery()
-	nodes.GetAll(query)
+	// query to get expired nodes (on an error: none in this pass)
+	nodes, err := findExpiredNodes(nr.getQuery())
+	if err != nil {
+		logger.Errorf("(Reaper) cannot read the expired nodes (query hinted on the expiration_1 index), no node expires in this pass: %s", err.Error())
+	}
 
 	// loop thru all nodes
 	for _, n := range nodes {
