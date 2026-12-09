@@ -229,7 +229,7 @@ func TestCheckSubsetIndex(t *testing.T) {
 		{"line", "subset", false, "subset is a reserved index name"},
 		{"line", "column2", false, "column2 is a reserved index name"},
 		{"line", "../x", false, `invalid index name "../x", it must match ^[A-Za-z0-9_.-]{1,64}$ and must not be . or ..`},
-		{"line", "chunks", false, "chunks is an uploaded index and cannot be replaced by a subset index."},
+		{"line", "chunks", false, "chunks is an uploaded index and can only be replaced by an admin, the node owner or a delegate with write access to the node."},
 		{"line", "chunks", true, ""},
 		{"line", "built", false, ""},
 		{"chunks", "new.v1", false, ""},
@@ -243,5 +243,22 @@ func TestCheckSubsetIndex(t *testing.T) {
 			assert.Equal(t, c.msg, err.Error())
 			assert.Equal(t, c.name == "chunks", errors.Is(err, ErrSubsetOverUploaded), c.name)
 		}
+	}
+}
+
+// A subset index may replace an uploaded index only if MayReplace allows it
+// for the node as it is now, not as it was when the request started.
+func TestCheckSubsetIndexMayReplaceUsesCurrentNode(t *testing.T) {
+	n := &Node{}
+	n.Indexes = map[string]*IdxInfo{"line": {}, "chunks": {Uploaded: true}}
+	n.Acl.Owner = "owner-1"
+	p := &SubsetIndexParams{ParentIndex: "line", IndexName: "chunks",
+		MayReplace: func(n *Node) bool { return n.Acl.Owner == "owner-1" }}
+	if err := CheckSubsetIndex(n, p); err != nil {
+		t.Fatalf("owner refused: %v", err)
+	}
+	n.Acl.Owner = "owner-2"
+	if err := CheckSubsetIndex(n, p); !errors.Is(err, ErrSubsetOverUploaded) {
+		t.Fatalf("after the owner changed: got %v, want ErrSubsetOverUploaded", err)
 	}
 }

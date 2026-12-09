@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/file/index"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 )
@@ -17,11 +18,16 @@ type SubsetIndexParams struct {
 	IndexName   string // index_name: name of the new index
 	IndicesPath string // path of the subset_indices file, removed by AsyncIndexer
 	Admin       bool   // an admin may replace an uploaded index
+	// MayReplace, if set, reports whether the acting user may replace an
+	// uploaded index of n (node owner, delegate with write rights). It is
+	// evaluated on the current node, also after the index was built.
+	MayReplace func(n *Node) bool
+	User       string // acting user, logged when an uploaded index is replaced
 }
 
 // ErrSubsetOverUploaded is wrapped by CheckSubsetIndex when index_name names an
-// uploaded index and the user is not an admin.
-var ErrSubsetOverUploaded = errors.New("is an uploaded index and cannot be replaced by a subset index.")
+// uploaded index and the user may not replace it.
+var ErrSubsetOverUploaded = errors.New("is an uploaded index and can only be replaced by an admin, the node owner or a delegate with write access to the node.")
 
 // CheckSubsetIndex checks the parameters of a custom subset index against n.
 func CheckSubsetIndex(n *Node, p *SubsetIndexParams) error {
@@ -36,7 +42,7 @@ func CheckSubsetIndex(n *Node, p *SubsetIndexParams) error {
 		return fmt.Errorf("%s is a reserved index name and cannot be used to create a custom subset index.", p.IndexName)
 	} else if err := index.ValidateCustomName(p.IndexName); err != nil {
 		return err
-	} else if existing, has := n.Indexes[p.IndexName]; has && existing.Uploaded && !p.Admin {
+	} else if existing, has := n.Indexes[p.IndexName]; has && existing.Uploaded && !p.Admin && !(p.MayReplace != nil && p.MayReplace(n)) {
 		return fmt.Errorf("%s %w", p.IndexName, ErrSubsetOverUploaded)
 	}
 	return nil
@@ -186,8 +192,12 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 	if idxType == "subset" {
 		// drop the placeholder that carried the lock of the build
 		delete(n.Indexes, idxType)
+		old := n.Indexes[subsetName]
 		if err = n.InstallIndex(subsetName, subsetTmp, idxInfo); err != nil {
 			return
+		}
+		if old != nil && old.Uploaded {
+			logger.Infof("uploaded index replaced: node=%s index=%s user=%s old_sha256=%s", nid, subsetName, subset.User, old.Sha256)
 		}
 	} else {
 		n.SetIndexInfo(idxType, idxInfo)
