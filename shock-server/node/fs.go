@@ -140,10 +140,13 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 		return
 	}
 
-	fileStat, err := os.Stat(path)
+	// path passed checkLocalPath; the file is opened and checked again (openLocalPath) and is hashed and copied
+	// from that descriptor, never through the path
+	f, fileStat, err := openLocalPath(path)
 	if err != nil {
 		return
 	}
+	defer f.Close()
 	node.File.Name = fileStat.Name()
 	node.File.Size = fileStat.Size()
 	node.File.CreatedOn = fileStat.ModTime()
@@ -173,13 +176,6 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 			return
 		}
 	}
-
-	// Open file for reading.
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 
 	// Set writer
 	var dst io.Writer
@@ -223,7 +219,7 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 		}
 		node.File.Path = ""
 	} else if action == "move_file" {
-		err = os.Rename(path, node.ownDataFile())
+		err = moveLocalFile(path, node.ownDataFile(), fileStat)
 		if err != nil {
 			return
 		}

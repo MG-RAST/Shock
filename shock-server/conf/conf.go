@@ -434,7 +434,7 @@ func getConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	c_store.AddString(&PATH_SITE, "/usr/local/shock/site", "Paths", "site", "", "")
 	c_store.AddString(&PATH_DATA, "/usr/local/shock/data", "Paths", "data", "", "")
 	c_store.AddString(&PATH_LOGS, "/var/log/shock", "Paths", "logs", "", "")
-	c_store.AddString(&PATH_LOCAL, "/var/tmp", "Paths", "local_paths", "", "")
+	c_store.AddString(&PATH_LOCAL, "", "Paths", "local_paths", "", "comma-separated directories users may import files from (path=, action=copy_file, move_file or keep_file); default empty: path imports are off")
 	c_store.AddString(&PATH_PIDFILE, "", "Paths", "pidfile", "", "")
 
 	// cache
