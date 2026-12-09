@@ -146,7 +146,7 @@ name=unique:true,dropDups:true,sparse:false
 | cache_high_watermark | int | 95 | Disk usage (percent, as `df` reports it) of the filesystem holding `cache_path` at which the reaper, after the TTL pass, evicts cached copies before their TTL: least recently used first (creation time if never read), each tried once per pass, with every condition of `cache_ttl` except the age, and never a copy used within the last hour. It stops as soon as usage falls below `cache_low_watermark` and logs a warning if it could not get there. Linux only; elsewhere the check is off |
 | cache_low_watermark | int | 90 | Disk usage (percent) at which eviction for space stops. With `cache_path` set the server refuses to start unless 1 <= low < high <= 100 |
 | auto_upload | bool | false | Automatically upload files to the default remote location after creation |
-| auto_upload_release | bool | false | After a verified auto-upload, turn the local data file into a cached copy in `cache_path` (evictable, fetched again from S3 on read). Needs `auto_upload=true`, a `default_location` of type S3 and `cache_path`, else the server does not start. See caching_and_data_migration.md |
+| auto_upload_release | bool | false | After a verified auto-upload, turn the local data file into a cached copy in `cache_path` (evictable, fetched again from S3 on read). Needs `auto_upload=true`, a `default_location` of type S3 with `Persistent: true` and `cache_path`, else the server does not start. See caching_and_data_migration.md |
 | default_location | string | "" | Location ID (from Locations.yaml) used as the target for auto-upload |
 | upload_workers | int | 3 | Number of concurrent upload workers for auto-upload |
 

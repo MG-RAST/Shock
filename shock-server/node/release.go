@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -26,6 +27,10 @@ var s3Download = S3Download
 // replaced in tests (e.g. to fail with EXDEV and force the copy path).
 var releaseLink = os.Link
 
+// s3Verify confirms that the object of a node exists at an S3 location with
+// the node's size (S3Verify, a HEAD request); replaced in tests.
+var s3Verify = S3Verify
+
 // storedAt reports whether n has a location entry locID with stored=true.
 func (n *Node) storedAt(locID string) bool {
 	for _, loc := range n.Locations {
@@ -37,42 +42,44 @@ func (n *Node) storedAt(locID string) bool {
 }
 
 // releaseRefusal returns why the data file of n must not be released, "" if
-// it may be. See releaseLocalData.
-func (n *Node) releaseRefusal() string {
+// it may be. transient is true if the reason may go away by itself (a file
+// or index lock); the release is then tried again later (retryRelease).
+// See releaseLocalData.
+func (n *Node) releaseRefusal() (why string, transient bool) {
 	switch {
 	case conf.PATH_CACHE == "":
-		return "no cache_path"
+		return "no cache_path", false
 	case n.File.Virtual:
-		return "virtual node"
+		return "virtual node", false
 	case n.File.Checksum["md5"] == "":
-		return "no md5"
+		return "no md5", false
 	case !n.OwnsDataFile():
-		return "the data file is not the node's own (copy/subset node or a kept file)"
+		return "the data file is not the node's own (copy/subset node or a kept file)", false
 	case !n.storedAt(conf.DEFAULT_LOCATION):
-		return fmt.Sprintf("not stored at %s", conf.DEFAULT_LOCATION)
+		return fmt.Sprintf("not stored at %s", conf.DEFAULT_LOCATION), false
 	case !n.refetchable():
-		return "not refetchable (no stored persistent S3 or Azure location that FMOpen reaches)"
+		return "not refetchable (no stored persistent S3 or Azure location that FMOpen reaches)", false
 	case cache.Pinned(n.Id):
-		return "cache dir pinned for a copy node"
+		return "cache dir pinned for a copy node", false
 	case n.HasFileLock():
-		return "file lock held (upload in progress)"
+		return "file lock held (upload in progress)", true
 	}
 	for name := range n.Indexes {
 		if n.HasIndexLock(name) {
-			return fmt.Sprintf("index %s is being built", name)
+			return fmt.Sprintf("index %s is being built", name), true
 		}
 	}
 	fi, err := os.Lstat(n.ownDataPath())
 	if err != nil {
-		return "no data file: " + err.Error()
+		return "no data file: " + err.Error(), false
 	}
 	if !fi.Mode().IsRegular() {
-		return "the data file is not a regular file (already a cached copy, or a link)"
+		return "the data file is not a regular file (already a cached copy, or a link)", false
 	}
 	if n.File.Size != fi.Size() {
-		return fmt.Sprintf("the data file has %d bytes, the node %d", fi.Size(), n.File.Size)
+		return fmt.Sprintf("the data file has %d bytes, the node %d", fi.Size(), n.File.Size), false
 	}
-	return ""
+	return "", false
 }
 
 // releaseLocalData turns the data file of n, stored and verified at
@@ -85,26 +92,35 @@ func (n *Node) releaseRefusal() string {
 //
 // The caller holds the node lock. Nothing is done (logged at Debug) unless
 // [Cache] auto_upload_release is on and releaseRefusal finds no reason
-// against it, or (logged as error) if moving fails; the data file is then
-// left in place. The node is marked in transit meanwhile, so the cache
-// reaper and downloads keep away.
+// against it, or (logged at Info) unless s3Verify confirms right before the
+// move that the object at DEFAULT_LOCATION exists with the node's size (the
+// stored flag may also have been set through the locations API), or (logged
+// as error) if moving fails; the data file is then left in place. retry
+// reports a refusal for a transient reason (file or index lock, node in
+// transit), see retryRelease. The node is marked in transit meanwhile, so
+// the cache reaper and downloads keep away.
 //
 // See moveToCache for the move itself and why every intermediate state is
 // safe.
-func releaseLocalData(n *Node) (released bool) {
+func releaseLocalData(n *Node) (released bool, retry bool) {
 	if !conf.AUTO_UPLOAD_RELEASE {
-		return false
+		return false, false
 	}
-	if why := n.releaseRefusal(); why != "" {
+	if why, transient := n.releaseRefusal(); why != "" {
 		logger.Debug(2, "(releaseLocalData) keeping the data file of %s: %s", n.Id, why)
-		return false
+		return false, transient
+	}
+	loc, ok := conf.LocationsMap[conf.DEFAULT_LOCATION]
+	if !ok || loc == nil || loc.Type != "S3" || !s3Verify(n.Id, n, loc) {
+		logger.Infof("(releaseLocalData) keeping the data file of %s: the object at %s could not be confirmed (S3Verify: exists with %d bytes)", n.Id, conf.DEFAULT_LOCATION, n.File.Size)
+		return false, false
 	}
 
 	TransitMapMutex.Lock()
 	if n.CheckTransit() {
 		TransitMapMutex.Unlock()
 		logger.Debug(2, "(releaseLocalData) keeping the data file of %s: node in transit", n.Id)
-		return false
+		return false, true
 	}
 	n.SetInTransit()
 	TransitMapMutex.Unlock()
@@ -113,11 +129,11 @@ func releaseLocalData(n *Node) (released bool) {
 	size, err := moveToCache(n.Id)
 	if err != nil {
 		logger.Errorf("(releaseLocalData) data file of %s not released: %s", n.Id, err.Error())
-		return false
+		return false, false
 	}
 	cache.Add(n.Id, size)
 	logger.Infof("(releaseLocalData) data file of %s released to the cache (stored at %s)", n.Id, conf.DEFAULT_LOCATION)
-	return true
+	return true, false
 }
 
 // moveToCache moves the regular file PATH_DATA/.../<id>/<id>.data to
@@ -130,10 +146,16 @@ func releaseLocalData(n *Node) (released bool) {
 // renamed to the cache name. Only then is the data file replaced by the
 // symlink, in one rename. So the data path always holds the complete file
 // (first the real file, then the link to the complete cache file) and is
-// never missing, also not for readers that do not go through FMOpen; a crash
-// leaves at worst an extra name or a temporary file in the cache dir, and a
-// leftover cache file is replaced on the next attempt. On error the data
-// file is in place and the cache name, if created, removed.
+// never missing, also not for readers that do not go through FMOpen. A crash
+// leaves at worst an extra name (the hard link or the complete renamed copy)
+// or a temporary file in the cache dir. The next release attempt of the node
+// (if it is queued again) first removes its temporary files, then takes a
+// leftover cache file with the size of the data file (releaseRefusal checked
+// it against the node) as the finished link or copy and only replaces the
+// data file by the link; a leftover of another size is removed and the file
+// linked or copied again. The cache file gets the current time as mtime, so
+// that cache.Initialize does not take a released file for an old copy. On
+// error the data file is in place and the cache name, if created, removed.
 func moveToCache(id string) (size int64, err error) {
 	dataFile := filepath.Join(uuid2Path(id), id+".data")
 	cacheDir := uuid2CachePath(id)
@@ -151,22 +173,46 @@ func moveToCache(id string) (size int64, err error) {
 		return 0, fmt.Errorf("cannot create cache dir: %w", err)
 	}
 
-	// a cache file left by an earlier attempt (crash): the data file wins
+	// temporary files of an earlier attempt (crash during copyToCache)
+	if tmps, gerr := filepath.Glob(filepath.Join(cacheDir, ".release-*.tmp")); gerr == nil {
+		for _, tmp := range tmps {
+			if rerr := os.Remove(tmp); rerr != nil {
+				logger.Errorf("(releaseLocalData) cannot remove leftover %s: %s", tmp, rerr.Error())
+			}
+		}
+	}
+
+	// a cache file left by an earlier attempt (crash after the link or the
+	// copy, before the data file was replaced): complete if it has the size
+	leftover := false
 	if cfi, lerr := os.Lstat(cacheFile); lerr == nil && !cfi.IsDir() {
-		if err = os.Remove(cacheFile); err != nil {
+		if cfi.Mode().IsRegular() && cfi.Size() == size {
+			leftover = true
+			logger.Infof("(releaseLocalData) %s: completing the release with the leftover %s", id, cacheFile)
+		} else if err = os.Remove(cacheFile); err != nil {
 			return 0, fmt.Errorf("cannot remove leftover %s: %w", cacheFile, err)
 		}
 	}
 
-	if lerr := releaseLink(dataFile, cacheFile); lerr != nil {
-		if errors.Is(lerr, syscall.EXDEV) {
-			logger.Debug(2, "(releaseLocalData) %s: data and cache dir on different devices, copying", id)
-		} else {
-			logger.Debug(2, "(releaseLocalData) %s: hard link failed (%s), copying", id, lerr.Error())
+	if !leftover {
+		if lerr := releaseLink(dataFile, cacheFile); lerr != nil {
+			if errors.Is(lerr, syscall.EXDEV) {
+				logger.Debug(2, "(releaseLocalData) %s: data and cache dir on different devices, copying", id)
+			} else {
+				logger.Debug(2, "(releaseLocalData) %s: hard link failed (%s), copying", id, lerr.Error())
+			}
+			if err = copyToCache(dataFile, cacheDir, cacheFile, size); err != nil {
+				return 0, err
+			}
 		}
-		if err = copyToCache(dataFile, cacheDir, cacheFile, size); err != nil {
-			return 0, err
-		}
+	}
+
+	// a hard link keeps the mtime of the upload; cache.Initialize ages
+	// copies by mtime
+	now := time.Now()
+	if err = os.Chtimes(cacheFile, now, now); err != nil {
+		os.Remove(cacheFile)
+		return 0, fmt.Errorf("cannot set the mtime of %s: %w", cacheFile, err)
 	}
 
 	// replace the data file by the link in one step

@@ -103,6 +103,28 @@ func (node *Node) OpenLocalData() (*os.File, error) {
 	return os.Open(node.FilePath())
 }
 
+// OpenData opens the data file of the node for reading as FileReader does: a
+// keep_file import through local_paths, any other file at FilePath through
+// FMOpen, which downloads it again from the node's locations if it is
+// missing (e.g. a cached copy evicted by the cache reaper).
+func (node *Node) OpenData() (*os.File, error) {
+	if node.keptFile() {
+		return openLocalImport(node.File.Path, conf.PATH_LOCAL)
+	}
+	return FMOpen(node.FilePath())
+}
+
+// FetchData makes sure the data file of the node is present at FilePath for
+// a reader that needs its path (samtools, archive unpacking): it opens it
+// through OpenData, which downloads a missing file, and closes it again.
+func (node *Node) FetchData() error {
+	f, err := node.OpenData()
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 // misc
 func (node *Node) setId() {
 	node.Id = uuid.NewString()

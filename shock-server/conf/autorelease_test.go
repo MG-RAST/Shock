@@ -24,6 +24,7 @@ func TestCheckAutoUploadRelease(t *testing.T) {
 	locs := map[string]*conf.LocationConfig{
 		"s3":    {ID: "s3", Type: "S3", Persistent: true},
 		"azure": {ID: "azure", Type: "Azure", Persistent: true},
+		"s3tmp": {ID: "s3tmp", Type: "S3", Persistent: false},
 	}
 
 	// off: nothing is required
@@ -46,6 +47,7 @@ func TestCheckAutoUploadRelease(t *testing.T) {
 		{"unknown location", true, "nope", "/cache", locs, `"nope" is not defined in Locations.yaml`},
 		{"no Locations.yaml", true, "s3", "/cache", nil, "not defined in Locations.yaml"},
 		{"not S3", true, "azure", "/cache", locs, `type "Azure", needs type S3`},
+		{"not persistent", true, "s3tmp", "/cache", locs, `"s3tmp" is not Persistent: true`},
 		{"no cache_path", true, "s3", "", locs, "cache_path"},
 	} {
 		s3pSet(t, true, bad.upload, bad.loc, bad.cachePath, bad.locs)

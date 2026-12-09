@@ -1,6 +1,7 @@
 package node
 
 import (
+	"sync"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -15,6 +16,54 @@ var (
 
 type UploadManager struct {
 	workers int
+}
+
+// A release (auto_upload_release) refused for a transient reason (file or
+// index lock, node in transit, node lock not obtained) is tried again: the
+// node is queued again after releaseRetryDelay, up to releaseAttempts
+// attempts in all. Replaced in tests.
+var (
+	releaseRetryDelay = 5 * time.Minute
+	releaseAttempts   = 3
+)
+
+// releaseTries counts the release attempts of the nodes queued again by
+// retryRelease.
+var releaseTries = struct {
+	sync.Mutex
+	m map[string]int
+}{m: map[string]int{}}
+
+// lockUploadNode takes the node lock for processUpload; replaced in tests.
+var lockUploadNode = func(id string) error { return locker.NodeLockMgr.LockNode(id) }
+
+// retryRelease queues nodeId again after releaseRetryDelay unless it has had
+// releaseAttempts attempts; why is logged.
+func retryRelease(nodeId string, why string) {
+	releaseTries.Lock()
+	tries := releaseTries.m[nodeId] + 1
+	if tries >= releaseAttempts {
+		delete(releaseTries.m, nodeId)
+		releaseTries.Unlock()
+		logger.Infof("(UploadManager) data file of node %s not released after %d attempts: %s", nodeId, tries, why)
+		return
+	}
+	releaseTries.m[nodeId] = tries
+	releaseTries.Unlock()
+	logger.Infof("(UploadManager) data file of node %s not released (%s), trying again in %s", nodeId, why, releaseRetryDelay)
+	time.AfterFunc(releaseRetryDelay, func() { QueueUpload(nodeId) })
+}
+
+// release runs releaseLocalData on n and queues it again if the release was
+// refused for a transient reason.
+func release(n *Node) {
+	if _, retry := releaseLocalData(n); retry {
+		retryRelease(n.Id, "file or index lock, or node in transit")
+		return
+	}
+	releaseTries.Lock()
+	delete(releaseTries.m, n.Id)
+	releaseTries.Unlock()
 }
 
 // InitUploader initializes the upload worker pool
@@ -78,9 +127,12 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	logger.Debug(2, "(UploadManager) Worker %d processing node %s", workerId, nodeId)
 
 	// Lock the node
-	err := locker.NodeLockMgr.LockNode(nodeId)
+	err := lockUploadNode(nodeId)
 	if err != nil {
 		logger.Errorf("(UploadManager) Failed to lock node %s: %s", nodeId, err.Error())
+		if conf.AUTO_UPLOAD_RELEASE {
+			retryRelease(nodeId, "node lock: "+err.Error())
+		}
 		return
 	}
 	defer locker.NodeLockMgr.UnlockNode(nodeId)
@@ -101,7 +153,9 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	// Check if already at the target location
 	if node.storedAt(conf.DEFAULT_LOCATION) {
 		logger.Debug(2, "(UploadManager) Node %s already stored at %s, skipping upload", nodeId, conf.DEFAULT_LOCATION)
-		releaseLocalData(node)
+		// releaseLocalData confirms the object with S3Verify first: the
+		// stored flag may have been set through the locations API
+		release(node)
 		return
 	}
 
@@ -160,5 +214,5 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	logger.Infof("(UploadManager) Successfully uploaded node %s to %s", nodeId, conf.DEFAULT_LOCATION)
 
 	// verified and recorded: the local data file may become a cached copy
-	releaseLocalData(node)
+	release(node)
 }

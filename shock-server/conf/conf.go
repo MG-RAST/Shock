@@ -711,8 +711,8 @@ func checkCacheSettings() error {
 
 // CheckAutoUploadRelease validates [Cache] auto_upload_release: when true
 // it needs auto_upload=true, a default_location that Locations.yaml defines
-// with type S3, and a cache_path. Initialize calls it after reading
-// Locations.yaml.
+// with type S3 and Persistent: true, and a cache_path. Initialize calls it
+// after reading Locations.yaml.
 func CheckAutoUploadRelease() error {
 	if !AUTO_UPLOAD_RELEASE {
 		return nil
@@ -729,6 +729,9 @@ func CheckAutoUploadRelease() error {
 	}
 	if loc.Type != "S3" {
 		return fmt.Errorf("invalid [Cache] auto_upload_release=true: default_location %q has type %q, needs type S3", DEFAULT_LOCATION, loc.Type)
+	}
+	if !loc.Persistent {
+		return fmt.Errorf("invalid [Cache] auto_upload_release=true: default_location %q is not Persistent: true in Locations.yaml (a copy whose only remote location is not persistent is never evicted, so nothing would be released)", DEFAULT_LOCATION)
 	}
 	if PATH_CACHE == "" {
 		return errors.New("invalid [Cache] auto_upload_release=true: needs [Cache] cache_path (released data files are kept there as cached copies)")

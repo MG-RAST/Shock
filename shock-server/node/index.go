@@ -75,6 +75,10 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 			err = ErrKeptFileBam
 			return
 		}
+		// samtools reads the path: download an evicted cached copy first
+		if err = n.FetchData(); err != nil {
+			return
+		}
 		err = index.CreateBamIndex(n.FilePath())
 		if err != nil {
 			return
@@ -82,7 +86,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 		indexFormat = "bai"
 	} else if idxType == "column" {
 		idxType = fmt.Sprintf("%s%d", idxType, colNum)
-		f, err = n.OpenLocalData()
+		f, err = n.OpenData() // downloads an evicted cached copy
 		if err != nil {
 			return
 		}
@@ -126,7 +130,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 			err = fmt.Errorf("no indexer for index type %q", idxType)
 			return
 		}
-		f, err = n.OpenLocalData()
+		f, err = n.OpenData() // downloads an evicted cached copy
 		if err != nil {
 			return
 		}

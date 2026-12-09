@@ -14,6 +14,7 @@ import (
 
 	sc "github.com/MG-RAST/Shock/clients/shock-go"
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
@@ -28,7 +29,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
 	"github.com/go-chi/chi/v5"
-	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 type responseWrapper struct {
@@ -302,6 +302,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					err_msg := "Invaid args in query url"
 					logger.Error("err@node_Read: (index/bai) id=" + id + ": " + err_msg)
 					responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+					return
+				}
+				// samtools reads the path: download an evicted cached copy first
+				if err = n.FetchData(); err != nil {
+					err_msg := "err@node_Read: (index/bai) id=" + id + ": " + err.Error()
+					logger.Error(err_msg)
+					responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 					return
 				}
 				err = s.StreamSamtools(n.FilePath(), region, argv...)
@@ -649,22 +656,18 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		// forwarded); no client timeout, since the copied file can be large
 		client := sc.New(post_url, sc.WithHTTPClient(&http.Client{}))
 
-		var uploadPath string
 		var uploadFile *os.File
 		if (post_opts["post_data"] == 1) && n.HasFile() && !n.HasFileLock() {
-			if n.KeptFile() {
-				// a keep_file import: send the file opened through local_paths
-				var ferr error
-				if uploadFile, ferr = n.OpenLocalData(); ferr != nil {
-					err_msg := "err@node_Read: (download_post) id=" + id + ": " + ferr.Error()
-					logger.Error(err_msg)
-					responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
-					return
-				}
-				defer uploadFile.Close()
-			} else {
-				uploadPath = n.FilePath()
+			// a keep_file import is opened through local_paths, any other
+			// data file through FMOpen (an evicted cached copy is downloaded)
+			var ferr error
+			if uploadFile, ferr = n.OpenData(); ferr != nil {
+				err_msg := "err@node_Read: (download_post) id=" + id + ": " + ferr.Error()
+				logger.Error(err_msg)
+				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+				return
 			}
+			defer uploadFile.Close()
 		}
 
 		var nodeAttr map[string]interface{}
@@ -684,12 +687,9 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		}
 
 		createOpts := []sc.CreateOption{}
-		if uploadPath != "" || uploadFile != nil {
-			if uploadFile != nil {
-				createOpts = append(createOpts, sc.WithFile(uploadFile, path.Base(n.File.Path)))
-			} else {
-				createOpts = append(createOpts, sc.WithFilePath(uploadPath))
-			}
+		if uploadFile != nil {
+			// the name the path upload used to send (<id>.data for a node's own file)
+			createOpts = append(createOpts, sc.WithFile(uploadFile, path.Base(n.FilePath())))
 			if n.File.Name != "" {
 				createOpts = append(createOpts, sc.WithFileName(n.File.Name))
 			}
