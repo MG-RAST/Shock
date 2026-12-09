@@ -35,7 +35,6 @@ def main():
     
    if args.verbose:
       print ('keyId  is =', args.keyid)
-      print ('accessKey is =', args.accesskey)
       print ('bucket is =', args.bucket)
       print ('tmpfile is =', args.tmpfile)
       print ('region is=', args.region)

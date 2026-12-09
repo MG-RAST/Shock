@@ -217,6 +217,10 @@ var (
 	DEFAULT_LOCATION string // location ID for auto-upload target
 	UPLOAD_WORKERS   int    // number of concurrent upload workers
 
+	// after a verified auto-upload the local data file becomes a cached copy
+	// (CheckAutoUploadRelease, node.releaseLocalData)
+	AUTO_UPLOAD_RELEASE bool
+
 	// Cache eviction for space
 	CACHE_HIGH_WATERMARK int // usage (percent) of the cache filesystem at which copies are evicted for space
 	CACHE_LOW_WATERMARK  int // usage (percent) at which eviction for space stops
@@ -325,6 +329,11 @@ func Initialize() (err error) {
 	}
 	fmt.Printf("read %s\n", LocationsPath)
 
+	// needs the locations
+	if err = CheckAutoUploadRelease(); err != nil {
+		return
+	}
+
 	typesPath := path.Join(CONFIG_PATH, "Types.yaml")
 	// we should check the YAML config file for correctness and schema compliance
 	// TOBEADDED --> https://github.com/santhosh-tekuri/jsonschema/issues/5
@@ -397,7 +406,7 @@ func Print() {
 		fmt.Printf("##### Cache #####\nhost_mode:\t%s\ncache_ttl:\t%s\ncache_high_watermark:\t%d%%\ncache_low_watermark:\t%d%%\n\n", HOST_MODE, CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK)
 	}
 	if AUTO_UPLOAD {
-		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, DEFAULT_LOCATION, UPLOAD_WORKERS)
+		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\nauto_upload_release:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, AUTO_UPLOAD_RELEASE, DEFAULT_LOCATION, UPLOAD_WORKERS)
 	}
 	fmt.Printf("API_PORT: %d\n", API_PORT)
 }
@@ -502,6 +511,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddBool(&UPLOAD_URL, false, "Uploads", "url", "", "allow the server to fetch remote URLs (upload_url)")
 	c_store.AddBool(&DOWNLOAD_POST, false, "Uploads", "download_post", "", "allow download_post (server sends node files to a remote URL)")
 	c_store.AddBool(&AUTO_UPLOAD, false, "Cache", "auto_upload", "", "enable automatic upload to remote location after file upload")
+	c_store.AddBool(&AUTO_UPLOAD_RELEASE, false, "Cache", "auto_upload_release", "", "after a verified auto-upload, keep the local data file only as a cached copy in cache_path (needs auto_upload, an S3 default_location and cache_path)")
 	c_store.AddString(&DEFAULT_LOCATION, "", "Cache", "default_location", "", "location ID for auto-upload target")
 	c_store.AddInt(&UPLOAD_WORKERS, 4, "Cache", "upload_workers", "", "number of concurrent upload workers")
 
@@ -695,6 +705,36 @@ func checkCacheSettings() error {
 	}
 	if CACHE_LOW_WATERMARK < 1 || CACHE_LOW_WATERMARK >= CACHE_HIGH_WATERMARK || CACHE_HIGH_WATERMARK > 100 {
 		return fmt.Errorf("invalid [Cache] watermarks: need 1 <= cache_low_watermark (%d) < cache_high_watermark (%d) <= 100", CACHE_LOW_WATERMARK, CACHE_HIGH_WATERMARK)
+	}
+	return nil
+}
+
+// CheckAutoUploadRelease validates [Cache] auto_upload_release: when true
+// it needs auto_upload=true, a default_location that Locations.yaml defines
+// with type S3 and Persistent: true, and a cache_path. Initialize calls it
+// after reading Locations.yaml.
+func CheckAutoUploadRelease() error {
+	if !AUTO_UPLOAD_RELEASE {
+		return nil
+	}
+	if !AUTO_UPLOAD {
+		return errors.New("invalid [Cache] auto_upload_release=true: needs [Cache] auto_upload=true")
+	}
+	if DEFAULT_LOCATION == "" {
+		return errors.New("invalid [Cache] auto_upload_release=true: needs [Cache] default_location naming an S3 location of Locations.yaml")
+	}
+	loc, ok := LocationsMap[DEFAULT_LOCATION]
+	if !ok || loc == nil {
+		return fmt.Errorf("invalid [Cache] auto_upload_release=true: default_location %q is not defined in Locations.yaml", DEFAULT_LOCATION)
+	}
+	if loc.Type != "S3" {
+		return fmt.Errorf("invalid [Cache] auto_upload_release=true: default_location %q has type %q, needs type S3", DEFAULT_LOCATION, loc.Type)
+	}
+	if !loc.Persistent {
+		return fmt.Errorf("invalid [Cache] auto_upload_release=true: default_location %q is not Persistent: true in Locations.yaml (a copy whose only remote location is not persistent is never evicted, so nothing would be released)", DEFAULT_LOCATION)
+	}
+	if PATH_CACHE == "" {
+		return errors.New("invalid [Cache] auto_upload_release=true: needs [Cache] cache_path (released data files are kept there as cached copies)")
 	}
 	return nil
 }

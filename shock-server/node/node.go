@@ -334,6 +334,9 @@ func CreateNodesFromArchiveFor(u *user.User, owner *user.User, params map[string
 		}
 		defer af.Close()
 		archivePath = fmt.Sprintf("/proc/self/fd/%d", af.Fd())
+	} else if err = archiveNode.FetchData(); err != nil {
+		// unpacked by path: an evicted cached copy is downloaded first
+		return nil, err
 	}
 	fileList, unpackDir, err := archive.FilesFromArchive(aFormat, archivePath)
 	defer os.RemoveAll(unpackDir)

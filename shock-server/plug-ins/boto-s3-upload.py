@@ -33,7 +33,6 @@ def main():
 
    if args.verbose:
       print ('keyId  is =', args.keyid)
-      print ('accessKey is =', args.accesskey)
       print ('bucket is =', args.bucket)
       print ('filepath is =', args.filepath)
       print ('region is=', args.region)
@@ -72,11 +71,15 @@ def main():
       try:
          response = s3.head_object(Bucket=args.bucket, Key=args.objectname)
          size = response['ContentLength']
-         print(size)
+         # for a single-part upload the ETag is the md5 of the object
+         etag = (response.get('ETag') or '').strip('"')
+         if etag:
+            print(size, etag)
+         else:
+            print(size)
          sys.exit(0)
       except Exception as e:
-         if args.verbose:
-            print('Object not found or error:', str(e))
+         print('Object not found or error:', str(e), file=sys.stderr)
          sys.exit(1)
 
    # upload mode
@@ -97,12 +100,10 @@ def main():
          print(uploaded_size)
          sys.exit(0)
       else:
-         if args.verbose:
-            print('Size mismatch: local=%d, remote=%d' % (file_size, uploaded_size))
+         print('Size mismatch: local=%d, remote=%d' % (file_size, uploaded_size), file=sys.stderr)
          sys.exit(1)
    except Exception as e:
-      if args.verbose:
-         print('Verification failed:', str(e))
+      print('Verification failed:', str(e), file=sys.stderr)
       sys.exit(1)
 
 main()
