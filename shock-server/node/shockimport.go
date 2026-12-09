@@ -69,7 +69,9 @@ var errRedirectRefused = errors.New("redirect refused")
 // and returns the md5 of the data file.
 //
 // The export archive is a zip of the node directory: <uuid>.data, the
-// metadata sidecar <uuid>.bson and idx/<name>. Only <uuid>.data and
+// metadata sidecar <uuid>.bson (sent only if the AuthKey is an admin's or
+// the node owner's; read rights on the node suffice for the rest) and
+// idx/<name>. Only <uuid>.data and
 // idx/<name> with name matching exportIdxName are extracted; the sidecar and
 // any other entry (older servers send more) are skipped, the local sidecar is
 // never written. The whole archive is refused if any entry name is absolute,

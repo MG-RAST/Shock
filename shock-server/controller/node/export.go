@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
-	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
@@ -26,30 +25,13 @@ var errExportSkip = errors.New("not exported")
 // exportNode answers GET /node/{id}?export, the server-to-server exchange
 // path: the node's own directory as a zip with the entries <id>.data,
 // <id>.bson (if present) and idx/<name> for the regular files directly in
-// idx/. Admin only. u is the authenticated user ("public" for anonymous).
-func exportNode(w http.ResponseWriter, r *http.Request, u *user.User, id string) {
-	if u.Uuid == "public" {
-		responder.RespondWithError(w, r, http.StatusUnauthorized, e.NoAuth)
-		return
-	}
-	if !u.Admin {
-		logger.Error("err@node_Read: (export) id=" + id + ": " + e.UnAuth)
-		responder.RespondWithError(w, r, http.StatusForbidden, e.UnAuth)
-		return
-	}
-
-	n, err := node.Load(id)
-	if err != nil {
-		if db.IsNotFound(err) {
-			logger.Error("err@node_Read: (export) (node.Load) id=" + id + ": " + e.NodeNotFound)
-			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
-			return
-		}
-		err_msg := "err@node_Read: (export) (node.Load) id=" + id + ": " + err.Error()
-		logger.Error(err_msg)
-		responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
-		return
-	}
+// idx/. The caller (Read) has loaded n and checked that u may read it, as for
+// ?download. The sidecar <id>.bson holds the ACLs and the revision history,
+// which a reader does not see in the node JSON: it is exported only to an
+// admin and to the owner of the node, never to the anonymous user "public".
+func exportNode(w http.ResponseWriter, r *http.Request, u *user.User, n *node.Node) {
+	id := n.Id
+	sidecar := u.Admin || (u.Uuid != "public" && u.Uuid == n.Acl.Owner)
 
 	bad := ""
 	if n.File.Virtual {
@@ -96,24 +78,28 @@ func exportNode(w http.ResponseWriter, r *http.Request, u *user.User, id string)
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.zip", id))
 	logf := func(msg string) { logger.Error("err@node_Read: (export) id=" + id + ": " + msg) }
-	if err = writeExportZip(w, id, data, nodeDir, roots, logf); err != nil {
+	if err = writeExportZip(w, id, data, nodeDir, roots, sidecar, logf); err != nil {
 		// the zip is left without its directory: the consumer sees a broken archive
 		logf(err.Error())
 	}
 }
 
 // writeExportZip streams the export zip of node id to w: the opened data
-// file, then <id>.bson and the files directly in idx/ of nodeDir as far as
-// openExportFile(roots) allows them; skipped files are reported through logf.
+// file, then <id>.bson (only with sidecar) and the files directly in idx/ of
+// nodeDir as far as openExportFile(roots) allows them; skipped files are
+// reported through logf.
 // The zip is closed only if every entry was written completely; after an
 // error w holds a truncated archive.
-func writeExportZip(w io.Writer, id string, data *os.File, nodeDir string, roots []string, logf func(string)) error {
+func writeExportZip(w io.Writer, id string, data *os.File, nodeDir string, roots []string, sidecar bool, logf func(string)) error {
 	zw := zip.NewWriter(w)
 	if err := addExportEntry(zw, id+".data", data); err != nil {
 		return err
 	}
 
-	names := []string{id + ".bson"}
+	var names []string
+	if sidecar {
+		names = append(names, id+".bson")
+	}
 	idxDir := filepath.Join(nodeDir, "idx")
 	if fi, err := os.Lstat(idxDir); err == nil && fi.IsDir() {
 		entries, err := os.ReadDir(idxDir)
