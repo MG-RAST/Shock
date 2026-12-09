@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -64,6 +65,10 @@ func (cr *NodeController) Delete(w http.ResponseWriter, r *http.Request) {
 	} else if err.Error() == e.NodeReferenced {
 		logger.Error("err@node_Delete: (node.Delete) id=" + id + ": " + err.Error())
 		responder.RespondWithError(w, r, http.StatusConflict, e.NodeReferenced)
+	} else if errors.Is(err, node.ErrDataFileMissing) {
+		err_msg := "err@node_Delete: (node.Delete) " + err.Error()
+		logger.Error(err_msg)
+		responder.RespondWithError(w, r, http.StatusConflict, err_msg)
 	} else {
 		err_msg := "err@node_Delete: (node.Delete) " + err.Error()
 		logger.Error(err_msg)

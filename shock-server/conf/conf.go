@@ -3,13 +3,17 @@ package conf
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"io/ioutil"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v2"
 )
@@ -95,7 +99,7 @@ type idxOpts struct {
 	sparse   bool
 }
 
-//const VERSION string = "[% VERSION %]"
+// const VERSION string = "[% VERSION %]"
 var VERSION string
 
 var VERSIONS = map[string]int{
@@ -199,6 +203,7 @@ var (
 	// change behavior of system from cache to backend store
 	//IS_CACHE   bool   //
 	PATH_CACHE        string //   path to cache directory, default is PATH_DATA
+	HOST_MODE         string // [Cache] host_mode: HostModeMaster (default) or HostModeCache, see checkHostMode
 	MIN_REPLICA_COUNT int    // minimum number of Locations required before enabling delete of local file in DATA_PATH
 	NODE_MIGRATION    bool   // if true shock server will attempt to migrate data to remote Locations (see locations.yaml)
 	NODE_DATA_REMOVAL bool   // if true shock server will attempt to remove local if at least MIN_REPLICA_COUNT copies exist
@@ -211,6 +216,10 @@ var (
 	AUTO_UPLOAD      bool   // enable automatic upload to remote location
 	DEFAULT_LOCATION string // location ID for auto-upload target
 	UPLOAD_WORKERS   int    // number of concurrent upload workers
+
+	// Cache eviction for space
+	CACHE_HIGH_WATERMARK int // usage (percent) of the cache filesystem at which copies are evicted for space
+	CACHE_LOW_WATERMARK  int // usage (percent) at which eviction for space stops
 
 	// internal config control
 	FAKE_VAR = false
@@ -384,8 +393,8 @@ func Print() {
 	fmt.Printf("##### Max Revisions #####\nmax_revisions:\t%d\n\n", MAX_REVISIONS)
 	fmt.Printf("##### Node migration #####\nnode_migration::\t%t\n\n", NODE_MIGRATION)
 	fmt.Printf("##### Node file deletion (after migration) #####\nnode_data_removal::\t%t\n\n", NODE_DATA_REMOVAL)
-	if CACHE_TTL != "" {
-		fmt.Printf("##### Cache TTL #####\ncache_ttl:\t%s\n\n", CACHE_TTL)
+	if PATH_CACHE != "" {
+		fmt.Printf("##### Cache #####\nhost_mode:\t%s\ncache_ttl:\t%s\ncache_high_watermark:\t%d%%\ncache_low_watermark:\t%d%%\n\n", HOST_MODE, CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK)
 	}
 	if AUTO_UPLOAD {
 		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, DEFAULT_LOCATION, UPLOAD_WORKERS)
@@ -480,12 +489,15 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddString(&PATH_SITE, "/usr/local/shock/site", "Paths", "site", "", "")
 	c_store.AddString(&PATH_DATA, "/usr/local/shock/data", "Paths", "data", "", "")
 	c_store.AddString(&PATH_LOGS, "/var/log/shock", "Paths", "logs", "", "")
-	c_store.AddString(&PATH_LOCAL, "/var/tmp", "Paths", "local_paths", "", "")
+	c_store.AddString(&PATH_LOCAL, "", "Paths", "local_paths", "", "comma separated directories that path uploads may import from; empty disables path uploads")
 	c_store.AddString(&PATH_PIDFILE, "", "Paths", "pidfile", "", "")
 
 	// cache
 	c_store.AddString(&PATH_CACHE, "", "Cache", "cache_path", "", "cache directory path, default is nil, if this is set the system will function as a cache")
-	c_store.AddString(&CACHE_TTL, "", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D")
+	c_store.AddString(&HOST_MODE, HostModeMaster, "Cache", "host_mode", "", "master (default): data files fetched from a Shock location become regular files in the data directory; cache: they go to cache_path, with symlinks in the data directory (needs cache_path)")
+	c_store.AddString(&CACHE_TTL, "24H", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D, 30M or a number of hours")
+	c_store.AddInt(&CACHE_HIGH_WATERMARK, 95, "Cache", "cache_high_watermark", "", "usage (percent) of the cache filesystem at which cached copies are evicted for space, least recently used first")
+	c_store.AddInt(&CACHE_LOW_WATERMARK, 90, "Cache", "cache_low_watermark", "", "usage (percent) of the cache filesystem at which eviction for space stops")
 	c_store.AddBool(&UPLOAD_FTP, false, "Uploads", "ftp", "", "allow upload_url with ftp:// sources (anonymous, binary mode)")
 	c_store.AddBool(&UPLOAD_URL, false, "Uploads", "url", "", "allow the server to fetch remote URLs (upload_url)")
 	c_store.AddBool(&DOWNLOAD_POST, false, "Uploads", "download_post", "", "allow download_post (server sends node files to a remote URL)")
@@ -520,6 +532,13 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 		return
 	}
 	c_store.Parse()
+	// whether host_mode was given, in the config file or on the command line
+	hostModeGiven = c != nil && c.Has("Cache", "host_mode")
+	c_store.Fs.Visit(func(f *flag.Flag) {
+		if f.Name == "host_mode" {
+			hostModeGiven = true
+		}
+	})
 	return
 }
 
@@ -571,7 +590,146 @@ func ParseConfiguration() (err error) {
 	PATH_PIDFILE = CleanPath(PATH_PIDFILE)
 	PATH_CACHE = CleanPath(PATH_CACHE)
 
+	if PATH_CACHE != "" {
+		if err = checkCacheSettings(); err != nil {
+			return
+		}
+	}
+
+	if err = checkHostMode(); err != nil {
+		return
+	}
+
+	if err = checkLocalPaths(); err != nil {
+		return
+	}
+
 	return
+}
+
+// checkLocalPaths refuses a local_paths entry that contains or lies inside
+// the data path or the cache path: a path upload could import Shock's own
+// files (other nodes' data), and move_file or keep_file would hand them to
+// the importing user. Entries and paths are compared as configured and with
+// symlinks resolved. Relative entries are ignored, as for path uploads.
+func checkLocalPaths() error {
+	for _, l := range strings.Split(PATH_LOCAL, ",") {
+		l = strings.TrimSpace(l)
+		if !filepath.IsAbs(l) {
+			continue
+		}
+		for _, p := range []struct{ name, path string }{{"data", PATH_DATA}, {"cache_path", PATH_CACHE}} {
+			if p.path == "" {
+				continue
+			}
+			if pathsOverlap(l, p.path) {
+				return fmt.Errorf("invalid [Paths] local_paths entry %q: it contains or lies inside the %s directory %q; path uploads must not reach Shock's own files", l, p.name, p.path)
+			}
+		}
+	}
+	return nil
+}
+
+// pathsOverlap reports whether a and b (absolute) are equal or one lies below
+// the other, compared cleaned and, where they exist, with symlinks resolved.
+func pathsOverlap(a, b string) bool {
+	below := func(x, y string) bool {
+		return x == y || y == string(filepath.Separator) || strings.HasPrefix(x, y+string(filepath.Separator))
+	}
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if below(a, b) || below(b, a) {
+		return true
+	}
+	ra, aerr := filepath.EvalSymlinks(a)
+	rb, berr := filepath.EvalSymlinks(b)
+	if aerr != nil {
+		ra = a
+	}
+	if berr != nil {
+		rb = b
+	}
+	return below(ra, rb) || below(rb, ra)
+}
+
+// Values of [Cache] host_mode.
+const (
+	HostModeMaster = "master"
+	HostModeCache  = "cache"
+)
+
+// hostModeGiven reports whether [Cache] host_mode was set in the config file
+// or on the command line; set by GetConfiguration.
+var hostModeGiven bool
+
+// HostModeNotice returns the line to log at startup if a cache_path is set
+// but host_mode is not given (it defaults to master), "" otherwise.
+func HostModeNotice() string {
+	if PATH_CACHE == "" || hostModeGiven {
+		return ""
+	}
+	return "[Cache] host_mode is not set: data files fetched from Shock locations are stored as regular files in the data directory (host_mode=master) and are not evicted; set host_mode=cache to keep them in cache_path"
+}
+
+// checkHostMode validates [Cache] host_mode: HostModeMaster or HostModeCache,
+// the latter only with a cache_path.
+func checkHostMode() error {
+	switch HOST_MODE {
+	case HostModeMaster:
+		return nil
+	case HostModeCache:
+		if PATH_CACHE == "" {
+			return fmt.Errorf("invalid [Cache] host_mode %q: needs [Cache] cache_path", HOST_MODE)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid [Cache] host_mode %q: use %q or %q", HOST_MODE, HostModeMaster, HostModeCache)
+}
+
+// checkCacheSettings validates the [Cache] settings used with a cache_path:
+// cache_ttl must parse to a positive duration (the reaper, and with it the
+// eviction for space, would not run otherwise) and the watermarks must
+// satisfy 1 <= cache_low_watermark < cache_high_watermark <= 100.
+func checkCacheSettings() error {
+	if ParseTTL(CACHE_TTL) <= 0 {
+		return fmt.Errorf("invalid [Cache] cache_ttl %q: expected a positive duration such as 24H, 7D, 30M or a number of hours", CACHE_TTL)
+	}
+	if CACHE_LOW_WATERMARK < 1 || CACHE_LOW_WATERMARK >= CACHE_HIGH_WATERMARK || CACHE_HIGH_WATERMARK > 100 {
+		return fmt.Errorf("invalid [Cache] watermarks: need 1 <= cache_low_watermark (%d) < cache_high_watermark (%d) <= 100", CACHE_LOW_WATERMARK, CACHE_HIGH_WATERMARK)
+	}
+	return nil
+}
+
+// TTLRegex matches a cache TTL: a number with unit M, H or D, or a plain
+// number of hours (the format of cache_ttl in older configurations).
+var TTLRegex = regexp.MustCompile(`^(\d+)(M|H|D)?$`)
+
+// ParseTTL parses a TTL string like "24H", "7D", "30M" into a time.Duration;
+// a plain number ("1") means hours. It returns 0 for anything else, also for
+// a value too large for a time.Duration (about 292 years).
+func ParseTTL(ttlStr string) time.Duration {
+	matches := TTLRegex.FindStringSubmatch(ttlStr)
+	if matches == nil {
+		return 0
+	}
+	value, err := strconv.ParseInt(matches[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	var unit time.Duration
+	switch matches[2] {
+	case "M":
+		unit = time.Minute
+	case "H", "":
+		unit = time.Hour
+	case "D":
+		unit = 24 * time.Hour
+	default:
+		return 0
+	}
+	if value > int64(math.MaxInt64/unit) {
+		return 0
+	}
+	return time.Duration(value) * unit
 }
 
 // IsDelegate reports whether username is listed in [Admin] delegates.

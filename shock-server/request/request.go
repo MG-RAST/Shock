@@ -64,19 +64,31 @@ func Authenticate(req *http.Request) (u *user.User, err error) {
 	return
 }
 
-// AuthError _
+// AuthRetryAfter is the Retry-After value (seconds) sent with a 503 when
+// the credential could not be checked.
+const AuthRetryAfter = "30"
+
+// AuthError answers a failed authentication: 503 with Retry-After when the
+// credential could not be checked, 401 for rejected credentials, 400 for a
+// header no auth method recognises. With [Other] debug_auth the body
+// carries the detailed error; the status is the same.
 func AuthError(err error, w http.ResponseWriter, r *http.Request) error {
-
-	if conf.DEBUG_AUTH {
-		return responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
-	}
-
-	if err.Error() == e.InvalidAuth {
-		return responder.RespondWithError(w, r, http.StatusBadRequest, "Invalid authorization header or content")
-	}
+	status, msg := 0, "Invalid authorization header or content"
+	switch {
+	case errors.Is(err, auth.ErrUnavailable):
+		w.Header().Set("Retry-After", AuthRetryAfter)
+		status, msg = http.StatusServiceUnavailable, e.AuthUnavailable
 	// well-formed header with unknown username or wrong password
-	if err.Error() == e.InvalidCredentials {
-		return responder.RespondWithError(w, r, http.StatusUnauthorized, "Invalid authorization header or content")
+	case errors.Is(err, auth.ErrInvalidCredentials) || err.Error() == e.InvalidCredentials:
+		status = http.StatusUnauthorized
+	case err.Error() == e.InvalidAuth || conf.DEBUG_AUTH:
+		status = http.StatusBadRequest
+	}
+	if status != 0 {
+		if conf.DEBUG_AUTH {
+			msg = err.Error()
+		}
+		return responder.RespondWithError(w, r, status, msg)
 	}
 	err_msg := "Error at Auth: " + err.Error()
 	logger.Error(err_msg)

@@ -2,6 +2,7 @@
 package preauth
 
 import (
+	"errors"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
@@ -13,6 +14,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/preauth"
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
+	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/go-chi/chi/v5"
 	"io"
 	"net/http"
@@ -35,10 +37,19 @@ func PreAuthRequest(w http.ResponseWriter, r *http.Request) {
 		logger.Error(err_msg)
 		responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 	} else {
+		if p.Expired() {
+			// an expired preauth can never be used again: remove it like a consumed one
+			if err := preauth.Delete(id); err != nil {
+				logger.Error("err:@preAuth delete expired " + id + ": " + err.Error())
+			}
+			logger.Error("err:@preAuth: " + id + " expired: " + preAuthNotFound)
+			responder.RespondWithError(w, r, http.StatusNotFound, preAuthNotFound)
+			return
+		}
 		switch p.Type {
 		case "download":
 			// the preauth is consumed by streamDownload once streaming starts
-			streamDownload(w, r, id, p.Nodes, p.Options)
+			streamDownload(w, r, id, p.Creator, p.Nodes, p.Options)
 		default:
 			responder.RespondWithError(w, r, http.StatusNotFound, "Preauthorization type not supported: "+p.Type)
 		}
@@ -52,6 +63,63 @@ func fetchError(w http.ResponseWriter, r *http.Request, status int, msg string) 
 	err_msg := "err:@preAuth: " + msg
 	logger.Error(err_msg)
 	responder.RespondWithError(w, r, status, err_msg)
+}
+
+// fetchUnauthorized refuses a download with a generic message; the detail
+// (creator, node) is only logged. The preauth is not consumed.
+func fetchUnauthorized(w http.ResponseWriter, r *http.Request, detail string) {
+	logger.Error("err:@preAuth: " + detail + ": " + e.UnAuth)
+	responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+}
+
+// loadCreator returns the user a preauth was created by, or nil for a record
+// written before creators were stored. On failure it responds and returns
+// ok=false; the preauth is not consumed.
+func loadCreator(w http.ResponseWriter, r *http.Request, creator string) (u *user.User, ok bool) {
+	switch creator {
+	case "":
+		return nil, true
+	case "public":
+		return &user.User{Uuid: "public"}, true
+	}
+	u, err := user.FindByUuid(creator)
+	if err != nil {
+		if db.IsNotFound(err) {
+			fetchUnauthorized(w, r, "creator "+creator)
+		} else {
+			fetchError(w, r, http.StatusInternalServerError, "(user.FindByUuid) creator "+creator+": "+err.Error())
+		}
+		return nil, false
+	}
+	return u, true
+}
+
+// creatorCanRead reports, after responding if not, whether the creator of a
+// preauth may still read node n (and every source of a virtual node). A
+// record without creator (u == nil) is only served for non-virtual nodes.
+func creatorCanRead(w http.ResponseWriter, r *http.Request, u *user.User, n *node.Node) bool {
+	if u == nil {
+		if n.File.Virtual {
+			fetchUnauthorized(w, r, "node "+n.Id)
+			return false
+		}
+		return true
+	}
+	if !n.CanRead(u) {
+		fetchUnauthorized(w, r, "node "+n.Id)
+		return false
+	}
+	if n.File.Virtual {
+		if err := node.CheckSourcesReadable(u, n.File.VirtualParts); err != nil {
+			if errors.Is(err, node.ErrSourceUnauthorized) {
+				fetchUnauthorized(w, r, "node "+n.Id)
+			} else {
+				fetchError(w, r, http.StatusInternalServerError, "(node.CheckSourcesReadable) node "+n.Id+": "+err.Error())
+			}
+			return false
+		}
+	}
+	return true
 }
 
 // claimPreAuth deletes the preauth right before streaming. It returns false,
@@ -76,7 +144,7 @@ func claimPreAuth(w http.ResponseWriter, r *http.Request, pid string) bool {
 // handle download and its options
 // Everything that can fail is checked before the preauth is claimed, so a
 // failed fetch leaves the preauth usable.
-func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []string, options map[string]string) {
+func streamDownload(w http.ResponseWriter, r *http.Request, pid string, creator string, nodes []string, options map[string]string) {
 	// get defaults
 	filename := pid
 	var filterFunc filter.FilterFunc = nil
@@ -110,6 +178,12 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []
 	}
 	var files []*file.FileInfo
 
+	// the preauth grants only what its creator can still read
+	cu, ok := loadCreator(w, r, creator)
+	if !ok {
+		return
+	}
+
 	// process nodes
 	for _, nid := range nodes {
 		// get node
@@ -120,6 +194,9 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, nodes []
 			} else {
 				fetchError(w, r, http.StatusInternalServerError, "(node.Load) node "+nid+": "+err.Error())
 			}
+			return
+		}
+		if !creatorCanRead(w, r, cu, n) {
 			return
 		}
 		if !n.HasFile() {

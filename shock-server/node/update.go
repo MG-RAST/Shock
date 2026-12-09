@@ -20,7 +20,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/util"
 )
 
-//Update has node Modification functions
+// Update has node Modification functions
 func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock bool) (err error) {
 	// Exclusive conditions
 	// 1.1. has files[upload] (regular upload)
@@ -198,24 +198,21 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 			err = errors.New("path upload requires action field equal to copy_file, move_file, or keep_file")
 			return
 		}
-		var localPath string
-		if localPath, err = checkLocalPath(params["path"], conf.PATH_LOCAL); err != nil {
-			return
-		}
-
-		err = node.SetFileFromPath(localPath, params["action"])
+		// SetFileFromPath checks the path against local_paths and opens it
+		err = node.SetFileFromPath(params["path"], params["action"])
 		if err != nil {
 			err = fmt.Errorf("(node.SetFileFromPath) %s", err.Error())
 			return
 		}
 
 	} else if isCopyUpload {
+		// the owner of the source data file stays locked until node is saved
 		var n *Node
-		n, err = Load(params["copy_data"])
-		if err != nil {
-			err = fmt.Errorf("(node.Load) %s", err.Error())
+		var unlockSrc func()
+		if n, unlockSrc, err = lockCopySource(node.Id, params["copy_data"]); err != nil {
 			return
 		}
+		defer unlockSrc()
 
 		if n.File.Virtual {
 			err = errors.New("copy_data parameter points to a virtual node, invalid operation.")
@@ -311,12 +308,13 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 				return
 			}
 
+			// the owner of the parent data file stays locked until node is saved
 			var n *Node
-			n, err = Load(params["parent_node"])
-			if err != nil {
-				err = fmt.Errorf("(node.Load) %s", err.Error())
+			var unlockSrc func()
+			if n, unlockSrc, err = lockCopySource(node.Id, params["parent_node"]); err != nil {
 				return
 			}
+			defer unlockSrc()
 
 			if n.File.Virtual {
 				err = errors.New("parent_node parameter points to a virtual node, invalid operation.")

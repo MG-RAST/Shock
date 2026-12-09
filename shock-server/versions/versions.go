@@ -277,7 +277,7 @@ func RunVersionUpdates() (err error) {
 				//fmt.Println("Processing node: " + n.Id)
 				if ftext[0] == 'y' {
 					// update file info from disk
-					if fileStat, ferr := os.Stat(n.FilePath()); ferr == nil {
+					if fileStat, ferr := n.StatLocalData(); ferr == nil {
 						n.File.CreatedOn = fileStat.ModTime()
 					} else {
 						n.File.CreatedOn = time.Now()

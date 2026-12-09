@@ -3,13 +3,13 @@ package node
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/google/uuid"
 )
@@ -75,11 +75,32 @@ func (node *Node) IndexFiles() []string {
 	return getIndexFiles(node.Id)
 }
 
+// FilePath returns the path of the data file of node. A file.path naming a
+// Shock data file (see dataOwner: copy and subset nodes, also nodes whose
+// file.path was written by an older server under another data root such as
+// /dpool/... or /boristore/...) gives the owner's data file under the current
+// data root, getPath(owner)/<owner>.data; any other file.path (keep_file) is
+// returned as stored. The node is not changed: the stored file.path stays as
+// it is, and the reference queries (dataReferenceQuery, usesDataOf) keep
+// matching it by its "/<owner>.data" suffix.
 func (node *Node) FilePath() string {
 	if node.File.Path != "" {
+		if owner, external := dataOwner(node); !external {
+			return getPath(owner) + "/" + owner + ".data"
+		}
 		return node.File.Path
 	}
 	return getPath(node.Id) + "/" + node.Id + ".data"
+}
+
+// OpenLocalData opens the data file of the node for reading without
+// downloading it: a keep_file import through local_paths (see
+// openLocalImport), any other file at FilePath.
+func (node *Node) OpenLocalData() (*os.File, error) {
+	if node.keptFile() {
+		return openLocalImport(node.File.Path, conf.PATH_LOCAL)
+	}
+	return os.Open(node.FilePath())
 }
 
 // misc
@@ -145,7 +166,8 @@ func getIndexFiles(id string) (files []string) {
 
 	files, err := filepath.Glob(indexpath + "/*")
 	if err != nil {
-		log.Fatal(err)
+		// only a malformed pattern (a data path containing glob syntax)
+		logger.Errorf("(getIndexFiles) %s: %s", indexpath, err.Error())
 	}
 
 	return
