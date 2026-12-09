@@ -290,10 +290,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 
 	// passing parameters to external program via ENV variables, see https://boto3.amazonaws.com/v1/documentation/api/latest/guide/configuration.html
 	// this is more secure than cmd-line
-	envAuth := fmt.Sprintf("AWS_ACCESS_KEY_ID = %s", location.AuthKey)
-	envSecret := fmt.Sprintf("AWS_SECRET_ACCESS_KEY = %s", location.SecretKey)
-	newEnv := append(os.Environ(), envAuth, envSecret)
-	cmd.Env = newEnv
+	cmd.Env = s3Env(location)
 
 	// run and capture the output
 	out, err := cmd.Output()
@@ -1028,4 +1025,13 @@ func (node *Node) UnSetInTransitLocked() {
 
 	delete(conf.TransitMap, node.Id)
 	return
+}
+
+// s3Env returns the environment for the boto3 scripts: the server's own
+// environment plus the credentials of location. An entry must be NAME=value
+// with nothing around the "=", or boto3 does not see it.
+func s3Env(location *conf.LocationConfig) []string {
+	return append(os.Environ(),
+		"AWS_ACCESS_KEY_ID="+location.AuthKey,
+		"AWS_SECRET_ACCESS_KEY="+location.SecretKey)
 }
