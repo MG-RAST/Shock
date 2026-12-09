@@ -100,6 +100,7 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 		var copy_data_node *node.Node
 		copy_data_node, err = node.Load(copy_data_id)
 		if err != nil {
+			respondSourceLoadError(w, r, id, "copy_data", copy_data_id, err)
 			return
 		}
 
@@ -115,6 +116,7 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 		var parentNode *node.Node
 		parentNode, err = node.Load(parentNode_id)
 		if err != nil {
+			respondSourceLoadError(w, r, id, "parent_node", parentNode_id, err)
 			return
 		}
 
@@ -141,11 +143,23 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		err_msg := "err@node_Update: (node.Update) id=" + id + ": " + err.Error()
 		logger.Error(err_msg)
-		responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+		responder.RespondWithError(w, r, copySourceErrorStatus(err, http.StatusBadRequest), err_msg)
 		return
 	}
 	responder.RespondWithData(w, r, n)
 	if conf.LOG_PERF {
 		logger.Perf("END PUT data: " + id)
 	}
+}
+
+// respondSourceLoadError answers a PUT whose copy_data or parent_node source
+// could not be loaded: 404 if it does not exist, 500 otherwise.
+func respondSourceLoadError(w http.ResponseWriter, r *http.Request, id string, param string, srcID string, err error) {
+	err_msg := "err@node_Update: (node.Load) id=" + id + ": " + param + " " + srcID + ": " + err.Error()
+	logger.Error(err_msg)
+	if db.IsNotFound(err) {
+		responder.RespondWithError(w, r, http.StatusNotFound, param+" node "+srcID+": "+e.NodeNotFound)
+		return
+	}
+	responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 }

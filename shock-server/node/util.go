@@ -98,6 +98,15 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	filename := strings.TrimSuffix(filepath, ext) // find filename
 	uuid := path.Base(filename)                   // implement basename cmd
 
+	// A pinned cache dir holds the data file of a copy node that took over
+	// this node's data (Node.Delete). The node may still exist if the hand-over
+	// could not be completed or undone; a download would put its data where the
+	// copy node's link points (handleDataFile refuses as well, this saves the
+	// transfer), so refuse here.
+	if cache.Pinned(uuid) {
+		return nil, fmt.Errorf("(FMOpen) data file of node %s is missing and its cache directory is pinned for a copy node, not downloading", uuid)
+	}
+
 	nodeInstance, err := Load(uuid)
 	if err != nil {
 		return nil, fmt.Errorf("(FMOpen) loading node %s: %w", uuid, err)
@@ -179,8 +188,9 @@ LocationLoop:
 		}
 
 		if md5sum != nodeMd5 {
-			logger.Errorf("(FMOpen) md5sum=%s AND nodeMd5= %s", md5sum, nodeMd5)
-			logger.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
+			// err is nil here: the download itself succeeded
+			logger.Errorf("(FMOpen) %s download of %s from %s: md5sum=%s AND nodeMd5= %s", locationConfig.Type, uuid, location.ID, md5sum, nodeMd5)
+			discardDownload(uuid)
 			continue LocationLoop
 		}
 
@@ -188,9 +198,9 @@ LocationLoop:
 		duration := time.Now().Sub(begin)
 		logger.Infof("(FMOpen) %s downloaded, UUID: %s, duration: %d, size:%d", locationConfig.Type, uuid, int(duration.Seconds()), int(nodeInstance.File.Size))
 
-		// Update cache access time for newly downloaded file
+		// register the new copy with the cache reaper
 		if conf.PATH_CACHE != "" {
-			cache.Touch(uuid)
+			cache.Add(uuid, nodeInstance.File.Size)
 		}
 
 		// exit the loop
@@ -245,6 +255,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 		return
 	}
 	tmpfile.Close()
+	defer os.Remove(tmpfile.Name()) // gone already once moved into place
 
 	baseArgString := fmt.Sprintf("boto-s3-download.py --bucket=%s --region=%s --tmpfile=%s --s3endpoint=%s",
 		location.Bucket, location.Region, tmpfile.Name(), location.URL)
@@ -936,6 +947,27 @@ func handleIdxZipFile(fp *os.File, uuid string, funcName string) (err error) {
 	return nil
 }
 
+// discardDownload removes a downloaded data file of uuid that failed the md5
+// check, so that it is not served later: the data file link (only if it is a
+// symlink into the node's cache dir) and the file in the cache dir.
+func discardDownload(uuid string) {
+	if conf.PATH_CACHE == "" || len(uuid) < 6 || cache.Pinned(uuid) {
+		return
+	}
+	itemfile := path.Join(uuid2Path(uuid), uuid+".data")
+	if cache.LinksInto(itemfile, uuid) {
+		if err := os.Remove(itemfile); err != nil {
+			logger.Errorf("(FMOpen) cannot remove link %s to a bad download: %s", itemfile, err.Error())
+		}
+	}
+	cachefile := path.Join(uuid2CachePath(uuid), uuid+".data")
+	if fi, err := os.Lstat(cachefile); err == nil && fi.Mode().IsRegular() {
+		if err = os.Remove(cachefile); err != nil {
+			logger.Errorf("(FMOpen) cannot remove bad download %s: %s", cachefile, err.Error())
+		}
+	}
+}
+
 // handleDataFile handle <uuid>.data files
 // accept a file handle for the data file,
 // unpack it into the right cache location for uuid
@@ -951,6 +983,12 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 
 	itempath := uuid2Path(uuid)
 	itemfile := path.Join(itempath, uuid+".data")
+
+	// a pinned cache dir holds the data file of a copy node (see
+	// Node.Delete); a download must not replace it
+	if cache.Pinned(uuid) {
+		return fmt.Errorf("(%s) cache directory %s is pinned for a copy node, not replacing %s", funcName, cacheitempath, cacheitemfile)
+	}
 
 	in, err := os.Open(filename)
 	if err != nil {

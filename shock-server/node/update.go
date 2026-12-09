@@ -210,12 +210,13 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		}
 
 	} else if isCopyUpload {
+		// the owner of the source data file stays locked until node is saved
 		var n *Node
-		n, err = Load(params["copy_data"])
-		if err != nil {
-			err = fmt.Errorf("(node.Load) %s", err.Error())
+		var unlockSrc func()
+		if n, unlockSrc, err = lockCopySource(node.Id, params["copy_data"]); err != nil {
 			return
 		}
+		defer unlockSrc()
 
 		if n.File.Virtual {
 			err = errors.New("copy_data parameter points to a virtual node, invalid operation.")
@@ -311,12 +312,13 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 				return
 			}
 
+			// the owner of the parent data file stays locked until node is saved
 			var n *Node
-			n, err = Load(params["parent_node"])
-			if err != nil {
-				err = fmt.Errorf("(node.Load) %s", err.Error())
+			var unlockSrc func()
+			if n, unlockSrc, err = lockCopySource(node.Id, params["parent_node"]); err != nil {
 				return
 			}
+			defer unlockSrc()
 
 			if n.File.Virtual {
 				err = errors.New("parent_node parameter points to a virtual node, invalid operation.")

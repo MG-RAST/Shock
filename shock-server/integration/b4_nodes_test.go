@@ -711,8 +711,8 @@ func TestNodesB4CopyData(t *testing.T) {
 	t.Run("unknown_source", func(t *testing.T) {
 		for _, bad := range []string{"bogus", "00000000-0000-0000-0000-000000000000"} {
 			rep := nodesB4Create(t, [][2]string{{"copy_data", bad}}, nil)
-			assert.Equal(t, http.StatusBadRequest, rep.HTTP)
-			assert.Equal(t, []string{"err@node_Create: (node.CreateNodeUpload) not found"}, rep.Errors)
+			assert.Equal(t, http.StatusNotFound, rep.HTTP)
+			assert.Equal(t, []string{"err@node_Create: (node.CreateNodeUpload) source node not found: " + bad}, rep.Errors)
 		}
 	})
 

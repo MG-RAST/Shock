@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io/ioutil"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v2"
 )
@@ -212,6 +215,10 @@ var (
 	DEFAULT_LOCATION string // location ID for auto-upload target
 	UPLOAD_WORKERS   int    // number of concurrent upload workers
 
+	// Cache eviction for space
+	CACHE_HIGH_WATERMARK int // usage (percent) of the cache filesystem at which copies are evicted for space
+	CACHE_LOW_WATERMARK  int // usage (percent) at which eviction for space stops
+
 	// internal config control
 	FAKE_VAR = false
 )
@@ -384,8 +391,8 @@ func Print() {
 	fmt.Printf("##### Max Revisions #####\nmax_revisions:\t%d\n\n", MAX_REVISIONS)
 	fmt.Printf("##### Node migration #####\nnode_migration::\t%t\n\n", NODE_MIGRATION)
 	fmt.Printf("##### Node file deletion (after migration) #####\nnode_data_removal::\t%t\n\n", NODE_DATA_REMOVAL)
-	if CACHE_TTL != "" {
-		fmt.Printf("##### Cache TTL #####\ncache_ttl:\t%s\n\n", CACHE_TTL)
+	if PATH_CACHE != "" {
+		fmt.Printf("##### Cache #####\ncache_ttl:\t%s\ncache_high_watermark:\t%d%%\ncache_low_watermark:\t%d%%\n\n", CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK)
 	}
 	if AUTO_UPLOAD {
 		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, DEFAULT_LOCATION, UPLOAD_WORKERS)
@@ -485,7 +492,9 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 
 	// cache
 	c_store.AddString(&PATH_CACHE, "", "Cache", "cache_path", "", "cache directory path, default is nil, if this is set the system will function as a cache")
-	c_store.AddString(&CACHE_TTL, "", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D")
+	c_store.AddString(&CACHE_TTL, "24H", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D, 30M or a number of hours")
+	c_store.AddInt(&CACHE_HIGH_WATERMARK, 95, "Cache", "cache_high_watermark", "", "usage (percent) of the cache filesystem at which cached copies are evicted for space, least recently used first")
+	c_store.AddInt(&CACHE_LOW_WATERMARK, 90, "Cache", "cache_low_watermark", "", "usage (percent) of the cache filesystem at which eviction for space stops")
 	c_store.AddBool(&UPLOAD_FTP, false, "Uploads", "ftp", "", "allow upload_url with ftp:// sources (anonymous, binary mode)")
 	c_store.AddBool(&UPLOAD_URL, false, "Uploads", "url", "", "allow the server to fetch remote URLs (upload_url)")
 	c_store.AddBool(&DOWNLOAD_POST, false, "Uploads", "download_post", "", "allow download_post (server sends node files to a remote URL)")
@@ -571,7 +580,60 @@ func ParseConfiguration() (err error) {
 	PATH_PIDFILE = CleanPath(PATH_PIDFILE)
 	PATH_CACHE = CleanPath(PATH_CACHE)
 
+	if PATH_CACHE != "" {
+		if err = checkCacheSettings(); err != nil {
+			return
+		}
+	}
+
 	return
+}
+
+// checkCacheSettings validates the [Cache] settings used with a cache_path:
+// cache_ttl must parse to a positive duration (the reaper, and with it the
+// eviction for space, would not run otherwise) and the watermarks must
+// satisfy 1 <= cache_low_watermark < cache_high_watermark <= 100.
+func checkCacheSettings() error {
+	if ParseTTL(CACHE_TTL) <= 0 {
+		return fmt.Errorf("invalid [Cache] cache_ttl %q: expected a positive duration such as 24H, 7D, 30M or a number of hours", CACHE_TTL)
+	}
+	if CACHE_LOW_WATERMARK < 1 || CACHE_LOW_WATERMARK >= CACHE_HIGH_WATERMARK || CACHE_HIGH_WATERMARK > 100 {
+		return fmt.Errorf("invalid [Cache] watermarks: need 1 <= cache_low_watermark (%d) < cache_high_watermark (%d) <= 100", CACHE_LOW_WATERMARK, CACHE_HIGH_WATERMARK)
+	}
+	return nil
+}
+
+// TTLRegex matches a cache TTL: a number with unit M, H or D, or a plain
+// number of hours (the format of cache_ttl in older configurations).
+var TTLRegex = regexp.MustCompile(`^(\d+)(M|H|D)?$`)
+
+// ParseTTL parses a TTL string like "24H", "7D", "30M" into a time.Duration;
+// a plain number ("1") means hours. It returns 0 for anything else, also for
+// a value too large for a time.Duration (about 292 years).
+func ParseTTL(ttlStr string) time.Duration {
+	matches := TTLRegex.FindStringSubmatch(ttlStr)
+	if matches == nil {
+		return 0
+	}
+	value, err := strconv.ParseInt(matches[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	var unit time.Duration
+	switch matches[2] {
+	case "M":
+		unit = time.Minute
+	case "H", "":
+		unit = time.Hour
+	case "D":
+		unit = 24 * time.Hour
+	default:
+		return 0
+	}
+	if value > int64(math.MaxInt64/unit) {
+		return 0
+	}
+	return time.Duration(value) * unit
 }
 
 // IsDelegate reports whether username is listed in [Admin] delegates.

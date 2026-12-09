@@ -75,7 +75,7 @@ curl -X GET "localhost:7445/node/96576d58-6e2d-4bf5-8edf-8224cf29291c?download"
 
 #### Cache maintenance
 
-Cached items (and their index files) are kept in the cache hierarchy for the duration specified by `cache_ttl` (default: 24 hours). The CacheReaper periodically scans the cache directory and removes files that have exceeded their TTL.
+Cached items (and their index files) are kept in the cache hierarchy for the duration specified by `cache_ttl` (default: 24 hours). The CacheReaper runs every `min(cache_ttl/4, expire_wait minutes)` (at least once a minute) and removes cached copies not used within their TTL. It also evicts copies early when the cache filesystem is too full (see [Disk usage watermarks](#disk-usage-watermarks)).
 
 ### Cache TTL
 
@@ -94,6 +94,32 @@ Set `cache_ttl` in the `[Cache]` section of the configuration file:
 cache_path = /usr/local/shock/cache
 cache_ttl = 24H
 ```
+
+With `cache_path` set, an empty or malformed `cache_ttl` stops the server at startup.
+
+Only the data symlink and the cache file are removed; `idx/` and the `.bson` stay. A copy is evicted only if the node exists, has an md5 and a stored Persistent location of type `S3` or `Azure` (a `Shock` location never counts, in any spelling; reading a node still downloads from it), no other node references its data file, and the node is not locked, in transit or pinned. Orphan cache directories are never deleted by the reaper.
+
+### Disk usage watermarks
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `cache_high_watermark` | 95 | Usage (percent, as `df` computes it) of the filesystem holding `cache_path` at which eviction for space starts |
+| `cache_low_watermark` | 90 | Usage at which it stops |
+
+After the TTL pass, if usage is at or above the high watermark, the reaper evicts cached copies least recently used first (by last access, or creation time if never read), trying each copy once per pass and measuring usage again after each eviction. It stops as soon as usage is below the low watermark, logs what it evicted and skipped, and warns if usage is still at or above the low watermark. All conditions of the TTL reaper apply except the TTL itself; copies used within the last hour are never evicted. The check needs Linux (`statfs`); on other systems it is off. With `cache_path` set the server refuses to start unless 1 <= low < high <= 100.
+
+```ini
+[Cache]
+cache_high_watermark = 95
+cache_low_watermark = 90
+```
+
+### Requests needing an evicted data file
+
+- `copy_data` / `parent_node` (POST and PUT): Shock locks the node owning the data file and downloads it again before the new node is saved. If that is not possible (no fetchable location, or the cache directory is pinned), or the node owning the data file stays locked by another request for about 5 seconds, the request fails with **503** and no node is created. A source that is deleted meanwhile gives **404**.
+- `DELETE` of a node whose data file copy nodes use: Shock does not download. If the data file is missing (e.g. evicted) the delete is refused with **409** naming the nodes that use it; read the node once (`GET /node/<id>?download`) and retry. If its cache directory is pinned for a copy node, reading cannot restore the file and the message says so; an administrator has to restore it.
+
+Upgrade note: deploy the binary before the configuration that sets the watermark keys.
 
 ### Auto-Upload
 

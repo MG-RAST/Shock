@@ -83,10 +83,12 @@ func TestInitialize(t *testing.T) {
 	err = os.MkdirAll(cacheDir, 0755)
 	assert.NoError(t, err, "Creating cache directory should not error")
 
-	// Create a test data file
+	// Create a test data file, written two hours ago
 	dataFile := filepath.Join(cacheDir, "test_uuid.data")
 	err = os.WriteFile(dataFile, []byte("test data"), 0644)
 	assert.NoError(t, err, "Creating test data file should not error")
+	mtime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	assert.NoError(t, os.Chtimes(dataFile, mtime, mtime))
 
 	// Set PATH_CACHE to the temp directory
 	conf.PATH_CACHE = tempDir
@@ -99,6 +101,8 @@ func TestInitialize(t *testing.T) {
 	assert.Contains(t, cache.CacheMap, "test_uuid", "CacheMap should contain the test UUID")
 	assert.Equal(t, "test_uuid", cache.CacheMap["test_uuid"].UUID, "UUID in CacheMap should match")
 	assert.Equal(t, int64(9), cache.CacheMap["test_uuid"].Size, "Size in CacheMap should match")
+	// the access time starts at the modification time of the cached file
+	assert.True(t, mtime.Equal(cache.CacheMap["test_uuid"].Access), "Access should be the file mtime, got %s", cache.CacheMap["test_uuid"].Access)
 }
 
 // TestAdd tests the Add function
@@ -134,9 +138,11 @@ func TestRemove(t *testing.T) {
 	assert.NoError(t, err, "Creating temp directory should not error")
 	defer os.RemoveAll(tempDir)
 
-	// Set PATH_CACHE and PATH_DATA to the temp directory
-	conf.PATH_CACHE = tempDir
-	conf.PATH_DATA = tempDir
+	// Set PATH_CACHE and PATH_DATA to separate directories
+	originalPathData := conf.PATH_DATA
+	defer func() { conf.PATH_DATA = originalPathData }()
+	conf.PATH_CACHE = filepath.Join(tempDir, "cache")
+	conf.PATH_DATA = filepath.Join(tempDir, "data")
 
 	// Initialize the cache map
 	cache.CacheMap = make(map[string]*cache.Item)
@@ -229,7 +235,9 @@ func TestParseTTL(t *testing.T) {
 		{"zero days", "0D", 0},
 		{"empty string", "", 0},
 		{"lowercase unit", "24h", 0},
-		{"no unit", "24", 0},
+		{"plain number is hours", "24", 24 * time.Hour},
+		{"production cache_ttl=1", "1", time.Hour},
+		{"plain zero", "0", 0},
 		{"no value", "H", 0},
 		{"invalid string", "abc", 0},
 		{"whitespace", " 24H ", 0},
