@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node/file/index"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 )
@@ -16,12 +17,13 @@ type SubsetIndexParams struct {
 	ParentIndex string // parent_index: index the subset entries refer to
 	IndexName   string // index_name: name of the new index
 	IndicesPath string // path of the subset_indices file, removed by AsyncIndexer
-	Admin       bool   // an admin may replace an uploaded index
+	Admin       bool   // the user may replace an uploaded index (admin, node owner or delegate with write rights)
+	User        string // acting user, logged when an uploaded index is replaced
 }
 
 // ErrSubsetOverUploaded is wrapped by CheckSubsetIndex when index_name names an
-// uploaded index and the user is not an admin.
-var ErrSubsetOverUploaded = errors.New("is an uploaded index and cannot be replaced by a subset index.")
+// uploaded index and the user may not replace it.
+var ErrSubsetOverUploaded = errors.New("is an uploaded index and can only be replaced by an admin, the node owner or a delegate with write access to the node.")
 
 // CheckSubsetIndex checks the parameters of a custom subset index against n.
 func CheckSubsetIndex(n *Node, p *SubsetIndexParams) error {
@@ -182,8 +184,12 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 	if idxType == "subset" {
 		// drop the placeholder that carried the lock of the build
 		delete(n.Indexes, idxType)
+		old := n.Indexes[subsetName]
 		if err = n.InstallIndex(subsetName, subsetTmp, idxInfo); err != nil {
 			return
+		}
+		if old != nil && old.Uploaded {
+			logger.Infof("uploaded index replaced: node=%s index=%s user=%s old_sha256=%s", nid, subsetName, subset.User, old.Sha256)
 		}
 	} else {
 		n.SetIndexInfo(idxType, idxInfo)

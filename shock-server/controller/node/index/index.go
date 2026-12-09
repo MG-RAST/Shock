@@ -29,7 +29,7 @@ type getRes struct {
 
 type m map[string]string
 
-const errUploadedWriteOnce = "This index was uploaded and can only be replaced or deleted by an admin."
+const errUploadedWriteOnce = "This index was uploaded and can only be replaced or deleted by an admin, the node owner or a delegate with write access to the node."
 
 // GET, PUT, DELETE: /node/{nid}/index/{idxType}
 func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +84,8 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rights := n.Acl.Check(u.Uuid)
+	// an uploaded index may be replaced or deleted by an admin, the node owner or a delegate with write rights
+	mayChangeUploaded := u.Admin || (n.Acl.Owner == u.Uuid && u.Uuid != "public") || (rights["write"] && conf.IsDelegate(u.Username))
 
 	switch rmeth {
 	case "DELETE":
@@ -94,7 +96,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if v, has := n.Indexes[idxType]; has {
-			if v.Uploaded && !u.Admin {
+			if v.Uploaded && !mayChangeUploaded {
 				logger.Error("err@node_Index: (node.DeleteIndex) id=" + nid + ": " + errUploadedWriteOnce)
 				responder.RespondWithError(w, r, http.StatusUnauthorized, errUploadedWriteOnce)
 				return
@@ -104,6 +106,9 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 				return
+			}
+			if v.Uploaded {
+				logger.Infof("uploaded index deleted: node=%s index=%s user=%s (%s) old_sha256=%s", nid, idxType, u.Username, u.Uuid, v.Sha256)
 			}
 			responder.RespondOK(w, r)
 		} else {
@@ -173,7 +178,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 
 		// does it already exist
 		if v, has := n.Indexes[idxType]; has {
-			if v.Uploaded && !u.Admin {
+			if v.Uploaded && !mayChangeUploaded {
 				logger.Error("err@node_Index: (node.Indexes) id=" + nid + ": " + errUploadedWriteOnce)
 				responder.RespondWithError(w, r, http.StatusUnauthorized, errUploadedWriteOnce)
 				return
@@ -334,11 +339,15 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				Uploaded:    true,
 			}
 
+			old := n.Indexes[idxType]
 			if err = n.InstallIndex(idxType, tmpPath, idxInfo); err != nil {
 				err_msg := "err@node_Index (node.InstallIndex): id=" + nid + ": " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 				return
+			}
+			if old != nil && old.Uploaded {
+				logger.Infof("uploaded index replaced: node=%s index=%s user=%s (%s) old_sha256=%s", nid, idxType, u.Username, u.Uuid, old.Sha256)
 			}
 			responder.RespondWithData(w, r, idxInfo)
 			return
@@ -363,7 +372,8 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				ParentIndex: params["parent_index"],
 				IndexName:   params["index_name"],
 				IndicesPath: indices.Path,
-				Admin:       u.Admin,
+				Admin:       mayChangeUploaded,
+				User:        u.Username + " (" + u.Uuid + ")",
 			}
 			if err = node.CheckSubsetIndex(n, subset); err != nil {
 				indices.Remove()

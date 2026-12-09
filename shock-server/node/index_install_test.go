@@ -229,7 +229,7 @@ func TestCheckSubsetIndex(t *testing.T) {
 		{"line", "subset", false, "subset is a reserved index name"},
 		{"line", "column2", false, "column2 is a reserved index name"},
 		{"line", "../x", false, `invalid index name "../x", it must match ^[A-Za-z0-9_.-]{1,64}$ and must not be . or ..`},
-		{"line", "chunks", false, "chunks is an uploaded index and cannot be replaced by a subset index."},
+		{"line", "chunks", false, "chunks is an uploaded index and can only be replaced by an admin, the node owner or a delegate with write access to the node."},
 		{"line", "chunks", true, ""},
 		{"line", "built", false, ""},
 		{"chunks", "new.v1", false, ""},
