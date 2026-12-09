@@ -13,8 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// GET /node/{id}?export: the node directory as a zip for a peer server,
-// admin only. The tests that look at or change the node directory need the
+// GET /node/{id}?export: the node directory as a zip for a peer server, for
+// any user who may read the node; the sidecar <id>.bson only for an admin and
+// the owner. The tests that look at or change the node directory need the
 // server on the same filesystem (it.sh) and skip without SHOCK_CONFIG.
 
 // expGet requests the export of id and returns the response and its body.
@@ -123,21 +124,97 @@ func TestExpAdminGetsNodeZip(t *testing.T) {
 	assert.Equal(t, want, expEntries(t, body))
 }
 
-// Only admins export: the owner gets 403, anonymous 401, also for a node
-// that does not exist.
-func TestExpAdminOnly(t *testing.T) {
-	id := createNodeWithFile(t, user1Auth, "export.txt", []byte("owner data"))
-	cleanupNode(t, user1Auth, id)
+// expWant returns the entries an export of node id has to hold, read from
+// the server's disk: data file, the regular files in idx/ and, with sidecar,
+// <id>.bson.
+func expWant(t *testing.T, id string, content []byte, sidecar bool) map[string]string {
+	t.Helper()
+	dir := expNodeDir(t, id)
+	want := map[string]string{id + ".data": string(content)}
+	if sidecar {
+		b, err := os.ReadFile(filepath.Join(dir, id+".bson"))
+		if err != nil {
+			t.Fatalf("the node has no sidecar: %v", err)
+		}
+		want[id+".bson"] = string(b)
+	}
+	idx, err := os.ReadDir(filepath.Join(dir, "idx"))
+	assert.NoError(t, err)
+	for _, entry := range idx {
+		if entry.Type().IsRegular() {
+			b, err := os.ReadFile(filepath.Join(dir, "idx", entry.Name()))
+			assert.NoError(t, err)
+			want["idx/"+entry.Name()] = string(b)
+		}
+	}
+	assert.Contains(t, want, "idx/line.idx")
+	return want
+}
+
+// expAssertAsDownload checks that ?export of id is refused for auth exactly
+// as ?download is (HTTP status, envelope status and error), with status.
+func expAssertAsDownload(t *testing.T, id, auth string, status int) {
+	t.Helper()
+	resp := doRequest(t, "GET", "/node/"+id+"?download", auth, nil, "")
+	code := resp.StatusCode
+	down := parseStandardResponse(t, resp)
+	assert.Equal(t, status, code, "?download")
+	sr := expAssertError(t, id, auth, code)
+	assert.Equal(t, down.Error, sr.Error)
+	assert.Equal(t, down.Status, sr.Status)
+}
+
+// expAssertZip checks that auth gets the export of id with exactly the
+// entries of expWant.
+func expAssertZip(t *testing.T, id, auth string, content []byte, sidecar bool) {
+	t.Helper()
+	want := expWant(t, id, content, sidecar)
+	resp, body := expGet(t, id, auth)
+	if !assert.Equal(t, http.StatusOK, resp.StatusCode, string(body)) {
+		return
+	}
+	assert.Equal(t, "application/zip", resp.Header.Get("Content-Type"))
+	got := expEntries(t, body)
+	assert.Equal(t, want, got)
+	_, has := got[id+".bson"]
+	assert.Equal(t, sidecar, has, "sidecar in the export")
+}
+
+// Whoever may read the node may export it, and is refused as for ?download
+// otherwise; the sidecar goes to the admin and the owner only.
+func TestExpReaders(t *testing.T) {
+	content := []byte("line one\nline two\nline three\n")
+	id := expIndexedNode(t, content)
 	const missing = "00000000-0000-4000-8000-000000000000"
 
-	sr := expAssertError(t, id, user1Auth, http.StatusForbidden)
-	assert.Equal(t, []string{"User Unauthorized"}, sr.Error)
-	expAssertError(t, id, user2Auth, http.StatusForbidden)
-	expAssertError(t, missing, user1Auth, http.StatusForbidden)
-	sr = expAssertError(t, id, "", http.StatusUnauthorized)
-	assert.Equal(t, []string{"No Authorization"}, sr.Error)
-	expAssertError(t, missing, "", http.StatusUnauthorized)
-	expAssertError(t, missing, adminAuth, http.StatusNotFound)
+	// private node: owner and admin
+	expAssertZip(t, id, user1Auth, content, true)
+	expAssertZip(t, id, adminAuth, content, true)
+	// no read rights; the test server allows anonymous read ([Anonymous] read=true)
+	expAssertAsDownload(t, id, user2Auth, http.StatusUnauthorized)
+	expAssertAsDownload(t, id, "", http.StatusUnauthorized)
+	// unknown node
+	for _, auth := range []string{adminAuth, user1Auth, ""} {
+		expAssertAsDownload(t, missing, auth, http.StatusNotFound)
+	}
+
+	// read ACL: export without the sidecar
+	rep := nodesB4Do(t, "PUT", "/node/"+id+"/acl/read?users="+user2UUID, user1Auth, nil, nil)
+	if !assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors) {
+		return
+	}
+	expAssertZip(t, id, user2Auth, content, false)
+	expAssertAsDownload(t, id, "", http.StatusUnauthorized)
+
+	// public read: anonymous export without the sidecar
+	rep = nodesB4Do(t, "PUT", "/node/"+id+"/acl/public_read", user1Auth, nil, nil)
+	if !assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors) {
+		return
+	}
+	expAssertZip(t, id, "", content, false)
+	expAssertZip(t, id, user2Auth, content, false)
+	expAssertZip(t, id, user1Auth, content, true)
+	expAssertZip(t, id, adminAuth, content, true)
 }
 
 func TestExpNodeWithoutFile(t *testing.T) {

@@ -57,12 +57,6 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// ?export: the node directory as a zip for a peer server, admin only
-	if r.URL.Query().Has("export") {
-		exportNode(w, r, u, id)
-		return
-	}
-
 	// Load node by id
 	n, err := node.Load(id)
 	if err != nil {
@@ -90,6 +84,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 
 	// Gather query params
 	query := r.URL.Query()
+
+	// ?export: the node directory as a zip for a peer server, for any reader
+	if query.Has("export") {
+		exportNode(w, r, u, n)
+		return
+	}
 
 	// a virtual node's data is read from its sources: serving it needs read rights on every source
 	if n.File.Virtual && (query.Has("download") || query.Has("download_raw") || query.Has("download_url") || query.Has("download_post") || query.Has("download_idx")) {

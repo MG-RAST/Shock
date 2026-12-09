@@ -84,8 +84,9 @@ func rtServe(t *testing.T, id string, archive func(w io.Writer) error) (*conf.Lo
 }
 
 // rtExporter is the archive of a peer running this server: what exportNode
-// streams for the node directory peerDir.
-func rtExporter(t *testing.T, id string, peerDir string) func(w io.Writer) error {
+// streams for the node directory peerDir, with the sidecar (the AuthKey is an
+// admin's or the owner's) or without it (the AuthKey of a reader).
+func rtExporter(t *testing.T, id string, peerDir string, sidecar bool) func(w io.Writer) error {
 	return func(w io.Writer) error {
 		roots := []string{peerDir}
 		data, err := openExportFile(filepath.Join(peerDir, id+".data"), roots)
@@ -93,7 +94,7 @@ func rtExporter(t *testing.T, id string, peerDir string) func(w io.Writer) error
 			return err
 		}
 		defer data.Close()
-		return writeExportZip(w, id, data, peerDir, roots, func(m string) { t.Errorf("peer skipped a file: %s", m) })
+		return writeExportZip(w, id, data, peerDir, roots, sidecar, func(m string) { t.Errorf("peer skipped a file: %s", m) })
 	}
 }
 
@@ -174,24 +175,34 @@ func rtAssertImported(t *testing.T, mode string, id string, dataDir string, cach
 
 // (a), (b): what writeExportZip streams is accepted by ShockImport; data and
 // index files arrive byte-identical, the peer's sidecar does not replace the
-// local one.
+// local one. The same holds for the export a reader-level AuthKey gets, which
+// comes without the sidecar.
 func TestExportImportRoundTrip(t *testing.T) {
 	for i, mode := range []string{conf.HostModeMaster, conf.HostModeCache} {
-		t.Run("host_mode="+mode, func(t *testing.T) {
-			id := fmt.Sprintf("0a1b2c3d-0000-4000-8000-0000000f000%d", i)
-			peerDir := rtPeerDir(t, id, rtData)
-			dataDir, cacheDir := rtLocal(t, mode, id)
-			loc, hits := rtServe(t, id, rtExporter(t, id, peerDir))
+		for j, sidecar := range []bool{true, false} {
+			t.Run(fmt.Sprintf("host_mode=%s/sidecar=%v", mode, sidecar), func(t *testing.T) {
+				id := fmt.Sprintf("0a1b2c3d-0000-4000-8000-0000000f00%d%d", j, i)
+				peerDir := rtPeerDir(t, id, rtData)
+				dataDir, cacheDir := rtLocal(t, mode, id)
+				export := rtExporter(t, id, peerDir, sidecar)
+				var sent bytes.Buffer
+				loc, hits := rtServe(t, id, func(w io.Writer) error { return export(io.MultiWriter(w, &sent)) })
 
-			err, sum := node.ShockImport(id, rtNode(id, rtData), loc)
-			if !assert.NoError(t, err) {
-				return
-			}
-			assert.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte(rtData))), sum)
-			assert.EqualValues(t, 1, hits.Load())
-			rtAssertImported(t, mode, id, dataDir, cacheDir)
-			assert.Equal(t, "PEER SIDECAR", rtRead(t, filepath.Join(peerDir, id+".bson")), "peer untouched")
-		})
+				err, sum := node.ShockImport(id, rtNode(id, rtData), loc)
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.Equal(t, fmt.Sprintf("%x", md5.Sum([]byte(rtData))), sum)
+				assert.EqualValues(t, 1, hits.Load())
+				rtAssertImported(t, mode, id, dataDir, cacheDir)
+				assert.Equal(t, "PEER SIDECAR", rtRead(t, filepath.Join(peerDir, id+".bson")), "peer untouched")
+
+				entries, _ := expTestEntries(t, sent.Bytes())
+				_, hasSidecar := entries[id+".bson"]
+				assert.Equal(t, sidecar, hasSidecar, "sidecar in the archive the peer sent")
+				assert.Len(t, entries, map[bool]int{true: 4, false: 3}[sidecar])
+			})
+		}
 	}
 }
 
@@ -204,7 +215,7 @@ func TestExportImportRoundTripMd5Mismatch(t *testing.T) {
 			other := "X" + rtData[1:]
 			peerDir := rtPeerDir(t, id, other)
 			dataDir, cacheDir := rtLocal(t, mode, id)
-			loc, hits := rtServe(t, id, rtExporter(t, id, peerDir))
+			loc, hits := rtServe(t, id, rtExporter(t, id, peerDir, true))
 
 			err, sum := node.ShockImport(id, rtNode(id, rtData), loc)
 			if assert.Error(t, err) {
