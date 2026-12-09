@@ -645,9 +645,9 @@ func TestPullFMOpenReopensAfterTransit(t *testing.T) {
 	assert.Zero(t, peer.hits.Load(), "no second download")
 }
 
-// Existing symlinks at the destinations are replaced, never written through:
-// a dangling data link to an outside path, an index file link and an idx dir
-// link to outside files.
+// Nothing is written through an existing symlink: a dangling data link to an
+// outside path is replaced; an index file link to an outside file and an idx
+// dir link are kept, those index files are not imported.
 func TestPullNeverWritesThroughSymlinks(t *testing.T) {
 	s := pullSetup(t, conf.HostModeMaster)
 	id := "a0b1c2d3-0000-4000-8000-00000000a00f"
@@ -663,8 +663,8 @@ func TestPullNeverWritesThroughSymlinks(t *testing.T) {
 	assert.EqualValues(t, 1, peer.hits.Load())
 	assert.True(t, pullIsRegular(dataPath(id)))
 	assert.NoFileExists(t, filepath.Join(outside, "dangling"))
-	assert.True(t, pullIsRegular(filepath.Join(uuid2Path(id), "idx", "record.idx")))
-	assert.Equal(t, "record index", readData(t, filepath.Join(uuid2Path(id), "idx", "record.idx")))
+	assert.True(t, pullIsSymlink(filepath.Join(uuid2Path(id), "idx", "record.idx")), "existing index file kept")
+	assert.Equal(t, "chunk index", readData(t, filepath.Join(uuid2Path(id), "idx", "chunkrecord.idx")))
 	assert.Equal(t, "victim", readData(t, victim))
 
 	// the idx dir itself a link (handleIdxZipFile makes those)
@@ -679,10 +679,8 @@ func TestPullNeverWritesThroughSymlinks(t *testing.T) {
 	err, _ := ShockImport(id2, n2, conf.LocationsMap["peer"])
 	mustOK(t, err)
 	assert.EqualValues(t, 1, peer2.hits.Load())
-	fi, err := os.Lstat(filepath.Join(uuid2Path(id2), "idx"))
-	mustOK(t, err)
-	assert.True(t, fi.IsDir(), "real idx dir")
-	assert.Equal(t, "record index", readData(t, filepath.Join(uuid2Path(id2), "idx", "record.idx")))
+	assert.True(t, pullIsSymlink(filepath.Join(uuid2Path(id2), "idx")), "idx link kept")
+	assert.Equal(t, pullContent, readData(t, dataPath(id2)))
 	assert.Nil(t, pullListing(t, outIdx), "nothing written through the link")
 }
 

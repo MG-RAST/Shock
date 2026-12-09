@@ -79,7 +79,7 @@ func exportNode(w http.ResponseWriter, r *http.Request, u *user.User, id string)
 	}
 
 	// open the data file before any header is written
-	data, err := openExportFile(filepath.Join(nodeDir, id+".data"), roots)
+	data, err := openExportDataFile(filepath.Join(nodeDir, id+".data"), roots)
 	if err != nil {
 		status, err_msg := http.StatusInternalServerError, "err@node_Read: (export) id="+id+": "+err.Error()
 		if os.IsNotExist(err) {
@@ -169,6 +169,19 @@ func addExportEntry(zw *zip.Writer, name string, f *os.File) error {
 // and cache dir). Anything else gives an error wrapping errExportSkip; a
 // missing file or dangling link gives an os.IsNotExist error.
 func openExportFile(p string, roots []string) (*os.File, error) {
+	return openExport(p, roots, false)
+}
+
+// openExportDataFile is openExportFile for the data file of a node; it also
+// accepts a symlink that resolves to a regular file
+// PATH_CACHE/aa/bb/cc/<uuid>/<uuid>.data of any node: in cache mode, after
+// Node.Delete handed a cached data file over, the new owner's data file links
+// into the deleted node's pinned cache dir.
+func openExportDataFile(p string, roots []string) (*os.File, error) {
+	return openExport(p, roots, true)
+}
+
+func openExport(p string, roots []string, cacheData bool) (*os.File, error) {
 	fi, err := os.Lstat(p)
 	if err != nil {
 		return nil, err
@@ -182,6 +195,9 @@ func openExportFile(p string, roots []string) (*os.File, error) {
 			if rr, rerr := filepath.EvalSymlinks(root); rerr == nil && strings.HasPrefix(p, rr+string(filepath.Separator)) {
 				inside = true
 			}
+		}
+		if !inside && cacheData && isCacheDataFile(p) {
+			inside = true
 		}
 		if !inside {
 			return nil, fmt.Errorf("%w: symlink to %s outside the node's directories", errExportSkip, p)
@@ -203,4 +219,26 @@ func openExportFile(p string, roots []string) (*os.File, error) {
 		return nil, fmt.Errorf("%w: file replaced while opening", errExportSkip)
 	}
 	return f, nil
+}
+
+// isCacheDataFile reports whether p (symlinks resolved) is
+// PATH_CACHE/aa/bb/cc/<uuid>/<uuid>.data for some <uuid>.
+func isCacheDataFile(p string) bool {
+	if conf.PATH_CACHE == "" {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(conf.PATH_CACHE)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) != 5 {
+		return false
+	}
+	u := parts[3]
+	return len(u) >= 6 && parts[0] == u[0:2] && parts[1] == u[2:4] && parts[2] == u[4:6] && parts[4] == u+".data"
 }

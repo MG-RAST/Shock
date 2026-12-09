@@ -59,3 +59,39 @@ func TestPullHostMode(t *testing.T) {
 		}
 	}
 }
+
+// With a cache_path but no host_mode (config file or command line) there is a
+// startup notice that fetched files stay in the data directory.
+func TestPullHostModeNotice(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	resetConfig(t)
+
+	load := func(content string, args ...string) string {
+		t.Helper()
+		os.Args = append([]string{"shock-server"}, args...)
+		path := filepath.Join(t.TempDir(), "shock-server.conf")
+		if err := os.WriteFile(path, []byte("[Log]\nlogoutput=console\n"+content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := conf.ReadINI(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conf.GetConfiguration(c)
+		assert.NoError(t, err)
+		assert.NoError(t, conf.ParseConfiguration())
+		return conf.HostModeNotice()
+	}
+
+	cachePath := "[Cache]\ncache_path=" + t.TempDir() + "\n"
+	notice := load(cachePath)
+	assert.Contains(t, notice, "data directory (host_mode=master)")
+	assert.Contains(t, notice, "not evicted")
+	assert.Equal(t, conf.HostModeMaster, conf.HOST_MODE, "default unchanged")
+	assert.Empty(t, load(""), "no cache_path")
+	assert.Empty(t, load(cachePath+"host_mode=master\n"))
+	assert.Empty(t, load(cachePath+"host_mode=cache\n"))
+	assert.Empty(t, load(cachePath, "-host_mode=master"), "given on the command line")
+	assert.NotEmpty(t, load(cachePath), "again without")
+}

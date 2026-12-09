@@ -10,6 +10,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -156,6 +157,124 @@ func TestWriteExportZipBrokenOnError(t *testing.T) {
 	assert.Greater(t, w.buf.Len(), 1<<19)
 	_, zerr := zip.NewReader(bytes.NewReader(w.buf.Bytes()), int64(w.buf.Len()))
 	assert.Error(t, zerr, "a truncated export must not read as a zip")
+}
+
+// expTestHookWriter calls hook before its first write and then keeps
+// writing.
+type expTestHookWriter struct {
+	buf  bytes.Buffer
+	hook func()
+}
+
+func (w *expTestHookWriter) Write(p []byte) (int, error) {
+	if w.hook != nil {
+		w.hook()
+		w.hook = nil
+	}
+	return w.buf.Write(p)
+}
+
+// A data file that changes size during the copy, while the client keeps
+// receiving, gives an error and an output that is not a valid zip.
+func TestWriteExportZipBrokenOnSizeChange(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(p string) error
+	}{
+		{"grows", func(p string) error {
+			f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = f.Write(bytes.Repeat([]byte("g"), 1000))
+			return err
+		}},
+		{"shrinks", func(p string) error { return os.Truncate(p, 1<<19) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			nodeDir := filepath.Join(t.TempDir(), expTestID)
+			data := expTestWrite(t, nodeDir, expTestID+".data", string(bytes.Repeat([]byte("d"), 1<<20)))
+			expTestWrite(t, nodeDir, expTestID+".bson", "the sidecar")
+			w := &expTestHookWriter{hook: func() { assert.NoError(t, c.change(data)) }}
+			err, _ := expTestZip(t, w, nodeDir, []string{nodeDir})
+			assert.ErrorContains(t, err, "changed during the export")
+			assert.Nil(t, w.hook, "changed during the copy")
+			_, zerr := zip.NewReader(bytes.NewReader(w.buf.Bytes()), int64(w.buf.Len()))
+			assert.Error(t, zerr, "an export with a changed file must not read as a zip")
+		})
+	}
+}
+
+// After Node.Delete handed a cached data file over (cache mode), the new
+// owner's data file links to <uuid>.data in the deleted node's cache dir: it
+// is exported. No other file in PATH_CACHE is, nor such a link for an index
+// file.
+func TestOpenExportDataFileHandOver(t *testing.T) {
+	prevCache := conf.PATH_CACHE
+	t.Cleanup(func() { conf.PATH_CACHE = prevCache })
+	conf.PATH_CACHE = t.TempDir()
+	deleted := "0a1b2c3d-0000-4000-8000-00000000e0de"
+	other := "0a1b2c3d-0000-4000-8000-00000000e0df"
+	deletedDir := filepath.Join(conf.PATH_CACHE, "0a", "1b", "2c", deleted)
+	handed := expTestWrite(t, deletedDir, deleted+".data", "handed over")
+	nodeDir := filepath.Join(t.TempDir(), expTestID)
+	roots := []string{nodeDir, filepath.Join(conf.PATH_CACHE, "0a", "1b", "2c", expTestID)}
+	assert.NoError(t, os.MkdirAll(nodeDir, 0o700))
+	link := func(target, name string) string {
+		p := filepath.Join(nodeDir, name)
+		assert.NoError(t, os.Symlink(target, p))
+		return p
+	}
+
+	dataLink := link(handed, expTestID+".data")
+	f, err := openExportDataFile(dataLink, roots)
+	if assert.NoError(t, err) {
+		b, _ := io.ReadAll(f)
+		f.Close()
+		assert.Equal(t, "handed over", string(b))
+	}
+	var buf bytes.Buffer
+	err, _ = expTestZipData(t, &buf, nodeDir, roots)
+	assert.NoError(t, err)
+	got, _ := expTestEntries(t, buf.Bytes())
+	assert.Equal(t, map[string]string{expTestID + ".data": "handed over"}, got)
+
+	// openExportFile (sidecar, index files) does not accept it
+	_, err = openExportFile(dataLink, roots)
+	assert.ErrorIs(t, err, errExportSkip)
+
+	outside := t.TempDir()
+	for _, c := range []struct{ name, target string }{
+		{"index file", expTestWrite(t, deletedDir, "idx/record.idx", "x")},
+		{"other name", expTestWrite(t, deletedDir, other+".data", "x")},
+		{"wrong prefix dirs", expTestWrite(t, filepath.Join(conf.PATH_CACHE, "ff", "1b", "2c", deleted), deleted+".data", "x")},
+		{"too deep", expTestWrite(t, filepath.Join(deletedDir, "0a", "1b", "2c", deleted), deleted+".data", "x")},
+		{"outside", expTestWrite(t, filepath.Join(outside, "0a", "1b", "2c", deleted), deleted+".data", "x")},
+	} {
+		_, err = openExportDataFile(link(c.target, c.name), roots)
+		assert.ErrorIs(t, err, errExportSkip, c.name)
+	}
+	assert.NoError(t, os.MkdirAll(filepath.Join(conf.PATH_CACHE, "0a", "1b", "2c", other, other+".data"), 0o700))
+	_, err = openExportDataFile(link(filepath.Join(conf.PATH_CACHE, "0a", "1b", "2c", other, other+".data"), "dir"), roots)
+	assert.ErrorIs(t, err, errExportSkip, "a directory")
+
+	conf.PATH_CACHE = ""
+	_, err = openExportDataFile(dataLink, roots[:1])
+	assert.ErrorIs(t, err, errExportSkip, "no cache_path")
+}
+
+// expTestZipData is expTestZip with the data file opened as exportNode does.
+func expTestZipData(t *testing.T, w io.Writer, nodeDir string, roots []string) (error, []string) {
+	t.Helper()
+	data, err := openExportDataFile(filepath.Join(nodeDir, expTestID+".data"), roots)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+	defer data.Close()
+	var logs []string
+	err = writeExportZip(w, expTestID, data, nodeDir, roots, func(m string) { logs = append(logs, m) })
+	return err, logs
 }
 
 func TestOpenExportFile(t *testing.T) {

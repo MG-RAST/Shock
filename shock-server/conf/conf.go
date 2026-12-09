@@ -3,6 +3,7 @@ package conf
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"io/ioutil"
 	"math"
@@ -531,6 +532,13 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 		return
 	}
 	c_store.Parse()
+	// whether host_mode was given, in the config file or on the command line
+	hostModeGiven = c != nil && c.Has("Cache", "host_mode")
+	c_store.Fs.Visit(func(f *flag.Flag) {
+		if f.Name == "host_mode" {
+			hostModeGiven = true
+		}
+	})
 	return
 }
 
@@ -648,6 +656,19 @@ const (
 	HostModeMaster = "master"
 	HostModeCache  = "cache"
 )
+
+// hostModeGiven reports whether [Cache] host_mode was set in the config file
+// or on the command line; set by GetConfiguration.
+var hostModeGiven bool
+
+// HostModeNotice returns the line to log at startup if a cache_path is set
+// but host_mode is not given (it defaults to master), "" otherwise.
+func HostModeNotice() string {
+	if PATH_CACHE == "" || hostModeGiven {
+		return ""
+	}
+	return "[Cache] host_mode is not set: data files fetched from Shock locations are stored as regular files in the data directory (host_mode=master) and are not evicted; set host_mode=cache to keep them in cache_path"
+}
 
 // checkHostMode validates [Cache] host_mode: HostModeMaster or HostModeCache,
 // the latter only with a cache_path.

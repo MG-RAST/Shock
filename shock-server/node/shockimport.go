@@ -32,6 +32,25 @@ var (
 	shockImportIdleTimeout   = 60 * time.Second // body: longest time without a byte
 )
 
+// Limits on what a peer can make ShockImport write; package variables so that
+// tests can shorten them. With idxCap = max(shockImportIdxMinTotal,
+// File.Size): the index files of the archive declare at most idxCap bytes in
+// all (each entry is read exactly as declared), the archive has at most
+// shockImportIdxMaxEntries index files, and the response body has at most
+// File.Size + idxCap + (File.Size+idxCap)/1024 + shockImportBodySlack bytes.
+// The 1/1024 covers deflate overhead on incompressible data (older peers
+// compress), the slack the sidecar (a BSON document, at most 16 MiB in
+// MongoDB) and the zip headers. Exceeding any refuses the archive.
+var (
+	shockImportIdxMinTotal   int64 = 64 << 20
+	shockImportIdxMaxEntries       = 64
+	shockImportBodySlack     int64 = 16 << 20
+)
+
+// shockImportPlaced, if set (tests), is called after ShockImport put a file
+// or symlink in place.
+var shockImportPlaced func(path string)
+
 // exportIdxName matches the name of an index file that ShockImport extracts
 // from an export archive entry idx/<name>.
 var exportIdxName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -49,10 +68,10 @@ var errRedirectRefused = errors.New("redirect refused")
 // idx/<name> with name matching exportIdxName are extracted; the sidecar and
 // any other entry (older servers send more) are skipped, the local sidecar is
 // never written. The whole archive is refused if any entry name is absolute,
-// has a ".." element or a backslash, or if an entry to extract is not a
-// regular file or appears twice. The data entry must have the size
-// n.File.Size (no more is copied) and the md5 n.File.Checksum["md5"], which
-// is mandatory.
+// has a ".." element or a backslash, if an entry to extract is not a regular
+// file or appears twice, or if it exceeds the limits above. The data entry
+// must have the size n.File.Size (no more is copied) and the md5
+// n.File.Checksum["md5"], which is mandatory.
 //
 // With [Cache] host_mode=master the files become regular files in the data
 // node directory; with host_mode=cache they go to the cache node directory
@@ -60,9 +79,14 @@ var errRedirectRefused = errors.New("redirect refused")
 // symlinks to them. The response body is written to a temporary file (mode
 // 0600) in the destination node directory, the entries are extracted to
 // temporary names there and renamed into place only after the data entry has
-// been verified; an existing symlink at a destination is removed first, never
-// written through. On any error nothing new is left in place and every
-// temporary file is removed. The node is neither changed nor saved.
+// been verified, the data file first; an existing symlink at the data file is
+// removed first, never written through. An index file that exists locally
+// (in the data or the cache node directory, of any type) is never replaced:
+// that entry is skipped; if an idx directory is a symlink, all index files
+// are skipped. On any error nothing new is left in place (except files in a
+// cache node directory that was pinned meanwhile) and every temporary file is
+// removed; temporary files of an earlier import of the node that crashed are
+// removed at the start. The node is neither changed nor saved.
 //
 // There is no fallback to ?download. Redirects are refused, TLS certificates
 // are verified, and the AuthKey is never logged.
@@ -90,6 +114,8 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 	if n.File.Size < 0 {
 		return fmt.Errorf("invalid file size %d", n.File.Size), ""
 	}
+	idxCap := max(shockImportIdxMinTotal, n.File.Size)
+	bodyCap := n.File.Size + idxCap + (n.File.Size+idxCap)/1024 + shockImportBodySlack
 
 	cacheMode := conf.HOST_MODE == conf.HostModeCache
 	dataDir := uuid2Path(uuid)
@@ -121,6 +147,13 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 		}
 	}
 
+	// leftovers of an import that crashed; the caller holds the transit slot
+	// of the node, so no other import of it runs
+	removeImportTemps(uuid, dataDir)
+	if destDir != dataDir {
+		removeImportTemps(uuid, destDir)
+	}
+
 	// the response body, on the destination filesystem
 	body, err := os.CreateTemp(destDir, "."+uuid+".export-*.zip")
 	if err != nil {
@@ -131,7 +164,7 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 		os.Remove(body.Name())
 	}()
 	begin := time.Now()
-	received, err := fetchExport(uuid, location, body)
+	received, err := fetchExport(uuid, location, body, bodyCap)
 	if err != nil {
 		return err, ""
 	}
@@ -147,6 +180,28 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 	}
 	if dataEntry.UncompressedSize64 != uint64(n.File.Size) {
 		return fmt.Errorf("data file in the archive has %d bytes, node has %d", dataEntry.UncompressedSize64, n.File.Size), ""
+	}
+	if len(idxEntries) > shockImportIdxMaxEntries {
+		return fmt.Errorf("export archive refused: %d index files, at most %d allowed", len(idxEntries), shockImportIdxMaxEntries), ""
+	}
+	var idxTotal uint64
+	for _, e := range idxEntries {
+		if e.UncompressedSize64 > uint64(idxCap)-idxTotal {
+			return fmt.Errorf("export archive refused: index files of more than %d bytes in all (%s declares %d bytes)", idxCap, e.Name, e.UncompressedSize64), ""
+		}
+		idxTotal += e.UncompressedSize64
+	}
+
+	// index files: nothing local is replaced or written through
+	idxDirs := []string{filepath.Join(destDir, "idx")}
+	if cacheMode {
+		idxDirs = append(idxDirs, filepath.Join(dataDir, "idx"))
+	}
+	for _, d := range idxDirs {
+		if fi, lerr := os.Lstat(d); lerr == nil && fi.Mode()&os.ModeSymlink != 0 && len(idxEntries) > 0 {
+			logger.Infof("(%s) %s: %s is a symlink, importing the data file only, not the %d index file(s)", fn, uuid, d, len(idxEntries))
+			idxEntries = nil
+		}
 	}
 
 	// extract to temporary names in destDir; removed unless renamed into place
@@ -167,7 +222,11 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 	idxNames := make([]string, 0, len(idxEntries))
 	for _, e := range idxEntries {
 		name := strings.TrimPrefix(e.Name, "idx/")
-		tmp, _, xerr := extractEntry(e, destDir, uuid, -1, false)
+		if p, exists := idxExists(idxDirs, name); exists {
+			logger.Infof("(%s) %s: keeping %s, not importing %s", fn, uuid, p, e.Name)
+			continue
+		}
+		tmp, _, xerr := extractEntry(e, destDir, uuid, int64(e.UncompressedSize64), false)
 		if xerr != nil {
 			return fmt.Errorf("extracting %s: %w", e.Name, xerr), ""
 		}
@@ -175,65 +234,96 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 		idxNames = append(idxNames, name)
 	}
 
-	// verified: rename into place, the index files first, the data file last
+	// verified: rename into place, the data file first, the index files after
 	var placed []string // created here, removed again on a later error
 	defer func() {
 		if err != nil {
 			for i := len(placed) - 1; i >= 0; i-- {
+				// a Node.Delete may have handed the cached file over to a
+				// copy node and pinned the cache dir meanwhile
+				if cacheMode && strings.HasPrefix(placed[i], destDir+string(filepath.Separator)) && cache.Pinned(uuid) {
+					logger.Infof("(%s) %s: keeping %s, the cache directory was pinned meanwhile", fn, uuid, placed[i])
+					continue
+				}
 				os.Remove(placed[i])
 			}
 		}
 	}()
+	place := func(p string) {
+		placed = append(placed, p)
+		if shockImportPlaced != nil {
+			shockImportPlaced(p)
+		}
+	}
+	final := filepath.Join(destDir, uuid+".data")
+	if err = placeFile(temps[final], final); err != nil {
+		return err, ""
+	}
+	delete(temps, final)
+	place(final)
+	if cacheMode {
+		// symlinks in the data node directory, as handleDataFile makes them
+		link := filepath.Join(dataDir, uuid+".data")
+		if _, err = placeLink(final, link, true); err != nil {
+			return err, ""
+		}
+		place(link)
+	}
+
 	if len(idxNames) > 0 {
 		if err = ensureRealDir(filepath.Join(destDir, "idx")); err != nil {
 			return err, ""
 		}
 	}
-	order := make([]string, 0, len(idxNames)+1)
+	imported := 0
 	for _, name := range idxNames {
-		order = append(order, filepath.Join(destDir, "idx", name))
-	}
-	order = append(order, filepath.Join(destDir, uuid+".data"))
-	for _, final := range order {
-		if err = placeFile(temps[final], final); err != nil {
+		final := filepath.Join(destDir, "idx", name)
+		if _, lerr := os.Lstat(final); lerr == nil {
+			// appeared meanwhile: not replaced, the temporary file goes
+			logger.Infof("(%s) %s: keeping %s, not importing idx/%s", fn, uuid, final, name)
+			continue
+		} else if !os.IsNotExist(lerr) {
+			err = lerr
+			return err, ""
+		}
+		if err = os.Rename(temps[final], final); err != nil {
 			return err, ""
 		}
 		delete(temps, final)
-		placed = append(placed, final)
+		place(final)
+		imported++
 	}
-
 	if cacheMode {
-		// symlinks in the data node directory, as handleDataFile makes them
 		if len(idxNames) > 0 {
 			if err = ensureRealDir(filepath.Join(dataDir, "idx")); err != nil {
 				return err, ""
 			}
 		}
 		for _, name := range idxNames {
+			target := filepath.Join(destDir, "idx", name)
+			if _, ok := temps[target]; ok {
+				continue // not placed above
+			}
 			link := filepath.Join(dataDir, "idx", name)
-			created, lerr := placeLink(filepath.Join(destDir, "idx", name), link, false)
+			created, lerr := placeLink(target, link, false)
 			if lerr != nil {
 				err = lerr
 				return err, ""
 			}
 			if created {
-				placed = append(placed, link)
+				place(link)
 			}
 		}
-		link := filepath.Join(dataDir, uuid+".data")
-		if _, err = placeLink(filepath.Join(destDir, uuid+".data"), link, true); err != nil {
-			return err, ""
-		}
-		placed = append(placed, link)
 	}
 
-	logger.Infof("(%s) %s: imported data file (%d bytes) and %d index file(s) from location %s into %s", fn, uuid, n.File.Size, len(idxNames), location.ID, destDir)
+	logger.Infof("(%s) %s: imported data file (%d bytes) and %d index file(s) from location %s into %s", fn, uuid, n.File.Size, imported, location.ID, destDir)
 	return nil, sum
 }
 
 // fetchExport writes the export archive of node uuid from location to dst
-// and returns its size. See ShockImport for the client settings.
-func fetchExport(uuid string, location *conf.LocationConfig, dst *os.File) (int64, error) {
+// and returns its size; an archive of more than limit bytes is refused. See
+// ShockImport for the client settings.
+func fetchExport(uuid string, location *conf.LocationConfig, dst *os.File, limit int64) (int64, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -273,6 +363,9 @@ func fetchExport(uuid string, location *conf.LocationConfig, dst *os.File) (int6
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("location %s: GET %s answered %s", location.ID, u, resp.Status)
 	}
+	if resp.ContentLength > limit {
+		return 0, fmt.Errorf("location %s: export archive of %d bytes refused, the limit is %d bytes", location.ID, resp.ContentLength, limit)
+	}
 
 	var idle atomic.Bool
 	watchdog := time.AfterFunc(shockImportIdleTimeout, func() {
@@ -280,7 +373,10 @@ func fetchExport(uuid string, location *conf.LocationConfig, dst *os.File) (int6
 		cancel()
 	})
 	defer watchdog.Stop()
-	nbytes, err := io.Copy(dst, &idleReader{r: resp.Body, timer: watchdog, d: shockImportIdleTimeout})
+	nbytes, err := io.Copy(dst, io.LimitReader(&idleReader{r: resp.Body, timer: watchdog, d: shockImportIdleTimeout}, limit+1))
+	if err == nil && nbytes > limit {
+		return 0, fmt.Errorf("location %s: export archive of more than %d bytes refused, transfer cancelled", location.ID, limit)
+	}
 	if err != nil {
 		if idle.Load() {
 			return 0, fmt.Errorf("location %s: no data for %s after %d bytes, transfer cancelled", location.ID, shockImportIdleTimeout, nbytes)
@@ -409,15 +505,52 @@ func extractEntry(f *zip.File, dir string, uuid string, size int64, withMD5 bool
 	return tmp.Name(), sum, nil
 }
 
-// ensureRealDir makes d a real directory: a symlink there is removed (never
-// followed) and replaced by a new directory.
+// removeImportTemps removes the temporary files of ShockImport of uuid in dir
+// (.<uuid>.export-*.zip, .<uuid>.import-*.tmp) that an import that crashed
+// left; only regular files.
+func removeImportTemps(uuid string, dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		stale := false
+		for _, pattern := range []string{"." + uuid + ".export-*.zip", "." + uuid + ".import-*.tmp"} {
+			if ok, _ := filepath.Match(pattern, name); ok {
+				stale = true
+			}
+		}
+		if !stale || !entry.Type().IsRegular() {
+			continue
+		}
+		p := filepath.Join(dir, name)
+		if rerr := os.Remove(p); rerr != nil {
+			logger.Errorf("(ShockImport) cannot remove stale temporary file %s: %s", p, rerr.Error())
+			continue
+		}
+		logger.Infof("(ShockImport) removed stale temporary file %s", p)
+	}
+}
+
+// idxExists returns the first path dir/name of dirs where something exists.
+func idxExists(dirs []string, name string) (string, bool) {
+	for _, d := range dirs {
+		p := filepath.Join(d, name)
+		if _, err := os.Lstat(p); err == nil {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// ensureRealDir makes d a directory if nothing is there; a symlink there is
+// an error (it is neither followed nor replaced).
 func ensureRealDir(d string) error {
 	fi, err := os.Lstat(d)
 	switch {
 	case err == nil && fi.Mode()&os.ModeSymlink != 0:
-		if err = os.Remove(d); err != nil {
-			return err
-		}
+		return fmt.Errorf("%s is a symlink", d)
 	case err == nil && fi.IsDir():
 		return nil
 	case err == nil:
@@ -445,17 +578,18 @@ func placeFile(tmp string, final string) error {
 	return os.Rename(tmp, final)
 }
 
-// placeLink makes link a symlink to target; an existing symlink is replaced.
-// Anything else at link is an error if required, otherwise it is kept and
-// created is false (a regular index file in the data node directory).
+// placeLink makes link a symlink to target. If required, an existing symlink
+// is replaced and anything else at link is an error; otherwise anything at
+// link is kept and created is false (an index file in the data node
+// directory).
 func placeLink(target string, link string, required bool) (created bool, err error) {
 	if fi, lerr := os.Lstat(link); lerr == nil {
-		if fi.Mode()&os.ModeSymlink == 0 {
-			if required {
-				return false, fmt.Errorf("cannot link %s to %s: it exists and is not a symlink", link, target)
-			}
-			logger.Infof("(ShockImport) keeping %s, it is not a symlink", link)
+		if !required {
+			logger.Infof("(ShockImport) keeping %s, it exists", link)
 			return false, nil
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return false, fmt.Errorf("cannot link %s to %s: it exists and is not a symlink", link, target)
 		}
 		if err = os.Remove(link); err != nil {
 			return false, err
