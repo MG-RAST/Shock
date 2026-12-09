@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 )
 
 // doRequest performs a JSON request with no body and parses the envelope response.
@@ -171,7 +172,8 @@ func (c *Client) setAuth(req *http.Request) {
 	}
 }
 
-// buildURL constructs a full URL from base + path + query params.
+// buildURL constructs a full URL from base + path + query params. A path in
+// the base URL (e.g. https://host/shock-api) is kept as a prefix.
 func (c *Client) buildURL(path string, query url.Values) string {
 	u, err := url.Parse(c.baseURL)
 	if err != nil {
@@ -182,7 +184,7 @@ func (c *Client) buildURL(path string, query url.Values) string {
 		}
 		return s
 	}
-	u.Path = path
+	u.Path = strings.TrimRight(u.Path, "/") + path
 	if query != nil && len(query) > 0 {
 		u.RawQuery = query.Encode()
 	}

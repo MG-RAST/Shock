@@ -2,14 +2,15 @@
 package preauth
 
 import (
-	"github.com/MG-RAST/Shock/shock-server/db"
-	mgo "gopkg.in/mgo.v2"
-	"gopkg.in/mgo.v2/bson"
 	"time"
+
+	"github.com/MG-RAST/Shock/shock-server/db"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// Database collection handle
-var DB *mgo.Collection
+func collection() *mongo.Collection { return db.Collection("PreAuth") }
 
 type PreAuthResponse struct {
 	Url       string `json:"url"`
@@ -26,35 +27,66 @@ type PreAuth struct {
 	Nodes     []string          `bson:"nodes" json:"nodes"`
 	Options   map[string]string `bson:"options" json:"options"`
 	ValidTill time.Time         `bson:"validtill" json:"validtill"`
+	// Creator is the uuid of the user who created the preauth ("public" for
+	// an anonymous one). Delivery grants only what the creator can still
+	// read. Records written before this field existed have none.
+	Creator string `bson:"creator,omitempty" json:"creator,omitempty"`
 }
 
 // Initialize is an explicit init. Requires db.Initialize
 // Indexes are applied to the collection at this time.
 func Initialize() {
-	DB = db.Connection.DB.C("PreAuth")
-	DB.EnsureIndex(mgo.Index{Key: []string{"id"}, Unique: true})
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	collection().Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "id", Value: 1}}, Options: options.Index().SetUnique(true)})
 }
 
-// New preauth takes the id, type, node ids, and a map of options
-func New(id string, t string, nids []string, options map[string]string) (p *PreAuth, err error) {
-	p = &PreAuth{Id: id, Type: t, Nodes: nids, Options: options, ValidTill: time.Now().AddDate(0, 1, 0)}
-	if _, err = DB.Upsert(bson.M{"id": p.Id}, &p); err != nil {
+// New preauth takes the id, type, node ids, a map of options and the uuid of
+// the creating user ("public" for an anonymous user)
+func New(id string, t string, nids []string, opts map[string]string, creator string) (p *PreAuth, err error) {
+	p = &PreAuth{Id: id, Type: t, Nodes: nids, Options: opts, ValidTill: time.Now().AddDate(0, 1, 0), Creator: creator}
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	if _, err = collection().ReplaceOne(ctx, db.M{"id": p.Id}, p, options.Replace().SetUpsert(true)); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// Expired reports whether the preauth is past its ValidTill.
+func (p *PreAuth) Expired() bool {
+	return !time.Now().Before(p.ValidTill)
 }
 
 // Load preauth by id
 func Load(id string) (p *PreAuth, err error) {
 	p = &PreAuth{}
-	if err = DB.Find(bson.M{"id": id}).One(&p); err != nil {
-		return nil, err
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	if err = collection().FindOne(ctx, db.M{"id": id}).Decode(p); err != nil {
+		return nil, db.NotFound(err)
 	}
 	return p, nil
 }
 
+// Claim deletes the preauth with the given id and reports whether this call
+// removed it. Of several concurrent callers for the same id only one gets
+// true; the others (and callers for unknown ids) get false.
+func Claim(id string) (claimed bool, err error) {
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	res, err := collection().DeleteOne(ctx, db.M{"id": id})
+	if err != nil {
+		return false, err
+	}
+	return res.DeletedCount == 1, nil
+}
+
 // Delete preauth by id
 func Delete(id string) (err error) {
-	_, err = DB.RemoveAll(bson.M{"id": id})
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	_, err = collection().DeleteMany(ctx, db.M{"id": id})
 	return err
 }

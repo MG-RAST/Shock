@@ -1,4 +1,4 @@
-//Package acl implements /node/:id/acl resource
+// Package acl implements /node/:id/acl resource
 package acl
 
 import (
@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
@@ -14,9 +15,8 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
-	"github.com/MG-RAST/golib/go-uuid/uuid"
+	"github.com/MG-RAST/Shock/shock-server/util"
 	"github.com/go-chi/chi/v5"
-	mgo "gopkg.in/mgo.v2"
 )
 
 var (
@@ -49,7 +49,7 @@ func AclRequest(w http.ResponseWriter, r *http.Request) {
 	// Load node by id
 	n, err := node.Load(nid)
 	if err != nil {
-		if err == mgo.ErrNotFound {
+		if db.IsNotFound(err) {
 			logger.Error("err@node_Acl: (node.Load) id=" + nid + ": " + e.NodeNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 			return
@@ -113,7 +113,7 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 	// Load node by id
 	n, err := node.Load(nid)
 	if err != nil {
-		if err == mgo.ErrNotFound {
+		if db.IsNotFound(err) {
 			logger.Error("err@node_Acl: (node.Load) id=" + nid + ": " + e.NodeNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 			return
@@ -159,8 +159,8 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Parse user list
-		ids, err := parseAclRequestTyped(r)
+		// Parse user list (unknown usernames are skipped, never created)
+		ids, err := parseAclRequestTyped(r, false)
 		if err != nil {
 			err_msg := "err@node_Acl: (parseAclRequestTyped) id=" + nid + ": " + err.Error()
 			logger.Error(err_msg)
@@ -216,8 +216,10 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Parse user list
-		ids, err := parseAclRequestTyped(r)
+		// Parse user list. Granting access to an unknown username creates the
+		// user record, so access can be granted before the user's first login
+		// (e.g. with token auth).
+		ids, err := parseAclRequestTyped(r, true)
 		if err != nil {
 			err_msg := "err@node_Acl: (parseAclRequestTyped) id=" + nid + ": " + err.Error()
 			logger.Error(err_msg)
@@ -261,8 +263,8 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Parse user list
-		ids, err := parseAclRequestTyped(r)
+		// Parse user list; revoking an unknown username is a no-op for that name
+		ids, err := parseAclRequestTyped(r, false)
 		if err != nil {
 			err_msg := "err@node_Acl: (parseAclRequestTyped) id=" + nid + ": " + err.Error()
 			logger.Error(err_msg)
@@ -292,7 +294,10 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func parseAclRequestTyped(r *http.Request) (ids []string, err error) {
+// parseAclRequestTyped resolves the "users" parameter (usernames or uuids) to
+// uuids. With create, an unknown username is created as a new user; otherwise
+// it is left out of the result.
+func parseAclRequestTyped(r *http.Request, create bool) (ids []string, err error) {
 	var users []string
 	query := r.URL.Query()
 	params, _, err := request.ParseMultipartForm(r)
@@ -304,14 +309,27 @@ func parseAclRequestTyped(r *http.Request) (ids []string, err error) {
 		return nil, errors.New("Action requires list of comma separated usernames in 'users' parameter")
 	}
 	for _, v := range users {
-		if uuid.Parse(v) != nil {
+		if v == "" {
+			return nil, errors.New("empty username in 'users' parameter")
+		}
+	}
+	for _, v := range users {
+		if util.IsUUID(v) {
 			ids = append(ids, v)
-		} else {
+		} else if create {
 			u := user.User{Username: v}
 			if err := u.SetMongoInfo(); err != nil {
 				return nil, err
 			}
 			ids = append(ids, u.Uuid)
+		} else {
+			uuid, err := user.LookupUuid(v)
+			if db.IsNotFound(err) {
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+			ids = append(ids, uuid)
 		}
 	}
 	return ids, nil

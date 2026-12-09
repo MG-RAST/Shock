@@ -2,12 +2,13 @@
 package oauth
 
 import (
-	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/ioutil"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
@@ -19,9 +20,11 @@ var (
 	MockAuth func(header string) (*user.User, error)
 )
 
-type resErr struct {
-	error string `json:"error"`
-}
+// httpClient sends the token validation requests. Certificates are verified
+// with the system roots; a request gives up after 10 seconds, so an
+// unreachable token server gives "unavailable" instead of hanging. Tests
+// replace it.
+var httpClient = &http.Client{Timeout: 10 * time.Second}
 
 type credentials struct {
 	Uname string `json:"login"`
@@ -64,46 +67,47 @@ func Auth(header string) (*user.User, error) {
 }
 
 // authToken validiates token by fetching user information.
+// Errors wrap e.ErrInvalidCredentials when the server rejects the token
+// (400, 401, 403, no login) and e.ErrAuthUnavailable when it cannot be checked.
 func authToken(token string, url string) (u *user.User, err error) {
-	client := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-	}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return nil, errors.New("(oauth) HTTP GET: " + err.Error())
+		return nil, fmt.Errorf("(oauth) HTTP GET: %w: %s", e.ErrAuthUnavailable, err.Error())
 	}
 	req.Header.Add("Auth", token)
-	if resp, err := client.Do(req); err == nil {
+	if resp, err := httpClient.Do(req); err == nil {
 		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
-			if body, err := ioutil.ReadAll(resp.Body); err == nil {
-				u = &user.User{}
-				c := &credentials{}
-				if err = json.Unmarshal(body, &c); err != nil {
-					return nil, errors.New("(oauth) JSON Unmarshal: " + err.Error())
+			body, err := ioutil.ReadAll(resp.Body)
+			if err != nil {
+				return nil, fmt.Errorf("(oauth) reading response: %w: %s", e.ErrAuthUnavailable, err.Error())
+			}
+			u = &user.User{}
+			c := &credentials{}
+			if err = json.Unmarshal(body, c); err != nil {
+				return nil, fmt.Errorf("(oauth) JSON Unmarshal: %w: %s", e.ErrAuthUnavailable, err.Error())
+			} else {
+				if c.Uname == "" {
+					return nil, fmt.Errorf("(oauth) %s: %w", e.InvalidAuth, e.ErrInvalidCredentials)
+				}
+				u.Username = c.Uname
+				if c.Name != "" {
+					u.Fullname = c.Name
 				} else {
-					if c.Uname == "" {
-						return nil, errors.New("(oauth) " + e.InvalidAuth)
-					}
-					u.Username = c.Uname
-					if c.Name != "" {
-						u.Fullname = c.Name
-					} else {
-						u.Fullname = c.Fname + " " + c.Lname
-					}
-					u.Email = c.Email
-					if err = u.SetMongoInfo(); err != nil {
-						return nil, errors.New("(oauth) MongoDB: " + err.Error())
-					}
+					u.Fullname = c.Fname + " " + c.Lname
+				}
+				u.Email = c.Email
+				if err = u.SetMongoInfo(); err != nil {
+					return nil, fmt.Errorf("(oauth) MongoDB: %w: %s", e.ErrAuthUnavailable, err.Error())
 				}
 			}
-		} else if resp.StatusCode == http.StatusForbidden {
-			return nil, errors.New("(oauth) " + e.InvalidAuth)
+		} else if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+			return nil, fmt.Errorf("(oauth) %s: %w", e.InvalidAuth, e.ErrInvalidCredentials)
 		} else {
-			return nil, errors.New("(oauth) Authentication failed: Unexpected response status: " + resp.Status)
+			return nil, fmt.Errorf("(oauth) Authentication failed: Unexpected response status: %s: %w", resp.Status, e.ErrAuthUnavailable)
 		}
 	} else {
-		return nil, errors.New("(oauth) " + err.Error())
+		return nil, fmt.Errorf("(oauth) %w: %s", e.ErrAuthUnavailable, err.Error())
 	}
 	return
 }

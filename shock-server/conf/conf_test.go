@@ -1,12 +1,15 @@
 package conf_test
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
-	"github.com/MG-RAST/golib/goconfig/config"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -250,8 +253,10 @@ func TestParseConfiguration(t *testing.T) {
 	originalPathLocal := conf.PATH_LOCAL
 	originalPathPidfile := conf.PATH_PIDFILE
 	originalPathCache := conf.PATH_CACHE
+	originalCacheTTL, originalHigh, originalLow := conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK
 
 	defer func() {
+		conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK = originalCacheTTL, originalHigh, originalLow
 		conf.ADMIN_USERS = originalAdminUsers
 		conf.AUTH_OAUTH_URL_STR = originalAuthOAuthURLStr
 		conf.AUTH_OAUTH_BEARER_STR = originalAuthOAuthBearerStr
@@ -280,6 +285,7 @@ func TestParseConfiguration(t *testing.T) {
 	conf.PATH_LOCAL = "/path/to/local/"
 	conf.PATH_PIDFILE = "/path/to/pidfile/"
 	conf.PATH_CACHE = "/path/to/cache/"
+	conf.CACHE_TTL, conf.CACHE_HIGH_WATERMARK, conf.CACHE_LOW_WATERMARK = "24H", 95, 90
 
 	// Parse the configuration
 	err := conf.ParseConfiguration()
@@ -312,10 +318,345 @@ func TestGetConfiguration(t *testing.T) {
 	os.Args = []string{"shock-server"}
 
 	// Create a test config
-	c := config.NewDefault()
+	c := conf.NewINI()
 
 	// Get the configuration
 	c_store, err := conf.GetConfiguration(c)
 	assert.NoError(t, err, "GetConfiguration should not error")
 	assert.NotNil(t, c_store, "Config store should not be nil")
+}
+
+// TestAnonymousDefaults verifies that anonymous write and delete are off unless configured.
+func TestAnonymousDefaults(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+
+	conf.ANON_WRITE, conf.ANON_DELETE = true, true
+	_, err := conf.GetConfiguration(conf.NewINI())
+	assert.NoError(t, err)
+	assert.False(t, conf.ANON_WRITE, "anonymous write must default to false")
+	assert.False(t, conf.ANON_DELETE, "anonymous delete must default to false")
+}
+
+// TestParseConfigurationLocalPaths verifies that each local_paths entry is cleaned on its own.
+func TestParseConfigurationLocalPaths(t *testing.T) {
+	originalAdminUsers := conf.ADMIN_USERS
+	originalLogOutput := conf.LOG_OUTPUT
+	originalPathLocal := conf.PATH_LOCAL
+	defer func() {
+		conf.ADMIN_USERS = originalAdminUsers
+		conf.LOG_OUTPUT = originalLogOutput
+		conf.PATH_LOCAL = originalPathLocal
+	}()
+	conf.ADMIN_USERS = ""
+	conf.LOG_OUTPUT = "console"
+
+	tests := []struct{ in, want string }{
+		{"", ""},
+		{" , ,", ""},
+		{"/var/tmp", "/var/tmp"},
+		{"/a/,/../b", "/a,/b"},
+		{"import, /b/./c ,,/d/", "import,/b/c,/d"},
+	}
+	for _, tt := range tests {
+		conf.PATH_LOCAL = tt.in
+		assert.NoError(t, conf.ParseConfiguration())
+		assert.Equal(t, tt.want, conf.PATH_LOCAL, "local_paths=%q", tt.in)
+	}
+}
+
+// TestGetConfigurationFromFile checks that blank lines and indented comments
+// after a value do not reset it to its default, and that values that cannot
+// be parsed keep the default and are logged.
+func TestGetConfigurationFromFile(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	origRead, origWrite, origDelete, origPort := conf.ANON_READ, conf.ANON_WRITE, conf.ANON_DELETE, conf.API_PORT
+	defer func() {
+		conf.ANON_READ, conf.ANON_WRITE, conf.ANON_DELETE, conf.API_PORT = origRead, origWrite, origDelete, origPort
+	}()
+	var logs bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(origLogger)
+
+	path := filepath.Join(t.TempDir(), "shock-server.conf")
+	content := "[Anonymous]\nread=maybe\nwrite=false\n    # disabled for prod\ndelete=false\n   \n" +
+		"[Address]\napi-port=abc\n"
+	if !assert.NoError(t, os.WriteFile(path, []byte(content), 0644)) {
+		return
+	}
+	c, err := conf.ReadINI(path)
+	if !assert.NoError(t, err) {
+		return
+	}
+	_, err = conf.GetConfiguration(c)
+	assert.NoError(t, err)
+
+	assert.False(t, conf.ANON_WRITE)
+	assert.False(t, conf.ANON_DELETE)
+	assert.True(t, conf.ANON_READ, "unparseable bool keeps the default")
+	assert.Equal(t, 7445, conf.API_PORT, "unparseable int keeps the default")
+	assert.Contains(t, logs.String(), "level=WARN msg=\"config value is not a bool, using default\" section=Anonymous key=read")
+	assert.Contains(t, logs.String(), "level=WARN msg=\"config value is not an int, using default\" section=Address key=api-port")
+}
+
+// TestMongoHostsForDisplay checks that the password of a connection string in
+// [Mongodb] hosts is masked and that host lists are shown unchanged.
+func TestMongoHostsForDisplay(t *testing.T) {
+	saved := conf.MONGODB_HOSTS
+	t.Cleanup(func() { conf.MONGODB_HOSTS = saved })
+	for in, want := range map[string]string{
+		"h1:27017,h2:27017":                            "h1:27017,h2:27017",
+		"mongodb://h1,h2/ShockDB?replicaSet=rs0":       "mongodb://h1,h2/ShockDB?replicaSet=rs0",
+		"mongodb://shock@h1/ShockDB":                   "mongodb://shock@h1/ShockDB",
+		"mongodb://shock:s3cr@t@h1,h2/db?replicaSet=r": "mongodb://shock:xxxxx@h1,h2/db?replicaSet=r",
+		"mongodb+srv://u:pw@cluster.example.org/":      "mongodb+srv://u:xxxxx@cluster.example.org/",
+		"mongodb://h1/db?x=a@b":                        "mongodb://h1/db?x=a@b",
+	} {
+		conf.MONGODB_HOSTS = in
+		assert.Equal(t, want, conf.MongoHostsForDisplay(), in)
+	}
+}
+
+// resetConfig restores the registered defaults after a test loaded a config file.
+func resetConfig(t *testing.T) {
+	t.Cleanup(func() {
+		originalArgs := os.Args
+		os.Args = []string{"shock-server"}
+		conf.GetConfiguration(conf.NewINI())
+		os.Args = originalArgs
+		conf.AdminUsers = nil
+		conf.Delegates = nil
+	})
+}
+
+// TestDeployExampleConfig loads test/shock-server-deploy-example.conf and
+// checks the effective values.
+func TestDeployExampleConfig(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	resetConfig(t)
+
+	c, err := conf.ReadINI("../../test/shock-server-deploy-example.conf")
+	if !assert.NoError(t, err) {
+		return
+	}
+	_, err = conf.GetConfiguration(c)
+	if !assert.NoError(t, err) {
+		return
+	}
+	conf.AdminUsers = nil
+	if !assert.NoError(t, conf.ParseConfiguration()) {
+		return
+	}
+
+	assert.Equal(t, "127.0.0.1", conf.API_IP)
+	assert.Equal(t, 7445, conf.API_PORT)
+	assert.Equal(t, "", conf.CORS_ORIGINS)
+	assert.False(t, conf.ANON_READ)
+	assert.False(t, conf.ANON_WRITE)
+	assert.False(t, conf.ANON_DELETE)
+	assert.False(t, conf.AUTH_BASIC)
+	assert.True(t, conf.AUTH_BVBRC)
+	assert.Equal(t, "/qdrant/shock/conf/service-tokens", conf.AUTH_SERVICE_TOKENS_FILE)
+	assert.Equal(t, []string{"awilke@bvbrc"}, conf.AdminUsers)
+	assert.True(t, conf.IsDelegate("gowe"))
+	assert.True(t, conf.IsDelegate("ragstack"))
+	assert.False(t, conf.IsDelegate("awilke@bvbrc"))
+	assert.Equal(t, "/qdrant/shock/site", conf.PATH_SITE)
+	assert.Equal(t, "/qdrant/shock/data", conf.PATH_DATA)
+	assert.Equal(t, "/qdrant/shock/logs", conf.PATH_LOGS)
+	assert.Equal(t, "/proc/shock-no-import", conf.PATH_LOCAL)
+	assert.Equal(t, "/qdrant/shock/shock-server.pid", conf.PATH_PIDFILE)
+	assert.Equal(t, "", conf.PATH_CACHE)
+	assert.Equal(t, "32", conf.GOMAXPROCS)
+	assert.Equal(t, "file", conf.LOG_OUTPUT)
+	assert.Equal(t, "127.0.0.1:27017", conf.MONGODB_HOSTS)
+	assert.False(t, conf.UPLOAD_URL)
+	assert.False(t, conf.UPLOAD_FTP)
+	assert.False(t, conf.DOWNLOAD_POST)
+	assert.False(t, conf.DEBUG_PPROF)
+	assert.False(t, conf.SSL)
+}
+
+// TestHardeningDefaults checks the defaults of options that enable optional
+// network features.
+func TestHardeningDefaults(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	resetConfig(t)
+
+	conf.UPLOAD_URL, conf.DOWNLOAD_POST, conf.DEBUG_PPROF, conf.CORS_ORIGINS = true, true, true, "x"
+	_, err := conf.GetConfiguration(conf.NewINI())
+	assert.NoError(t, err)
+	assert.False(t, conf.UPLOAD_URL)
+	assert.False(t, conf.DOWNLOAD_POST)
+	assert.False(t, conf.DEBUG_PPROF)
+	assert.Equal(t, "", conf.CORS_ORIGINS)
+}
+
+// TestUnknownConfigKeys checks that unknown sections and keys are rejected
+// with an error naming them, and that [DEFAULT] and [Node-Indices] keys are
+// accepted.
+func TestUnknownConfigKeys(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	resetConfig(t)
+
+	load := func(content string) error {
+		path := filepath.Join(t.TempDir(), "shock-server.conf")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := conf.ReadINI(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conf.GetConfiguration(c)
+		return err
+	}
+
+	err := load("[Anonymous]\nread=false\nwirte=true\n")
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "unknown config key [Anonymous] wirte")
+	}
+
+	err = load("[Adress]\napi-port=1\n[Address]\napi-ip=127.0.0.1\n")
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "unknown config section [Adress]")
+	}
+
+	err = load("[Uploads]\nURL=true\n[Debug]\npprof=false\n[Auth]\nbvbrc_=true\n")
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "unknown config key [Uploads] URL")
+		assert.Contains(t, err.Error(), "unknown config key [Auth] bvbrc_")
+		assert.NotContains(t, err.Error(), "pprof")
+	}
+
+	// a key before the first section header belongs to [DEFAULT]
+	assert.NoError(t, load("dir=/x\n[DEFAULT]\nhost=h\n[Node-Indices]\nname=unique:true\n[Paths]\ndata=%(dir)s/data\n"))
+}
+
+// TestParseConfigurationDelegates verifies [Admin] delegates parsing and IsDelegate.
+func TestParseConfigurationDelegates(t *testing.T) {
+	originalAdminUsers := conf.ADMIN_USERS
+	originalDelegates := conf.DELEGATES
+	originalLogOutput := conf.LOG_OUTPUT
+	defer func() {
+		conf.ADMIN_USERS = originalAdminUsers
+		conf.DELEGATES = originalDelegates
+		conf.LOG_OUTPUT = originalLogOutput
+		conf.Delegates = nil
+	}()
+	conf.ADMIN_USERS = ""
+	conf.LOG_OUTPUT = "console"
+
+	conf.DELEGATES = " gowe, ragstack ,,"
+	assert.NoError(t, conf.ParseConfiguration())
+	assert.Equal(t, []string{"gowe", "ragstack"}, conf.Delegates)
+	assert.True(t, conf.IsDelegate("gowe"))
+	assert.True(t, conf.IsDelegate("ragstack"))
+	assert.False(t, conf.IsDelegate("Gowe"))
+	assert.False(t, conf.IsDelegate("awilke@bvbrc"))
+	assert.False(t, conf.IsDelegate(""))
+
+	// parsing again replaces the list
+	conf.DELEGATES = ""
+	assert.NoError(t, conf.ParseConfiguration())
+	assert.Empty(t, conf.Delegates)
+	assert.False(t, conf.IsDelegate("gowe"))
+	assert.False(t, conf.IsDelegate(""))
+}
+
+// TestDelegatesDefault verifies that [Admin] delegates defaults to empty.
+// GetConfiguration resets every configuration global, so the check runs in a
+// child test process and leaves this process's configuration untouched.
+func TestDelegatesDefault(t *testing.T) {
+	if os.Getenv("SHOCK_CONF_TEST_CHILD") == "1" {
+		os.Args = []string{"shock-server"}
+		conf.DELEGATES = "x"
+		_, err := conf.GetConfiguration(conf.NewINI())
+		assert.NoError(t, err)
+		assert.Equal(t, "", conf.DELEGATES)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDelegatesDefault$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), "SHOCK_CONF_TEST_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	assert.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "--- PASS: TestDelegatesDefault")
+}
+
+// TestCacheSettings checks the [Cache] defaults (cache_ttl 24H, watermarks
+// 95/90) and that a configuration with cache_path is rejected for an invalid
+// TTL or watermarks; without cache_path they are not checked.
+func TestCacheSettings(t *testing.T) {
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = []string{"shock-server"}
+	resetConfig(t)
+
+	load := func(content string) error {
+		path := filepath.Join(t.TempDir(), "shock-server.conf")
+		if err := os.WriteFile(path, []byte("[Log]\nlogoutput=console\n"+content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := conf.ReadINI(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = conf.GetConfiguration(c); err != nil {
+			return err
+		}
+		return conf.ParseConfiguration()
+	}
+
+	_, err := conf.GetConfiguration(conf.NewINI())
+	assert.NoError(t, err)
+	assert.Equal(t, "24H", conf.CACHE_TTL)
+	assert.Equal(t, 95, conf.CACHE_HIGH_WATERMARK)
+	assert.Equal(t, 90, conf.CACHE_LOW_WATERMARK)
+
+	cache := "[Cache]\ncache_path=" + t.TempDir() + "\n"
+	assert.NoError(t, load(cache))
+	assert.NoError(t, load(cache+"cache_ttl=1\ncache_high_watermark=100\ncache_low_watermark=1\n"))
+	assert.Equal(t, 100, conf.CACHE_HIGH_WATERMARK)
+	assert.Equal(t, 1, conf.CACHE_LOW_WATERMARK)
+
+	for _, bad := range []struct{ content, msg string }{
+		{"cache_ttl=24S\n", "cache_ttl"},
+		{"cache_ttl=0H\n", "cache_ttl"},
+		{"cache_ttl=999999999999H\n", "cache_ttl"},
+		{"cache_ttl=\n", "cache_ttl"},
+		{"cache_high_watermark=90\ncache_low_watermark=90\n", "watermarks"},
+		{"cache_high_watermark=80\ncache_low_watermark=90\n", "watermarks"},
+		{"cache_high_watermark=101\n", "watermarks"},
+		{"cache_low_watermark=0\n", "watermarks"},
+	} {
+		err := load(cache + bad.content)
+		if assert.Error(t, err, bad.content) {
+			assert.Contains(t, err.Error(), bad.msg, bad.content)
+		}
+	}
+
+	// without cache_path the cache settings are not used and not checked
+	assert.NoError(t, load("[Cache]\ncache_ttl=24S\ncache_low_watermark=0\n"))
+}
+
+func TestParseTTL(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		"30M": 30 * time.Minute, "24H": 24 * time.Hour, "7D": 7 * 24 * time.Hour, "1": time.Hour,
+		"": 0, "24h": 0, "-1H": 0, "1.5H": 0, "24S": 0,
+		// too large for a time.Duration, also where the product would wrap to a positive value
+		"999999999999H": 0, "106752D": 0, "2562048H": 0, "153722868M": 0, "99999999999999999999H": 0,
+		"106751D": 106751 * 24 * time.Hour,
+	} {
+		assert.Equal(t, want, conf.ParseTTL(in), in)
+	}
 }

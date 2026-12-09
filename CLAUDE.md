@@ -82,12 +82,12 @@ REST API → Controllers → Node Package → MongoDB (metadata) + Filesystem/Cl
 
 ## Dependencies
 
-- **Go 1.22**
+- **Go 1.27**
 - **MongoDB** - Required for metadata storage
-- **gopkg.in/mgo.v2** - MongoDB driver
+- **go.mongodb.org/mongo-driver/v2** - MongoDB driver (MongoDB 4.4+; tested with 5.0 and 9.0)
 - **github.com/stretchr/testify** - Testing assertions
 - AWS, Azure, and GCS SDKs for cloud storage
 
 ## Profiling
 
-Built-in pprof available on port 6060 when running.
+Built-in pprof on port 6060 (api-ip) when `[Debug] pprof=true` is set; off by default.

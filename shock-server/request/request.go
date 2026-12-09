@@ -1,7 +1,7 @@
 package request
 
 import (
-	"crypto/md5"
+	"context"
 	"errors"
 	"fmt"
 	"hash"
@@ -16,6 +16,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/auth"
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -26,8 +27,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	"github.com/MG-RAST/golib/httpclient"
-	"github.com/jum/tinyftp"
+	"github.com/jlaffaye/ftp"
 )
 
 type checkSumCom struct {
@@ -49,12 +49,7 @@ func Log(req *http.Request) {
 	if l, has := req.Header["Content-Length"]; has {
 		suffix += " Content-Length: " + l[0]
 	}
-	url := ""
-	if req.URL.RawQuery != "" {
-		url = fmt.Sprintf("%s %s?%s", req.Method, req.URL.Path, req.URL.RawQuery)
-	} else {
-		url = fmt.Sprintf("%s %s", req.Method, req.URL.Path)
-	}
+	url := fmt.Sprintf("%s %s", req.Method, LogURI(req))
 	logger.Infof("%s \"%s%s\"", host, url, suffix)
 }
 
@@ -69,15 +64,31 @@ func Authenticate(req *http.Request) (u *user.User, err error) {
 	return
 }
 
-// AuthError _
+// AuthRetryAfter is the Retry-After value (seconds) sent with a 503 when
+// the credential could not be checked.
+const AuthRetryAfter = "30"
+
+// AuthError answers a failed authentication: 503 with Retry-After when the
+// credential could not be checked, 401 for rejected credentials, 400 for a
+// header no auth method recognises. With [Other] debug_auth the body
+// carries the detailed error; the status is the same.
 func AuthError(err error, w http.ResponseWriter, r *http.Request) error {
-
-	if conf.DEBUG_AUTH {
-		return responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+	status, msg := 0, "Invalid authorization header or content"
+	switch {
+	case errors.Is(err, auth.ErrUnavailable):
+		w.Header().Set("Retry-After", AuthRetryAfter)
+		status, msg = http.StatusServiceUnavailable, e.AuthUnavailable
+	// well-formed header with unknown username or wrong password
+	case errors.Is(err, auth.ErrInvalidCredentials) || err.Error() == e.InvalidCredentials:
+		status = http.StatusUnauthorized
+	case err.Error() == e.InvalidAuth || conf.DEBUG_AUTH:
+		status = http.StatusBadRequest
 	}
-
-	if err.Error() == e.InvalidAuth {
-		return responder.RespondWithError(w, r, http.StatusBadRequest, "Invalid authorization header or content")
+	if status != 0 {
+		if conf.DEBUG_AUTH {
+			msg = err.Error()
+		}
+		return responder.RespondWithError(w, r, status, msg)
 	}
 	err_msg := "Error at Auth: " + err.Error()
 	logger.Error(err_msg)
@@ -97,20 +108,28 @@ func DataUpload(r *http.Request) (params map[string]string, files file.FormFiles
 	// }
 
 	files["upload"] = file.FormFile{Name: "filename", Path: tmpPath, Checksum: make(map[string]string)}
-	if tmpFile, err := os.Create(tmpPath); err == nil {
+	if tmpFile, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600); err == nil {
 		defer tmpFile.Close()
-		md5h := md5.New()
-		dst := io.MultiWriter(tmpFile, md5h)
+		hasher := file.NewHasher()
+		dst := io.MultiWriter(tmpFile, hasher)
 		if _, err = io.Copy(dst, r.Body); err != nil {
 			return nil, nil, err
 		}
-		files["upload"].Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+		hasher.SetChecksums(files["upload"].Checksum)
 	} else {
 		return nil, nil, err
 	}
 
 	return
 }
+
+// MaxFormValueBytes is the largest non-file multipart value ParseMultipartForm
+// accepts; it matches MongoDB's document size limit (node.DocumentMaxByte).
+const MaxFormValueBytes = 16 * 1024 * 1024
+
+// MaxFormValuesTotalBytes is the largest total size of all non-file multipart
+// values in one request that ParseMultipartForm accepts.
+const MaxFormValuesTotalBytes = 32 * 1024 * 1024
 
 // ParseMultipartForm helper function for create & update
 func ParseMultipartForm(r *http.Request) (params map[string]string, files file.FormFiles, err error) {
@@ -124,6 +143,8 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 	}
 
 	tmpPath := ""
+	// bytes of non-file values read so far
+	valuesTotal := 0
 	for { // read until EOF
 		//logger.Error("ParseMultipartForm forloop")
 		var part *multipart.Part
@@ -148,25 +169,29 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 			if !util.IsValidParamName(part.FormName()) {
 				return nil, files, errors.New("invalid param: " + part.FormName())
 			}
-			buffer := make([]byte, 32*1024)
-			var n int
-			n, err = part.Read(buffer)
-			if n == 0 { // first handle n !
-				return
+			limit := MaxFormValueBytes
+			if remaining := MaxFormValuesTotalBytes - valuesTotal; remaining < limit {
+				limit = remaining
 			}
+			var value []byte
+			value, err = io.ReadAll(io.LimitReader(part, int64(limit)+1))
 			if err != nil {
-				//fmt.Printf("(ParseMultipartForm) part.Read n: %d\n", n)
-				//fmt.Printf("(ParseMultipartForm) part.Read: %s\n", err.Error())
-				if err != io.EOF {
-					// return errors other than EOF
-					return
-				}
-				// ignore EOF
+				return nil, files, fmt.Errorf("(ParseMultipartForm) reading param %s: %s", part.FormName(), err.Error())
+			}
+			if len(value) > MaxFormValueBytes {
+				return nil, files, fmt.Errorf("param %s is larger than the limit of %d bytes", part.FormName(), MaxFormValueBytes)
+			}
+			valuesTotal += len(value)
+			if valuesTotal > MaxFormValuesTotalBytes {
+				return nil, files, fmt.Errorf("params are larger than the total limit of %d bytes", MaxFormValuesTotalBytes)
 			}
 
-			formValue := string(buffer[0:n])
+			formValue := string(value)
 			//fmt.Printf("(ParseMultipartForm) part.FormName(): %s\n", part.FormName())
 			if part.FormName() == "upload_url" {
+				if !conf.UPLOAD_URL {
+					return nil, files, errors.New(ErrUploadURLDisabled)
+				}
 				tempDir := path.Join(conf.PATH_DATA, "temp")
 				var tmpFile *os.File
 				tmpFile, err = ioutil.TempFile(tempDir, "")
@@ -187,21 +212,24 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 				// }
 
 				var tmpform = files[part.FormName()]
-				md5h := md5.New()
-				dst := io.MultiWriter(tmpFile, md5h)
+				hasher := file.NewHasher()
+				dst := io.MultiWriter(tmpFile, hasher)
 				var fileName string
 				var body io.ReadCloser
-				fileName, body, err = fetchFileStream(formValue)
+				fileName, body, err = fetchFileStream(r.Context(), formValue)
 				if err != nil {
 					return nil, files, errors.New("unable to stream url: " + err.Error())
 				}
-				defer body.Close()
-				if _, err = io.Copy(dst, body); err != nil {
-					err = fmt.Errorf("(ParseMultipartForm) io.Copy returned: %s", err.Error())
+				_, err = io.Copy(dst, body)
+				if cerr := body.Close(); err == nil && cerr != nil {
+					err = cerr // e.g. FTP transfer not confirmed complete
+				}
+				if err != nil {
+					err = fmt.Errorf("(ParseMultipartForm) url download failed: %s", err.Error())
 					return nil, files, err
 				}
 				tmpform.Name = fileName
-				tmpform.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+				hasher.SetChecksums(tmpform.Checksum)
 				files[part.FormName()] = tmpform
 
 			} else {
@@ -249,8 +277,8 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 			if util.IsValidUploadFile(part.FormName()) || isPartsFile || isSubsetFile {
 				// handle upload or parts files
 				var tmpform = files[part.FormName()]
-				md5h := md5.New()
-				dst := io.MultiWriter(tmpFile, md5h)
+				hasher := file.NewHasher()
+				dst := io.MultiWriter(tmpFile, hasher)
 				ucReader, ucErr := archive.UncompressReader(part.FormName(), part)
 				if ucErr != nil {
 					ucErr = fmt.Errorf("(ParseMultipartForm) archive.UncompressReader returned: %s", ucErr.Error())
@@ -263,7 +291,7 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 				if archive.IsValidUncompress(part.FormName()) {
 					tmpform.Name = util.StripSuffix(part.FileName())
 				}
-				tmpform.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+				hasher.SetChecksums(tmpform.Checksum)
 				files[part.FormName()] = tmpform
 			} else {
 				// handle file where md5 not needed
@@ -276,12 +304,32 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 		}
 
 	}
-	return
 }
 
-func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
-	u, _ := url.Parse(urlStr)
-	if (u.Scheme == "") || (u.Host == "") || (u.Path == "") {
+// ErrUploadURLDisabled is returned for an upload_url field when [Uploads] url=false.
+const ErrUploadURLDisabled = "upload_url is disabled on this server ([Uploads] url=false)"
+
+// urlClient fetches upload_url sources. It uses a copy of the default
+// transport (TLS verification, proxy from environment, dial and handshake
+// timeouts), waits at most urlHeaderTimeout for the response headers and has
+// no overall timeout, since remote files can be large.
+var urlClient = &http.Client{Transport: newURLTransport()}
+
+const urlHeaderTimeout = 2 * time.Minute
+
+func newURLTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = urlHeaderTimeout
+	return t
+}
+
+// ftpShutTimeout limits the wait for the server's end-of-transfer reply after
+// the data connection is closed.
+var ftpShutTimeout = time.Minute
+
+func fetchFileStream(ctx context.Context, urlStr string) (f string, r io.ReadCloser, err error) {
+	u, perr := url.Parse(urlStr)
+	if perr != nil || (u.Scheme == "") || (u.Host == "") || (u.Path == "") {
 		return "", nil, errors.New("Not a valid url: " + urlStr)
 	}
 	pathParts := strings.Split(strings.TrimRight(u.Path, "/"), "/")
@@ -289,37 +337,82 @@ func fetchFileStream(urlStr string) (f string, r io.ReadCloser, err error) {
 	cleanPath := strings.Join(pathParts, "/")
 
 	if (u.Scheme == "http") || (u.Scheme == "https") {
-		res, err := httpclient.Get(u.String(), httpclient.Header{}, nil, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 		if err != nil {
-			return "", nil, errors.New("httpclient returned: " + err.Error())
+			return "", nil, errors.New("http request: " + err.Error())
+		}
+		res, err := urlClient.Do(req)
+		if err != nil {
+			return "", nil, errors.New("http get returned: " + err.Error())
 		}
 		if res.StatusCode != 200 { //err in fetching data
-			resbody, _ := ioutil.ReadAll(res.Body)
+			resbody, _ := ioutil.ReadAll(io.LimitReader(res.Body, 4096))
+			res.Body.Close()
 			return "", nil, fmt.Errorf("url=%s, res=%s", u.String(), resbody)
 		}
 		return fileName, res.Body, err
 	} else if u.Scheme == "ftp" {
-		// set port if missing
-		ftpHost := u.Host
-		hostParts := strings.Split(u.Host, ":")
-		if len(hostParts) == 1 {
-			ftpHost = u.Host + ":21"
+		if !conf.UPLOAD_FTP {
+			return "", nil, errors.New("ftp:// sources are disabled on this server ([Uploads] ftp=false)")
 		}
-		c, _, _, err := tinyftp.Dial("tcp", ftpHost)
+		body, err := fetchFTP(ctx, u, cleanPath)
 		if err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
+			return "", nil, errors.New("ftp: " + err.Error())
 		}
-		defer c.Close()
-		if _, _, err = c.Login("", ""); err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
-		}
-		dconn, _, _, err := c.RetrieveFrom(cleanPath)
-		if err != nil {
-			return "", nil, errors.New("ftpclient returned: " + err.Error())
-		}
-		return fileName, dconn, err
+		return fileName, body, nil
 	}
 	return "", nil, errors.New("unsupported protocol scheme: " + u.Scheme)
+}
+
+// fetchFTP retrieves path anonymously in binary mode. The data connection
+// always goes to the control-connection host (the PASV address is ignored).
+// Cancelling ctx closes the connections, so pending commands and reads of
+// the returned body fail.
+func fetchFTP(ctx context.Context, u *url.URL, path string) (io.ReadCloser, error) {
+	addr := u.Host
+	if u.Port() == "" {
+		addr = net.JoinHostPort(u.Hostname(), "21")
+	}
+	c, err := ftp.Dial(addr, ftp.DialWithContext(ctx), ftp.DialWithTimeout(30*time.Second),
+		ftp.DialWithShutTimeout(ftpShutTimeout))
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { c.Quit() })
+	if err = c.Login("anonymous", "anonymous"); err != nil { // also switches to binary (TYPE I)
+		stop()
+		c.Quit()
+		return nil, err
+	}
+	resp, err := c.Retr(path)
+	stop()
+	if err != nil {
+		c.Quit()
+		return nil, err
+	}
+	b := &ftpBody{resp: resp, conn: c}
+	b.stop = context.AfterFunc(ctx, func() {
+		resp.SetDeadline(time.Now())
+		c.Quit()
+	})
+	return b, nil
+}
+
+// ftpBody is the data stream of an FTP retrieval. Close reports an error if
+// the server did not confirm a complete transfer.
+type ftpBody struct {
+	resp *ftp.Response
+	conn *ftp.ServerConn
+	stop func() bool
+}
+
+func (b *ftpBody) Read(p []byte) (int, error) { return b.resp.Read(p) }
+
+func (b *ftpBody) Close() error {
+	b.stop()
+	err := b.resp.Close()
+	b.conn.Quit()
+	return err
 }
 
 func writeChecksum(f func() hash.Hash, c chan checkSumCom) {
@@ -337,4 +430,21 @@ func writeChecksum(f func() hash.Hash, c chan checkSumCom) {
 			}
 		}
 	}()
+}
+
+// LogURI returns the request URI for the access log. The id of a
+// /preauth/{id} request works like a password, so that path is logged as
+// /preauth/<redacted> (with the query string, if any).
+func LogURI(req *http.Request) string {
+	if strings.HasPrefix(req.URL.Path, "/preauth/") {
+		uri := "/preauth/<redacted>"
+		if req.URL.RawQuery != "" {
+			uri += "?" + req.URL.RawQuery
+		}
+		return uri
+	}
+	if req.RequestURI != "" {
+		return req.RequestURI
+	}
+	return req.URL.RequestURI()
 }

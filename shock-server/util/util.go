@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/google/uuid"
 )
 
 const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz1234567890"
@@ -117,10 +118,20 @@ func CopyFile(src string, dst string) (int64, error) {
 		return 0, err
 	}
 	defer sf.Close()
-	df, err := os.Create(dst)
+	df, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return 0, err
 	}
 	defer df.Close()
 	return io.Copy(df, sf)
+}
+
+// IsUUID reports whether s is a UUID in canonical form
+// (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx, optionally prefixed with urn:uuid:).
+func IsUUID(s string) bool {
+	if len(s) != 36 && len(s) != 36+9 {
+		return false
+	}
+	_, err := uuid.Parse(s)
+	return err == nil
 }

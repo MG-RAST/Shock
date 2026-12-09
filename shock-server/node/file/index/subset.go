@@ -43,7 +43,7 @@ func CreateSubsetIndex(s *subset, oifile string, ifile string, iformat string, i
 		}
 		defer ifh.Close()
 
-		ofh, err := os.Create(tmpFilePath)
+		ofh, err := os.OpenFile(tmpFilePath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			return -1, -1, err
 		}
@@ -144,14 +144,14 @@ func CreateSubsetNodeIndexes(s *subset, cofile string, ofile string, ifile strin
 		defer ifh.Close()
 
 		var ofh *os.File
-		ofh, err = os.Create(oTmpFilePath)
+		ofh, err = os.OpenFile(oTmpFilePath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			return
 		}
 		defer ofh.Close()
 
 		var cofh *os.File
-		cofh, err = os.Create(coTmpFilePath)
+		cofh, err = os.OpenFile(coTmpFilePath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			return
 		}

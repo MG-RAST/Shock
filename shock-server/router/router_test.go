@@ -10,6 +10,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	ncon "github.com/MG-RAST/Shock/shock-server/controller/node"
 	"github.com/MG-RAST/Shock/shock-server/logger"
+	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
@@ -25,9 +26,7 @@ func init() {
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		request.SetCORSHeaders(w, r)
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -74,16 +73,34 @@ func setupRouter() chi.Router {
 }
 
 func TestCORSHeaders(t *testing.T) {
+	saved := conf.CORS_ORIGINS
+	t.Cleanup(func() { conf.CORS_ORIGINS = saved })
 	server := httptest.NewServer(setupRouter())
 	defer server.Close()
 
-	resp, err := http.Get(server.URL + "/")
-	if !assert.NoError(t, err) {
-		return
+	get := func(origin string) *http.Response {
+		req, _ := http.NewRequest("GET", server.URL+"/", nil)
+		req.Header.Set("Origin", origin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp
 	}
-	defer resp.Body.Close()
 
-	assert.Equal(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+	// no cors_origins: no CORS headers
+	conf.CORS_ORIGINS = ""
+	resp := get("https://app.example.org")
+	assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+	assert.Empty(t, resp.Header.Get("Access-Control-Allow-Methods"))
+	assert.Empty(t, resp.Header.Get("Access-Control-Allow-Headers"))
+
+	// listed origin: echoed, never "*"
+	conf.CORS_ORIGINS = "https://app.example.org"
+	resp = get("https://app.example.org")
+	assert.Equal(t, "https://app.example.org", resp.Header.Get("Access-Control-Allow-Origin"))
+	assert.Equal(t, "Origin", resp.Header.Get("Vary"))
 	assert.Equal(t, "POST, GET, PUT, DELETE, OPTIONS", resp.Header.Get("Access-Control-Allow-Methods"))
 	assert.Equal(t, "Authorization", resp.Header.Get("Access-Control-Allow-Headers"))
 	// Note: "Connection: close" is a hop-by-hop header removed by Go's HTTP transport,
@@ -174,11 +191,12 @@ func TestNodeOptionsEndpoint(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
-	// The CORS middleware intercepts OPTIONS and returns 200 with CORS headers
-	// before the route handler runs, so there is no JSON body.
+	// The CORS middleware intercepts OPTIONS and returns 200 before the route
+	// handler runs, so there is no JSON body. Without cors_origins (the
+	// default) there are no CORS headers.
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
-	assert.Equal(t, "POST, GET, PUT, DELETE, OPTIONS", resp.Header.Get("Access-Control-Allow-Methods"))
+	assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"))
+	assert.Empty(t, resp.Header.Get("Access-Control-Allow-Methods"))
 }
 
 func TestUpdateManyNotImplemented(t *testing.T) {

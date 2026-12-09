@@ -2,6 +2,7 @@ package versions
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/ioutil"
@@ -12,8 +13,9 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/node"
-	mgo "gopkg.in/mgo.v2"
-	"gopkg.in/mgo.v2/bson"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 type Version struct {
@@ -26,12 +28,10 @@ type Versions []Version
 var VersionMap = make(map[string]int)
 
 func Initialize() (err error) {
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Versions")
-	c.EnsureIndex(mgo.Index{Key: []string{"name"}, Unique: true})
+	c := db.Collection("Versions")
+	c.Indexes().CreateOne(vctx, mongo.IndexModel{Keys: bson.D{{Key: "name", Value: 1}}, Options: options.Index().SetUnique(true)})
 	var versions = new(Versions)
-	err = c.Find(bson.M{}).All(versions)
+	err = findAll(c, versions)
 	for _, v := range *versions {
 		VersionMap[v.Name] = v.Version
 	}
@@ -40,11 +40,9 @@ func Initialize() (err error) {
 
 func Print() (err error) {
 	fmt.Printf("##### Versions ####\n")
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Versions")
+	c := db.Collection("Versions")
 	var versions = new(Versions)
-	if err = c.Find(bson.M{}).All(versions); err != nil {
+	if err = findAll(c, versions); err != nil {
 		return err
 	}
 	for _, v := range *versions {
@@ -55,11 +53,9 @@ func Print() (err error) {
 }
 
 func PushVersionsToDatabase() (err error) {
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Versions")
+	c := db.Collection("Versions")
 	for k, v := range conf.VERSIONS {
-		if _, err = c.Upsert(bson.M{"name": k}, bson.M{"$set": bson.M{"name": k, "version": v}}); err != nil {
+		if _, err = c.UpdateOne(vctx, db.M{"name": k}, db.M{"$set": db.M{"name": k, "version": v}}, options.UpdateOne().SetUpsert(true)); err != nil {
 			return err
 		}
 	}
@@ -72,10 +68,8 @@ func RunVersionUpdates() (err error) {
 	dbVersionACL, ok2 := VersionMap["ACL"]
 
 	// skip version updates if database is empty / new shock deploy
-	session := db.Connection.Session.Copy()
-	c := session.DB(conf.MONGODB_DATABASE).C("Nodes")
-	num, err := c.Count()
-	session.Close()
+	c := db.Collection("Nodes")
+	num, err := c.CountDocuments(vctx, db.M{})
 	if err != nil {
 		return err
 	}
@@ -96,26 +90,24 @@ func RunVersionUpdates() (err error) {
 		}
 		if text[0] == 'y' {
 			// Checking database to see if "public" already exists in a Node's ACL's somewhere.
-			session := db.Connection.Session.Copy()
-			defer session.Close()
-			c := session.DB(conf.MONGODB_DATABASE).C("Nodes")
-			nCount, err := c.Find(bson.M{}).Count()
+			c := db.Collection("Nodes")
+			nCount, err := countOf(c, db.M{})
 			if err != nil {
 				return err
 			}
-			oCount, err := c.Find(bson.M{"acl.owner": "public"}).Count()
+			oCount, err := countOf(c, db.M{"acl.owner": "public"})
 			if err != nil {
 				return err
 			}
-			rCount, err := c.Find(bson.M{"acl.read": "public"}).Count()
+			rCount, err := countOf(c, db.M{"acl.read": "public"})
 			if err != nil {
 				return err
 			}
-			wCount, err := c.Find(bson.M{"acl.write": "public"}).Count()
+			wCount, err := countOf(c, db.M{"acl.write": "public"})
 			if err != nil {
 				return err
 			}
-			dCount, err := c.Find(bson.M{"acl.delete": "public"}).Count()
+			dCount, err := countOf(c, db.M{"acl.delete": "public"})
 			if err != nil {
 				return err
 			}
@@ -136,22 +128,20 @@ func RunVersionUpdates() (err error) {
 
 			if text[0] == 'y' {
 				fmt.Println("Updating ACL's to version 2")
-				if _, err = c.UpdateAll(bson.M{"acl.owner": ""}, bson.M{"$set": bson.M{"acl.owner": "public"}}); err != nil {
+				if _, err = c.UpdateMany(vctx, db.M{"acl.owner": ""}, db.M{"$set": db.M{"acl.owner": "public"}}); err != nil {
 					return err
 				}
-				if _, err = c.UpdateAll(bson.M{"acl.read": bson.M{"$size": 0}}, bson.M{"$push": bson.M{"acl.read": "public"}}); err != nil {
+				if _, err = c.UpdateMany(vctx, db.M{"acl.read": db.M{"$size": 0}}, db.M{"$push": db.M{"acl.read": "public"}}); err != nil {
 					return err
 				}
-				if _, err = c.UpdateAll(bson.M{"acl.write": bson.M{"$size": 0}}, bson.M{"$push": bson.M{"acl.write": "public"}}); err != nil {
+				if _, err = c.UpdateMany(vctx, db.M{"acl.write": db.M{"$size": 0}}, db.M{"$push": db.M{"acl.write": "public"}}); err != nil {
 					return err
 				}
-				if _, err = c.UpdateAll(bson.M{"acl.delete": bson.M{"$size": 0}}, bson.M{"$push": bson.M{"acl.delete": "public"}}); err != nil {
+				if _, err = c.UpdateMany(vctx, db.M{"acl.delete": db.M{"$size": 0}}, db.M{"$push": db.M{"acl.delete": "public"}}); err != nil {
 					return err
 				}
-				session := db.Connection.Session.Copy()
-				defer session.Close()
-				c := session.DB(conf.MONGODB_DATABASE).C("Versions")
-				if _, err = c.Upsert(bson.M{"name": "ACL"}, bson.M{"$set": bson.M{"name": "ACL", "version": 2}}); err != nil {
+				c := db.Collection("Versions")
+				if _, err = c.UpdateOne(vctx, db.M{"name": "ACL"}, db.M{"$set": db.M{"name": "ACL", "version": 2}}, options.UpdateOne().SetUpsert(true)); err != nil {
 					return err
 				}
 				fmt.Println("ACL schema version 2 update complete.")
@@ -180,11 +170,9 @@ func RunVersionUpdates() (err error) {
 			text, _ = consoleReader.ReadString('\n')
 		}
 		if text[0] == 'y' {
-			session := db.Connection.Session.Copy()
-			defer session.Close()
-			c := session.DB(conf.MONGODB_DATABASE).C("Nodes")
+			c := db.Collection("Nodes")
 			fmt.Println("Updating Nodes to version 2")
-			if _, err = c.UpdateAll(bson.M{}, bson.M{"$unset": bson.M{"public": 1}}); err != nil {
+			if _, err = c.UpdateMany(vctx, db.M{}, db.M{"$unset": db.M{"public": 1}}); err != nil {
 				return err
 			}
 			fmt.Println("Node schema version 2 update complete.")
@@ -209,14 +197,19 @@ func RunVersionUpdates() (err error) {
 			// query for parts nodes with no md5sum
 			var n = new(node.Node)
 			updated := 0
-			query := bson.M{"$and": []bson.M{bson.M{"type": "parts"}, bson.M{"file.checksum.md5": bson.M{"$exists": false}}}}
+			query := db.M{"$and": []db.M{db.M{"type": "parts"}, db.M{"file.checksum.md5": db.M{"$exists": false}}}}
 			// get node iter
-			session := db.Connection.Session.Copy()
-			defer session.Close()
-			c := session.DB(conf.MONGODB_DATABASE).C("Nodes")
-			iter := c.Find(query).Iter()
-			defer iter.Close()
-			for iter.Next(n) {
+			c := db.Collection("Nodes")
+			cur, err := c.Find(vctx, query)
+			if err != nil {
+				return err
+			}
+			defer cur.Close(vctx)
+			for cur.Next(vctx) {
+				n = new(node.Node)
+				if err = cur.Decode(n); err != nil {
+					return err
+				}
 				//fmt.Println("Processing node: " + n.Id)
 				pfile, perr := ioutil.ReadFile(n.Path() + "/parts/parts.json")
 				// have file and no parts in node document - fix it
@@ -225,13 +218,19 @@ func RunVersionUpdates() (err error) {
 					if err = json.Unmarshal(pfile, &pl); err != nil {
 						return err
 					}
+					n.Parts = pl
+					if err = n.Save(); err != nil {
+						return fmt.Errorf("node %s: %w", n.Id, err)
+					}
+					// remove the parts file only once the node holds the list
 					if err = os.RemoveAll(n.Path() + "/parts/parts.json"); err != nil {
 						return err
 					}
-					n.Parts = pl
-					n.Save()
 					updated += 1
 				}
+			}
+			if err = cur.Err(); err != nil {
+				return err
 			}
 			fmt.Println(fmt.Sprintf("Node schema version 3 update complete, updated %d nodes.", updated))
 		} else {
@@ -262,18 +261,23 @@ func RunVersionUpdates() (err error) {
 			// query for all nodes with a file md5sum
 			var n = new(node.Node)
 			updated := 0
-			query := bson.M{"$and": []bson.M{bson.M{"file.checksum.md5": bson.M{"$exists": true}}, bson.M{"file.checksum.md5": bson.M{"$ne": ""}}}}
+			query := db.M{"$and": []db.M{db.M{"file.checksum.md5": db.M{"$exists": true}}, db.M{"file.checksum.md5": db.M{"$ne": ""}}}}
 			// get node iter
-			session := db.Connection.Session.Copy()
-			defer session.Close()
-			c := session.DB(conf.MONGODB_DATABASE).C("Nodes")
-			iter := c.Find(query).Iter()
-			defer iter.Close()
-			for iter.Next(n) {
+			c := db.Collection("Nodes")
+			cur, err := c.Find(vctx, query)
+			if err != nil {
+				return err
+			}
+			defer cur.Close(vctx)
+			for cur.Next(vctx) {
+				n = new(node.Node)
+				if err = cur.Decode(n); err != nil {
+					return err
+				}
 				//fmt.Println("Processing node: " + n.Id)
 				if ftext[0] == 'y' {
 					// update file info from disk
-					if fileStat, ferr := os.Stat(n.FilePath()); ferr == nil {
+					if fileStat, ferr := n.StatLocalData(); ferr == nil {
 						n.File.CreatedOn = fileStat.ModTime()
 					} else {
 						n.File.CreatedOn = time.Now()
@@ -296,8 +300,13 @@ func RunVersionUpdates() (err error) {
 					}
 					n.Indexes[idxtype] = idxinfo
 				}
-				n.Save()
+				if err = n.Save(); err != nil {
+					return fmt.Errorf("node %s: %w", n.Id, err)
+				}
 				updated += 1
+			}
+			if err = cur.Err(); err != nil {
+				return err
 			}
 			fmt.Println(fmt.Sprintf("Node schema version 4 update complete, updated %d nodes.", updated))
 		} else {
@@ -307,4 +316,20 @@ func RunVersionUpdates() (err error) {
 	}
 
 	return
+}
+
+// vctx is used for schema upgrades, which may run for a long time on large databases.
+var vctx = context.Background()
+
+func findAll(c *mongo.Collection, versions *Versions) error {
+	cur, err := c.Find(vctx, db.M{})
+	if err != nil {
+		return err
+	}
+	return cur.All(vctx, versions)
+}
+
+func countOf(c *mongo.Collection, q db.M) (int, error) {
+	n, err := c.CountDocuments(vctx, q)
+	return int(n), err
 }

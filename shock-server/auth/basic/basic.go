@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/user"
 )
@@ -88,15 +89,25 @@ func Auth(header string) (u *user.User, err error) {
 
 	// Use mock if provided
 	if MockFindByUsernamePassword != nil {
-		return MockFindByUsernamePassword(username, password)
+		u, err = MockFindByUsernamePassword(username, password)
+	} else {
+		u, err = user.FindByUsernamePassword(username, password)
 	}
-
-	u, err = user.FindByUsernamePassword(username, password)
 	if err != nil {
-		if conf.DEBUG_AUTH {
-			err = fmt.Errorf("(Basic/Auth) user.FindByUsernamePassword returned: %s", err.Error())
+		// well-formed header, but no user matches the username and password
+		if db.IsNotFound(err) {
+			if conf.AUTH_GLOBUS_TOKEN_URL != "" && conf.AUTH_GLOBUS_PROFILE_URL != "" {
+				// globus also takes Basic headers: the user may exist
+				// only there, so this rejection must not win over a
+				// globus outage
+				return nil, e.ErrInvalidCredentials
+			}
+			return nil, e.ErrCredentialsRejected
 		}
-		return
+		if conf.DEBUG_AUTH {
+			return nil, fmt.Errorf("(Basic/Auth) user.FindByUsernamePassword returned: %w: %s", e.ErrAuthUnavailable, err.Error())
+		}
+		return nil, fmt.Errorf("(basic) MongoDB: %w: %s", e.ErrAuthUnavailable, err.Error())
 	}
 	return
 }

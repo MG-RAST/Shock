@@ -3,15 +3,18 @@ package conf
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"io/ioutil"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/MG-RAST/golib/goconfig/config"
 	"gopkg.in/yaml.v2"
 )
 
@@ -96,7 +99,7 @@ type idxOpts struct {
 	sparse   bool
 }
 
-//const VERSION string = "[% VERSION %]"
+// const VERSION string = "[% VERSION %]"
 var VERSION string
 
 var VERSIONS = map[string]int{
@@ -112,6 +115,8 @@ var (
 	ADMIN_EMAIL string
 	ADMIN_USERS string
 	AdminUsers  []string
+	DELEGATES   string
+	Delegates   []string
 
 	// Permissions for anonymous user
 	ANON_READ   bool
@@ -123,6 +128,12 @@ var (
 	API_PORT int
 	API_URL  string // for external address only
 
+	// CORS: comma-separated list of allowed origins; empty sends no CORS headers
+	CORS_ORIGINS string
+
+	// Debug
+	DEBUG_PPROF bool // serve net/http/pprof on API_IP:6060
+
 	// Auth
 	AUTH_BASIC              bool
 	AUTH_GLOBUS_TOKEN_URL   string
@@ -133,6 +144,10 @@ var (
 	AUTH_OAUTH              = make(map[string]string)
 	OAUTH_DEFAULT           string // first value in AUTH_OAUTH_URL_STR
 	USE_AUTH                bool
+
+	// BV-BRC tokens and Shock-local service accounts
+	AUTH_BVBRC               bool
+	AUTH_SERVICE_TOKENS_FILE string
 
 	// Default Chunksize for size virtual index
 	CHUNK_SIZE int64 = 1048576
@@ -159,6 +174,7 @@ var (
 	MONGODB_DATABASE          string
 	MONGODB_USER              string
 	MONGODB_PASSWORD          string
+	MONGODB_PASSWORD_FILE     string // file holding the MongoDB password (preferred over password)
 	MONGODB_ATTRIBUTE_INDEXES string
 
 	// Node Indices
@@ -187,15 +203,23 @@ var (
 	// change behavior of system from cache to backend store
 	//IS_CACHE   bool   //
 	PATH_CACHE        string //   path to cache directory, default is PATH_DATA
+	HOST_MODE         string // [Cache] host_mode: HostModeMaster (default) or HostModeCache, see checkHostMode
 	MIN_REPLICA_COUNT int    // minimum number of Locations required before enabling delete of local file in DATA_PATH
 	NODE_MIGRATION    bool   // if true shock server will attempt to migrate data to remote Locations (see locations.yaml)
 	NODE_DATA_REMOVAL bool   // if true shock server will attempt to remove local if at least MIN_REPLICA_COUNT copies exist
 
 	// Cache TTL and auto-upload settings
 	CACHE_TTL        string // TTL for cache items, e.g., "24H", "7D"
+	UPLOAD_FTP       bool   // allow upload_url with ftp:// sources
+	UPLOAD_URL       bool   // allow the server to fetch remote URLs (upload_url)
+	DOWNLOAD_POST    bool   // allow the download_post feature
 	AUTO_UPLOAD      bool   // enable automatic upload to remote location
 	DEFAULT_LOCATION string // location ID for auto-upload target
 	UPLOAD_WORKERS   int    // number of concurrent upload workers
+
+	// Cache eviction for space
+	CACHE_HIGH_WATERMARK int // usage (percent) of the cache filesystem at which copies are evicted for space
+	CACHE_LOW_WATERMARK  int // usage (percent) at which eviction for space stops
 
 	// internal config control
 	FAKE_VAR = false
@@ -204,6 +228,24 @@ var (
 // Initialize is an explicit init. Enables outside use
 // of shock-server packages. Parses config and populates
 // the conf variables.
+// MongoHostsForDisplay returns [Mongodb] hosts for output and logs, with the
+// password of a mongodb:// or mongodb+srv:// connection string masked.
+func MongoHostsForDisplay() string {
+	h := MONGODB_HOSTS
+	scheme, rest, ok := strings.Cut(h, "://")
+	if !ok || (scheme != "mongodb" && scheme != "mongodb+srv") {
+		return h
+	}
+	at := strings.LastIndex(rest, "@")
+	if slash := strings.Index(rest, "/"); at < 0 || (slash >= 0 && slash < at) {
+		return h
+	}
+	if user, _, hasPw := strings.Cut(rest[:at], ":"); hasPw {
+		return scheme + "://" + user + ":xxxxx" + rest[at:]
+	}
+	return h
+}
+
 func Initialize() (err error) {
 
 	USE_CONFIG := true
@@ -224,13 +266,13 @@ func Initialize() (err error) {
 		}
 	}
 
-	var c *config.Config = nil
+	var c *INI = nil
 	if CONFIG_FILE == "" && USE_CONFIG { // use a default config file if none is specified
 		CONFIG_FILE = "/etc/shock.d/shock-server.conf"
 		fmt.Printf("Using default file: [%s].\n", CONFIG_FILE)
 	}
 	if CONFIG_FILE != "" && USE_CONFIG {
-		c, err = config.ReadDefault(CONFIG_FILE)
+		c, err = ReadINI(CONFIG_FILE)
 		if err != nil {
 			return errors.New("error reading conf file: " + err.Error())
 		}
@@ -238,7 +280,7 @@ func Initialize() (err error) {
 
 	} else {
 		fmt.Printf("No config file specified.\n")
-		c = config.NewDefault()
+		c = NewINI()
 	}
 
 	CONFIG_PATH := path.Dir(CONFIG_FILE)
@@ -312,6 +354,9 @@ func Bool(s string) bool {
 // Print prints the configuration loads to stdout
 func Print() {
 	fmt.Printf("####### Anonymous ######\nread:\t%v\nwrite:\t%v\ndelete:\t%v\n\n", ANON_READ, ANON_WRITE, ANON_DELETE)
+	if AUTH_BVBRC || AUTH_SERVICE_TOKENS_FILE != "" {
+		fmt.Printf("##### Auth #####\nbvbrc:\t%v\nservice_tokens_file:\t%s\n\n", AUTH_BVBRC, AUTH_SERVICE_TOKENS_FILE)
+	}
 	if (AUTH_GLOBUS_TOKEN_URL != "" && AUTH_GLOBUS_PROFILE_URL != "") || len(AUTH_OAUTH) > 0 {
 		fmt.Printf("##### Auth #####\n")
 		if AUTH_GLOBUS_TOKEN_URL != "" && AUTH_GLOBUS_PROFILE_URL != "" {
@@ -325,7 +370,7 @@ func Print() {
 			fmt.Printf("\n")
 		}
 	}
-	fmt.Printf("##### Admin #####\nusers:\t%s\n\n", ADMIN_USERS)
+	fmt.Printf("##### Admin #####\nusers:\t%s\ndelegates:\t%s\n\n", ADMIN_USERS, DELEGATES)
 	fmt.Printf("##### Paths #####\nsite:\t%s\ndata:\t%s\nlogs:\t%s\nlocal_paths:\t%s\ncache_path:\t%s\n\n", PATH_SITE, PATH_DATA, PATH_LOGS, PATH_LOCAL, PATH_CACHE)
 	if SSL {
 		fmt.Printf("##### SSL enabled #####\n")
@@ -333,7 +378,7 @@ func Print() {
 	} else {
 		fmt.Printf("##### SSL disabled #####\n\n")
 	}
-	fmt.Printf("##### Mongodb #####\nhost(s):\t%s\ndatabase:\t%s\nattribute_indexes:\t%s\n\n", MONGODB_HOSTS, MONGODB_DATABASE, MONGODB_ATTRIBUTE_INDEXES)
+	fmt.Printf("##### Mongodb #####\nhost(s):\t%s\ndatabase:\t%s\nattribute_indexes:\t%s\n\n", MongoHostsForDisplay(), MONGODB_DATABASE, MONGODB_ATTRIBUTE_INDEXES)
 	fmt.Printf("##### Address #####\nip:\t%s\nport:\t%d\n\n", API_IP, API_PORT)
 	if LOG_PERF {
 		fmt.Printf("##### PerfLog enabled #####\n\n")
@@ -348,8 +393,8 @@ func Print() {
 	fmt.Printf("##### Max Revisions #####\nmax_revisions:\t%d\n\n", MAX_REVISIONS)
 	fmt.Printf("##### Node migration #####\nnode_migration::\t%t\n\n", NODE_MIGRATION)
 	fmt.Printf("##### Node file deletion (after migration) #####\nnode_data_removal::\t%t\n\n", NODE_DATA_REMOVAL)
-	if CACHE_TTL != "" {
-		fmt.Printf("##### Cache TTL #####\ncache_ttl:\t%s\n\n", CACHE_TTL)
+	if PATH_CACHE != "" {
+		fmt.Printf("##### Cache #####\nhost_mode:\t%s\ncache_ttl:\t%s\ncache_high_watermark:\t%d%%\ncache_low_watermark:\t%d%%\n\n", HOST_MODE, CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK)
 	}
 	if AUTO_UPLOAD {
 		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, DEFAULT_LOCATION, UPLOAD_WORKERS)
@@ -357,27 +402,31 @@ func Print() {
 	fmt.Printf("API_PORT: %d\n", API_PORT)
 }
 
-func GetConfiguration(c *config.Config) (c_store *Config_store, err error) {
+func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store = NewCS(c)
 
 	// Admin
 	c_store.AddString(&ADMIN_EMAIL, "", "Admin", "email", "", "")
 	c_store.AddString(&ADMIN_USERS, "", "Admin", "users", "", "")
+	c_store.AddString(&DELEGATES, "", "Admin", "delegates", "", "users that may create nodes owned by another user (POST /node owner=<username>)")
 
 	// Access-Control
 	c_store.AddBool(&ANON_READ, true, "Anonymous", "read", "", "")
-	c_store.AddBool(&ANON_WRITE, true, "Anonymous", "write", "", "")
-	c_store.AddBool(&ANON_DELETE, true, "Anonymous", "delete", "", "")
+	c_store.AddBool(&ANON_WRITE, false, "Anonymous", "write", "", "")
+	c_store.AddBool(&ANON_DELETE, false, "Anonymous", "delete", "", "")
 
 	// Address
 	c_store.AddString(&API_IP, "0.0.0.0", "Address", "api-ip", "", "")
 	c_store.AddInt(&API_PORT, 7445, "Address", "api-port", "", "")
+	c_store.AddString(&CORS_ORIGINS, "", "Address", "cors_origins", "", "comma-separated list of origins allowed for CORS; empty sends no CORS headers")
 
 	// URLs
 	c_store.AddString(&API_URL, "http://localhost", "External", "api-url", "", "")
 
 	// Auth
 	c_store.AddBool(&AUTH_BASIC, false, "Auth", "basic", "", "")
+	c_store.AddBool(&AUTH_BVBRC, false, "Auth", "bvbrc", "", "accept signed BV-BRC tokens (Authorization: OAuth|Bearer <token>)")
+	c_store.AddString(&AUTH_SERVICE_TOKENS_FILE, "", "Auth", "service_tokens_file", "", "file of \"<name> <sha256 of secret>\" lines for Shock-local service accounts; mode 0600")
 	c_store.AddString(&AUTH_GLOBUS_TOKEN_URL, "", "Auth", "globus_token_url", "", "")
 	c_store.AddString(&AUTH_GLOBUS_PROFILE_URL, "", "Auth", "globus_profile_url", "", "")
 	c_store.AddString(&AUTH_OAUTH_URL_STR, "", "Auth", "oauth_urls", "", "")
@@ -402,11 +451,12 @@ func GetConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	c_store.AddString(&MONGODB_DATABASE, "ShockDB", "Mongodb", "database", "", "")
 	c_store.AddString(&MONGODB_HOSTS, "mongo", "Mongodb", "hosts", "", "")
 	c_store.AddString(&MONGODB_PASSWORD, "", "Mongodb", "password", "", "")
+	c_store.AddString(&MONGODB_PASSWORD_FILE, "", "Mongodb", "password_file", "", "file containing the MongoDB password")
 	c_store.AddString(&MONGODB_USER, "", "Mongodb", "user", "", "")
 
 	// parse Node-Indices
 	NODE_IDXS = map[string]idxOpts{}
-	nodeIdx, _ := c.Options("Node-Indices")
+	nodeIdx := c.Keys("Node-Indices")
 	for _, opt := range nodeIdx {
 		val, _ := c.String("Node-Indices", opt)
 		opts := idxOpts{}
@@ -439,12 +489,18 @@ func GetConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	c_store.AddString(&PATH_SITE, "/usr/local/shock/site", "Paths", "site", "", "")
 	c_store.AddString(&PATH_DATA, "/usr/local/shock/data", "Paths", "data", "", "")
 	c_store.AddString(&PATH_LOGS, "/var/log/shock", "Paths", "logs", "", "")
-	c_store.AddString(&PATH_LOCAL, "/var/tmp", "Paths", "local_paths", "", "")
+	c_store.AddString(&PATH_LOCAL, "", "Paths", "local_paths", "", "comma separated directories that path uploads may import from; empty disables path uploads")
 	c_store.AddString(&PATH_PIDFILE, "", "Paths", "pidfile", "", "")
 
 	// cache
 	c_store.AddString(&PATH_CACHE, "", "Cache", "cache_path", "", "cache directory path, default is nil, if this is set the system will function as a cache")
-	c_store.AddString(&CACHE_TTL, "", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D")
+	c_store.AddString(&HOST_MODE, HostModeMaster, "Cache", "host_mode", "", "master (default): data files fetched from a Shock location become regular files in the data directory; cache: they go to cache_path, with symlinks in the data directory (needs cache_path)")
+	c_store.AddString(&CACHE_TTL, "24H", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D, 30M or a number of hours")
+	c_store.AddInt(&CACHE_HIGH_WATERMARK, 95, "Cache", "cache_high_watermark", "", "usage (percent) of the cache filesystem at which cached copies are evicted for space, least recently used first")
+	c_store.AddInt(&CACHE_LOW_WATERMARK, 90, "Cache", "cache_low_watermark", "", "usage (percent) of the cache filesystem at which eviction for space stops")
+	c_store.AddBool(&UPLOAD_FTP, false, "Uploads", "ftp", "", "allow upload_url with ftp:// sources (anonymous, binary mode)")
+	c_store.AddBool(&UPLOAD_URL, false, "Uploads", "url", "", "allow the server to fetch remote URLs (upload_url)")
+	c_store.AddBool(&DOWNLOAD_POST, false, "Uploads", "download_post", "", "allow download_post (server sends node files to a remote URL)")
 	c_store.AddBool(&AUTO_UPLOAD, false, "Cache", "auto_upload", "", "enable automatic upload to remote location after file upload")
 	c_store.AddString(&DEFAULT_LOCATION, "", "Cache", "default_location", "", "location ID for auto-upload target")
 	c_store.AddInt(&UPLOAD_WORKERS, 4, "Cache", "upload_workers", "", "number of concurrent upload workers")
@@ -453,6 +509,9 @@ func GetConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	c_store.AddInt(&MIN_REPLICA_COUNT, 2, "Migrate", "min_replica_count", "", "minimum number of locations required before enabling local Node file deletion")
 	c_store.AddBool(&NODE_MIGRATION, false, "Migrate", "node_migration", "", "migrate nodes to remote locations")
 	c_store.AddBool(&NODE_DATA_REMOVAL, false, "Migrate", "node_data_removal", "", "remove data for nodes with at least MIN_REPLICA_COUNT copies")
+
+	// Debug
+	c_store.AddBool(&DEBUG_PPROF, false, "Debug", "pprof", "", "serve net/http/pprof on api-ip:6060")
 
 	// SSL
 	c_store.AddBool(&SSL, false, "SSL", "enable", "", "")
@@ -469,7 +528,17 @@ func GetConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	c_store.AddBool(&SHOW_HELP, false, "Other", "help", "show usage", "")
 	c_store.AddBool(&DEBUG_AUTH, false, "Other", "debug_auth", "", "for debugging purposes, returns more detailed reasons for rejected auth")
 
+	if err = c_store.CheckKeys(); err != nil {
+		return
+	}
 	c_store.Parse()
+	// whether host_mode was given, in the config file or on the command line
+	hostModeGiven = c != nil && c.Has("Cache", "host_mode")
+	c_store.Fs.Visit(func(f *flag.Flag) {
+		if f.Name == "host_mode" {
+			hostModeGiven = true
+		}
+	})
 	return
 }
 
@@ -478,6 +547,14 @@ func ParseConfiguration() (err error) {
 	if ADMIN_USERS != "" {
 		for _, name := range strings.Split(ADMIN_USERS, ",") {
 			AdminUsers = append(AdminUsers, strings.TrimSpace(name))
+		}
+	}
+
+	// get delegates
+	Delegates = nil
+	for _, name := range strings.Split(DELEGATES, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			Delegates = append(Delegates, name)
 		}
 	}
 
@@ -509,11 +586,163 @@ func ParseConfiguration() (err error) {
 	PATH_SITE = CleanPath(PATH_SITE)
 	PATH_DATA = CleanPath(PATH_DATA)
 	PATH_LOGS = CleanPath(PATH_LOGS)
-	PATH_LOCAL = CleanPath(PATH_LOCAL)
+	PATH_LOCAL = CleanPathList(PATH_LOCAL)
 	PATH_PIDFILE = CleanPath(PATH_PIDFILE)
 	PATH_CACHE = CleanPath(PATH_CACHE)
 
+	if PATH_CACHE != "" {
+		if err = checkCacheSettings(); err != nil {
+			return
+		}
+	}
+
+	if err = checkHostMode(); err != nil {
+		return
+	}
+
+	if err = checkLocalPaths(); err != nil {
+		return
+	}
+
 	return
+}
+
+// checkLocalPaths refuses a local_paths entry that contains or lies inside
+// the data path or the cache path: a path upload could import Shock's own
+// files (other nodes' data), and move_file or keep_file would hand them to
+// the importing user. Entries and paths are compared as configured and with
+// symlinks resolved. Relative entries are ignored, as for path uploads.
+func checkLocalPaths() error {
+	for _, l := range strings.Split(PATH_LOCAL, ",") {
+		l = strings.TrimSpace(l)
+		if !filepath.IsAbs(l) {
+			continue
+		}
+		for _, p := range []struct{ name, path string }{{"data", PATH_DATA}, {"cache_path", PATH_CACHE}} {
+			if p.path == "" {
+				continue
+			}
+			if pathsOverlap(l, p.path) {
+				return fmt.Errorf("invalid [Paths] local_paths entry %q: it contains or lies inside the %s directory %q; path uploads must not reach Shock's own files", l, p.name, p.path)
+			}
+		}
+	}
+	return nil
+}
+
+// pathsOverlap reports whether a and b (absolute) are equal or one lies below
+// the other, compared cleaned and, where they exist, with symlinks resolved.
+func pathsOverlap(a, b string) bool {
+	below := func(x, y string) bool {
+		return x == y || y == string(filepath.Separator) || strings.HasPrefix(x, y+string(filepath.Separator))
+	}
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if below(a, b) || below(b, a) {
+		return true
+	}
+	ra, aerr := filepath.EvalSymlinks(a)
+	rb, berr := filepath.EvalSymlinks(b)
+	if aerr != nil {
+		ra = a
+	}
+	if berr != nil {
+		rb = b
+	}
+	return below(ra, rb) || below(rb, ra)
+}
+
+// Values of [Cache] host_mode.
+const (
+	HostModeMaster = "master"
+	HostModeCache  = "cache"
+)
+
+// hostModeGiven reports whether [Cache] host_mode was set in the config file
+// or on the command line; set by GetConfiguration.
+var hostModeGiven bool
+
+// HostModeNotice returns the line to log at startup if a cache_path is set
+// but host_mode is not given (it defaults to master), "" otherwise.
+func HostModeNotice() string {
+	if PATH_CACHE == "" || hostModeGiven {
+		return ""
+	}
+	return "[Cache] host_mode is not set: data files fetched from Shock locations are stored as regular files in the data directory (host_mode=master) and are not evicted; set host_mode=cache to keep them in cache_path"
+}
+
+// checkHostMode validates [Cache] host_mode: HostModeMaster or HostModeCache,
+// the latter only with a cache_path.
+func checkHostMode() error {
+	switch HOST_MODE {
+	case HostModeMaster:
+		return nil
+	case HostModeCache:
+		if PATH_CACHE == "" {
+			return fmt.Errorf("invalid [Cache] host_mode %q: needs [Cache] cache_path", HOST_MODE)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid [Cache] host_mode %q: use %q or %q", HOST_MODE, HostModeMaster, HostModeCache)
+}
+
+// checkCacheSettings validates the [Cache] settings used with a cache_path:
+// cache_ttl must parse to a positive duration (the reaper, and with it the
+// eviction for space, would not run otherwise) and the watermarks must
+// satisfy 1 <= cache_low_watermark < cache_high_watermark <= 100.
+func checkCacheSettings() error {
+	if ParseTTL(CACHE_TTL) <= 0 {
+		return fmt.Errorf("invalid [Cache] cache_ttl %q: expected a positive duration such as 24H, 7D, 30M or a number of hours", CACHE_TTL)
+	}
+	if CACHE_LOW_WATERMARK < 1 || CACHE_LOW_WATERMARK >= CACHE_HIGH_WATERMARK || CACHE_HIGH_WATERMARK > 100 {
+		return fmt.Errorf("invalid [Cache] watermarks: need 1 <= cache_low_watermark (%d) < cache_high_watermark (%d) <= 100", CACHE_LOW_WATERMARK, CACHE_HIGH_WATERMARK)
+	}
+	return nil
+}
+
+// TTLRegex matches a cache TTL: a number with unit M, H or D, or a plain
+// number of hours (the format of cache_ttl in older configurations).
+var TTLRegex = regexp.MustCompile(`^(\d+)(M|H|D)?$`)
+
+// ParseTTL parses a TTL string like "24H", "7D", "30M" into a time.Duration;
+// a plain number ("1") means hours. It returns 0 for anything else, also for
+// a value too large for a time.Duration (about 292 years).
+func ParseTTL(ttlStr string) time.Duration {
+	matches := TTLRegex.FindStringSubmatch(ttlStr)
+	if matches == nil {
+		return 0
+	}
+	value, err := strconv.ParseInt(matches[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	var unit time.Duration
+	switch matches[2] {
+	case "M":
+		unit = time.Minute
+	case "H", "":
+		unit = time.Hour
+	case "D":
+		unit = 24 * time.Hour
+	default:
+		return 0
+	}
+	if value > int64(math.MaxInt64/unit) {
+		return 0
+	}
+	return time.Duration(value) * unit
+}
+
+// IsDelegate reports whether username is listed in [Admin] delegates.
+func IsDelegate(username string) bool {
+	if username == "" {
+		return false
+	}
+	for _, d := range Delegates {
+		if d == username {
+			return true
+		}
+	}
+	return false
 }
 
 func CleanPath(p string) string {
@@ -521,6 +750,19 @@ func CleanPath(p string) string {
 		p, _ = filepath.Abs(p)
 	}
 	return p
+}
+
+// CleanPathList cleans each entry of a comma separated path list on its own.
+// Empty entries are dropped; relative entries are kept relative.
+func CleanPathList(list string) string {
+	var cleaned []string
+	for _, p := range strings.Split(list, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			cleaned = append(cleaned, filepath.Clean(p))
+		}
+	}
+	return strings.Join(cleaned, ",")
 }
 
 // readYAMLConfig read a YAML style config file with Shock configuration

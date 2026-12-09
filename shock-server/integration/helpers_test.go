@@ -16,7 +16,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/user"
-	"github.com/MG-RAST/golib/goconfig/config"
 )
 
 var (
@@ -124,7 +123,7 @@ func TestMain(m *testing.M) {
 	// Read settings from the server config file (shared single source of truth)
 	// when SHOCK_CONFIG is set; otherwise fall back to env vars / defaults.
 	if configFile := os.Getenv("SHOCK_CONFIG"); configFile != "" {
-		c, err := config.ReadDefault(configFile)
+		c, err := conf.ReadINI(configFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: reading config %s: %s\n", configFile, err.Error())
 			os.Exit(1)
@@ -167,25 +166,33 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	// Seed test users with known passwords
-	u1, err := user.New("test_user1", "password1", false)
+	// Seed test users with known passwords; reuse them if the database already
+	// has them (e.g. a restored test database).
+	u1, err := seedTestUser("test_user1", "password1")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: creating test_user1: %s\n", err.Error())
 		os.Exit(1)
 	}
 	user1UUID = u1.Uuid
 
-	u2, err := user.New("test_user2", "password2", false)
+	u2, err := seedTestUser("test_user2", "password2")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: creating test_user2: %s\n", err.Error())
 		os.Exit(1)
 	}
 	user2UUID = u2.Uuid
 
+	// The server creates the admin user without a password; basic auth needs one.
+	admin, err := seedAdminPassword("test_admin", "password-admin")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: setting test_admin password: %s\n", err.Error())
+		os.Exit(1)
+	}
+
 	// Build auth headers
-	adminAuth = basicAuth("test_admin", "")
-	user1Auth = basicAuth("test_user1", "password1")
-	user2Auth = basicAuth("test_user2", "password2")
+	adminAuth = basicAuth(admin.Username, admin.Password)
+	user1Auth = basicAuth(u1.Username, u1.Password)
+	user2Auth = basicAuth(u2.Username, u2.Password)
 
 	// 4. Run tests
 	code := m.Run()
@@ -193,6 +200,39 @@ func TestMain(m *testing.M) {
 	// 5. Cleanup: drop test database
 	db.Drop()
 	os.Exit(code)
+}
+
+// seedTestUser returns the user with the given username, creating it with
+// password if it does not exist. An existing user keeps its uuid and password.
+func seedTestUser(username, password string) (*user.User, error) {
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	u := &user.User{}
+	err := db.Collection("Users").FindOne(ctx, db.M{"username": username}).Decode(u)
+	if err == nil {
+		return u, nil
+	}
+	if !db.IsNotFound(err) {
+		return nil, err
+	}
+	return user.New(username, password, false)
+}
+
+// seedAdminPassword sets password on the admin user if it has none (creating
+// the user if the server has not) and returns the user.
+func seedAdminPassword(username, password string) (*user.User, error) {
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	c := db.Collection("Users")
+	if _, err := c.UpdateOne(ctx, db.M{"username": username, "password": ""}, db.M{"$set": db.M{"password": password}}); err != nil {
+		return nil, err
+	}
+	u := &user.User{}
+	err := c.FindOne(ctx, db.M{"username": username}).Decode(u)
+	if db.IsNotFound(err) {
+		return user.New(username, password, true)
+	}
+	return u, err
 }
 
 // waitForServer polls the server root endpoint until it responds or timeout

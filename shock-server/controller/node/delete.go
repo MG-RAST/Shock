@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -11,7 +12,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/go-chi/chi/v5"
-	mgo "gopkg.in/mgo.v2"
+	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 // DELETE: /node/{id}
@@ -37,7 +38,7 @@ func (cr *NodeController) Delete(w http.ResponseWriter, r *http.Request) {
 	// Load node by id
 	n, err := node.Load(id)
 	if err != nil {
-		if err == mgo.ErrNotFound {
+		if db.IsNotFound(err) {
 			logger.Error("err@node_Delete: (node.Load) id=" + id + ": " + e.NodeNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 			return
@@ -61,6 +62,13 @@ func (cr *NodeController) Delete(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := n.Delete(); err == nil {
 		responder.RespondOK(w, r)
+	} else if err.Error() == e.NodeReferenced {
+		logger.Error("err@node_Delete: (node.Delete) id=" + id + ": " + err.Error())
+		responder.RespondWithError(w, r, http.StatusConflict, e.NodeReferenced)
+	} else if errors.Is(err, node.ErrDataFileMissing) {
+		err_msg := "err@node_Delete: (node.Delete) " + err.Error()
+		logger.Error(err_msg)
+		responder.RespondWithError(w, r, http.StatusConflict, err_msg)
 	} else {
 		err_msg := "err@node_Delete: (node.Delete) " + err.Error()
 		logger.Error(err_msg)

@@ -84,8 +84,13 @@ type NodeLock struct {
 	IsLocked  bool      `bson:"-" json:"locked"`
 	Updated   time.Time `bson:"-" json:"updated_on"`
 	writeLock chan int
+	// waiters counts the LockNode calls that hold a reference to this lock
+	// but have not got it yet; the entry is not dropped while it is non-zero.
+	waiters int
 }
 
+// lock waits for the ticket of n; the caller sets IsLocked under the
+// NodeLocker mutex.
 func (n *NodeLock) lock() (err error) {
 	if lockDebug {
 		fmt.Printf("start NodeLock.lock gid=%d node=%s\n", getGID(), n.Id)
@@ -96,8 +101,6 @@ func (n *NodeLock) lock() (err error) {
 		err = fmt.Errorf("Timeout!! Waited 30 mins on lock for node %s", n.Id)
 		return
 	}
-	n.IsLocked = true
-	n.Updated = time.Now()
 	if lockDebug {
 		fmt.Printf("end NodeLock.lock gid=%d node=%s\n", getGID(), n.Id)
 	}
@@ -108,18 +111,65 @@ func (n *NodeLock) unlock() {
 	if lockDebug {
 		fmt.Printf("start NodeLock.unlock gid=%d node=%s\n", getGID(), n.Id)
 	}
-	n.IsLocked = false
-	n.Updated = time.Now()
-	n.writeLock <- 1 // Release the ticket
+	// Release the ticket. A lock that is free already keeps its ticket and
+	// its state; waiting here would block the whole lock manager.
+	select {
+	case n.writeLock <- 1:
+		n.IsLocked = false
+		n.Updated = time.Now()
+	default:
+		if logger.Log != nil {
+			logger.Errorf("(NodeLock) unlock of node %s that is not locked", n.Id)
+		}
+	}
 	if lockDebug {
 		fmt.Printf("end NodeLock.unlock gid=%d node=%s\n", getGID(), n.Id)
 	}
 }
 
+// get returns the lock of id, creating it if missing; l must be locked.
+func (l *NodeLocker) get(id string) *NodeLock {
+	n, ok := l.nodes[id]
+	if !ok { // may happen if shock restarted
+		n = NewNodeLock(id)
+		l.nodes[id] = n
+	}
+	return n
+}
+
+// LockNode waits for the lock of id. While it waits, the entry of id stays
+// in the map (Remove and RemoveOld skip it), so that a later LockNode of id
+// waits for the same lock instead of creating a new one.
 func (l *NodeLocker) LockNode(id string) (err error) {
-	l.Add(id)
-	err = l.nodes[id].lock() // here is where we wait
+	l.Lock()
+	n := l.get(id)
+	n.waiters++
+	l.Unlock()
+	err = n.lock() // here is where we wait
+	l.Lock()
+	n.waiters--
+	if err == nil {
+		n.IsLocked = true
+		n.Updated = time.Now()
+	}
+	l.Unlock()
 	return
+}
+
+// TryLockNode takes the lock of id if it is free and reports whether it did;
+// it never waits.
+func (l *NodeLocker) TryLockNode(id string) bool {
+	l.Lock()
+	defer l.Unlock()
+	n := l.get(id)
+	select {
+	case <-n.writeLock:
+		n.IsLocked = true
+		n.Updated = time.Now()
+		return true
+	default:
+		return false
+	}
 }
 
 func (l *NodeLocker) UnlockNode(id string) {
@@ -154,15 +204,16 @@ func (l *NodeLocker) Add(id string) {
 	// add if missing, may happen if shock restarted
 	l.Lock()
 	defer l.Unlock()
-	if _, ok := l.nodes[id]; !ok {
-		l.nodes[id] = NewNodeLock(id)
-	}
+	l.get(id)
 }
 
+// Remove drops the entry of id unless its lock is held or waited for.
 func (l *NodeLocker) Remove(id string) {
 	l.Lock()
 	defer l.Unlock()
-	delete(l.nodes, id)
+	if n, ok := l.nodes[id]; ok && !n.IsLocked && n.waiters == 0 {
+		delete(l.nodes, id)
+	}
 }
 
 func (l *NodeLocker) RemoveOld(hours int) {
@@ -171,7 +222,7 @@ func (l *NodeLocker) RemoveOld(hours int) {
 	currTime := time.Now()
 	expireTime := currTime.Add(time.Duration(hours*-1) * time.Hour)
 	for id, n := range l.nodes {
-		if (!n.IsLocked) && n.Updated.Before(expireTime) {
+		if (!n.IsLocked) && n.waiters == 0 && n.Updated.Before(expireTime) {
 			delete(l.nodes, id)
 		}
 	}

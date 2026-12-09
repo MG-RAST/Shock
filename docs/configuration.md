@@ -28,6 +28,22 @@ Configuration files are typically located in the `/etc/shock.d/` directory, but 
 
 The main configuration file uses INI format with sections and key-value pairs. Below are the available sections and options:
 
+### Syntax
+
+- `key=value` or `key: value`; whitespace around keys and values, and indentation, is ignored.
+- Lines starting with `#` or `;` are comments. Inside a value, `#` or `;` start a comment only when preceded by a space or tab (`password=abc#def` keeps the `#`).
+- `%(name)s` is replaced by the value of `name` from the same section or from `[DEFAULT]`; `$VAR` and `${VAR}` in string values are replaced by environment variables.
+- Quotes around values are kept as written (`key="x"` gives `"x"`), with two exceptions: a value starting with a backtick or with `"""` is quoted. The quotes are removed, and the value can span several lines up to the closing quote. If there is no closing quote, the file fails to load.
+- A trailing `\` is part of the value; it does not continue the value on the next line.
+- Booleans accept `t`, `true`, `y`, `yes`, `on`, `1` and `f`, `false`, `n`, `no`, `off`, `0` in any case. A boolean or integer value that cannot be parsed is logged as a warning and the default is used.
+- Section and key names are case-sensitive. A section or key that is not listed below stops the server at startup with an error naming it. Exceptions: keys in `[DEFAULT]` (substitution variables) and in `[Node-Indices]`.
+
+Changes from the parser used before Shock switched to go-ini:
+
+- Lines starting with `rem` are no longer comments; earlier, such lines (including keys like `remote_...`) were ignored.
+- Multi-line values are not supported. A line without `=` or `:` used to be appended to the previous value; now the file fails to load.
+- Values starting with a backtick or `"""` are handled as described above; earlier they were taken literally.
+
 ### [Admin]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -38,14 +54,15 @@ The main configuration file uses INI format with sections and key-value pairs. B
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | read | bool | true | Allow anonymous read access |
-| write | bool | true | Allow anonymous write access |
-| delete | bool | true | Allow anonymous delete access |
+| write | bool | false | Allow anonymous write access |
+| delete | bool | false | Allow anonymous delete access |
 
 ### [Address]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | api-ip | string | "0.0.0.0" | IP address to bind the API server |
 | api-port | int | 7445 | Port for the API server |
+| cors_origins | string | "" | Comma-separated list of browser origins (e.g. `https://app.example.org`) allowed for CORS. A request whose `Origin` matches an entry exactly gets `Access-Control-Allow-Origin: <origin>` and `Vary: Origin`. Empty sends no CORS headers |
 
 ### [External]
 | Option | Type | Default | Description |
@@ -84,7 +101,7 @@ The main configuration file uses INI format with sections and key-value pairs. B
 |--------|------|---------|-------------|
 | attribute_indexes | string | "" | Comma-separated list of attribute indexes |
 | database | string | "ShockDB" | MongoDB database name |
-| hosts | string | "mongo" | MongoDB host(s) |
+| hosts | string | "mongo" | MongoDB host(s): comma-separated host:port list or mongodb:// / mongodb+srv:// URL (see mongodb.md) |
 | password | string | "" | MongoDB password |
 | user | string | "" | MongoDB username |
 
@@ -106,14 +123,28 @@ name=unique:true,dropDups:true,sparse:false
 | site | string | "/usr/local/shock/site" | Path to site files |
 | data | string | "/usr/local/shock/data" | Path to data files |
 | logs | string | "/var/log/shock" | Path to log files |
-| local_paths | string | "/var/tmp" | Path to local temporary files |
+| local_paths | string | "/var/tmp" | Comma-separated allow-list of absolute directories from which files can be imported with server-side path uploads (`path=` with `action=copy_file`, `move_file` or `keep_file`). Symlinks are resolved and the resolved file must lie inside an allowed directory. Relative entries are ignored. Empty means path import is disabled |
 | pidfile | string | "" | Path to PID file |
+
+### [Uploads]
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| url | bool | false | Allow `upload_url`: the server fetches the file from a remote URL. If false, requests with `upload_url` get 400 |
+| ftp | bool | false | Also allow `ftp://` sources for `upload_url` (anonymous, binary mode) |
+| download_post | bool | false | Allow `download_post`: the server posts node files to a remote Shock URL, without credentials. If false, such requests get 400 |
+
+### [Debug]
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| pprof | bool | false | Serve `net/http/pprof` under `/debug/pprof/` on a separate listener at `api-ip:6060`. It is never served on the API port |
 
 ### [Cache]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | cache_path | string | "" | Path to cache directory. If set, the system will function as a cache |
-| cache_ttl | string | "24H" | Time before cached files are eligible for eviction. Formats: `30M` (minutes), `24H` (hours), `7D` (days) |
+| cache_ttl | string | "24H" | Time without access after which the cached copy of a node's data file is evicted (data symlink and cache file only; idx/ and .bson stay). Only if the node exists, has md5 and a stored Persistent location of type S3 or Azure (Shock locations never count, in any spelling), no other node references its data file, and the node is not locked, in transit or pinned. Orphan cache dirs are never deleted by the reaper. Formats: `30M` (minutes), `24H` (hours), `7D` (days); a plain number (`1`) means hours. With `cache_path` set, an empty or invalid value stops the server at startup. The reaper runs every `min(cache_ttl/4, expire_wait minutes)`, at least once a minute |
+| cache_high_watermark | int | 95 | Disk usage (percent, as `df` reports it) of the filesystem holding `cache_path` at which the reaper, after the TTL pass, evicts cached copies before their TTL: least recently used first (creation time if never read), each tried once per pass, with every condition of `cache_ttl` except the age, and never a copy used within the last hour. It stops as soon as usage falls below `cache_low_watermark` and logs a warning if it could not get there. Linux only; elsewhere the check is off |
+| cache_low_watermark | int | 90 | Disk usage (percent) at which eviction for space stops. With `cache_path` set the server refuses to start unless 1 <= low < high <= 100 |
 | auto_upload | bool | false | Automatically upload files to the default remote location after creation |
 | default_location | string | "" | Location ID (from Locations.yaml) used as the target for auto-upload |
 | upload_workers | int | 3 | Number of concurrent upload workers for auto-upload |
@@ -135,7 +166,7 @@ name=unique:true,dropDups:true,sparse:false
 ### [Other]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| reload | string | "" | Path or URL to shock data (WARNING: this will drop all current data) |
+| reload | string | "" | Path or URL to shock data (WARNING: this will drop all current data). Also migrates old installations, see [migration.md](./migration.md) |
 | conf | string | "shock-server.conf" | Path to config file |
 | no_config | bool | false | Do not use config file |
 | force_yes | bool | false | Force yes to all prompts |
@@ -383,6 +414,15 @@ When a node is requested and not found locally, Shock will:
 
 Cached items are kept in the cache hierarchy for a configurable time period (default is 24 hours).
 
+When the filesystem holding the cache fills up to `cache_high_watermark` (default 95%), the reaper also evicts cached copies that have not reached their TTL, least recently used first, until usage is below `cache_low_watermark` (default 90%). Copies used within the last hour, and copies the TTL reaper would keep (no md5 or fetchable location, referenced by another node, locked, in transit or pinned), are never evicted.
+
+Requests that need the data file of a node whose cached copy was evicted:
+
+- `copy_data` and `parent_node` (POST and PUT) lock the node that owns the data file and download it again before the new node is saved. If it cannot be downloaded (no fetchable location, or the cache dir is pinned), the request fails with 503 and no node is created; a source node that is gone, also an unknown id, gives 404; a database error looking it up gives 500.
+- `DELETE` of a node whose data file is used by copy nodes does not download anything. If the data file is missing (e.g. evicted), the delete is refused with 409 and the message names the nodes using it; read the node once (`GET /node/<id>?download`) to restore the file, then retry the delete. This applies only to a node that owns its data file (no `file.path` of its own); otherwise it is deleted. The data file goes to the oldest copy node that has a file; copy nodes without one (copied while the node had none) only get pointed at it, and if none has a file, nothing is handed over.
+
+Upgrade note: deploy the new binary before adding `cache_high_watermark`/`cache_low_watermark` to the configuration; also make sure `cache_ttl` is valid (or unset, for the 24H default) where `cache_path` is set, as the new binary refuses to start otherwise.
+
 ## Restore Functionality
 
 Shock supports restoring data from archive locations like tape storage. This is controlled by the following node properties:
@@ -434,6 +474,9 @@ node_data_removal = true
 ```ini
 [Cache]
 cache_path = /usr/local/shock/cache
+cache_ttl = 24H
+cache_high_watermark = 95
+cache_low_watermark = 90
 ```
 
 ### Running Shock Server

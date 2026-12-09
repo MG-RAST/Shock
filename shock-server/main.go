@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
 	"os"
 	"path/filepath"
 	"os/signal"
@@ -77,25 +77,66 @@ func requestLogger(next http.Handler) http.Handler {
 		if l, has := r.Header["Content-Length"]; has {
 			suffix += " Content-Length: " + l[0]
 		}
-		logger.Infof("%s REQ RECEIVED \"%s %s%s\"", host, r.Method, r.RequestURI, suffix)
+		uri := request.LogURI(r)
+		logger.Infof("%s REQ RECEIVED \"%s %s%s\"", host, r.Method, uri, suffix)
 		next.ServeHTTP(w, r)
-		logger.Infof("RESPONDED TO %s \"%s %s%s\"", host, r.Method, r.RequestURI, suffix)
+		logger.Infof("RESPONDED TO %s \"%s %s%s\"", host, r.Method, uri, suffix)
 	})
 }
 
-// corsMiddleware handles CORS headers and OPTIONS preflight globally.
+// corsMiddleware handles CORS headers (see request.SetCORSHeaders) and
+// answers OPTIONS requests with 200 globally.
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		request.SetCORSHeaders(w, r)
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// pprofAddr returns the address of the pprof listener, or "" when
+// [Debug] pprof is off.
+func pprofAddr() string {
+	if !conf.DEBUG_PPROF {
+		return ""
+	}
+	return conf.API_IP + ":6060"
+}
+
+// pprofHandler serves the net/http/pprof endpoints under /debug/pprof/. It is
+// only used by the pprof listener, never by the API router.
+func pprofHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return mux
+}
+
+// requireAdmin responds with an error and returns false unless the request
+// is authenticated as an admin user: 401 without auth or for a non-admin
+// user, and the usual auth error for a bad Authorization header.
+func requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	u, err := request.Authenticate(r)
+	if err != nil && err.Error() != e.NoAuth {
+		request.AuthError(err, w, r)
+		return false
+	}
+	if u == nil {
+		responder.RespondWithError(w, r, http.StatusUnauthorized, e.NoAuth)
+		return false
+	}
+	if !u.Admin {
+		responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+		return false
+	}
+	return true
 }
 
 func newRouter() chi.Router {
@@ -115,20 +156,32 @@ func newRouter() chi.Router {
 	router.HandleFunc("/location/{loc}/{function}", location.LocRequest)
 	router.HandleFunc("/types/{type}/{function}/", types.TypeRequest)
 
-	// view lock status
+	// view lock status (admin only)
 	router.Get("/locker", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
 		ids := locker.NodeLockMgr.GetAll()
 		responder.RespondWithData(w, r, ids)
 	})
 	router.Get("/locked/node", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
 		ids := locker.NodeLockMgr.GetLocked()
 		responder.RespondWithData(w, r, ids)
 	})
 	router.Get("/locked/file", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
 		ids := locker.FileLockMgr.GetAll()
 		responder.RespondWithData(w, r, ids)
 	})
 	router.Get("/locked/index", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
 		ids := locker.IndexLockMgr.GetAll()
 		responder.RespondWithData(w, r, ids)
 	})
@@ -318,21 +371,26 @@ func main() {
 	}
 
 	// init profile
-	go func() {
-		fmt.Println(http.ListenAndServe(conf.API_IP+":6060", nil))
-	}()
+	if addr := pprofAddr(); addr != "" {
+		go func() {
+			fmt.Println(http.ListenAndServe(addr, pprofHandler()))
+		}()
+	}
 
 	// init logging system
 	logger.Initialize()
 	logger.Info("Starting...")
+	if msg := conf.HostModeNotice(); msg != "" {
+		logger.Info(msg)
+	}
 
 	if conf.ANON_WRITE {
 		warnstr := "Warning: anonymous write is activated, only use for development !!!!"
-		logger.Info(warnstr)
+		logger.Warning(warnstr)
 	}
 	if conf.ANON_DELETE {
 		warnstr := "Warning: anonymous delete is activated, only use for development !!!!"
-		logger.Info(warnstr)
+		logger.Warning(warnstr)
 	}
 
 	// init database
@@ -350,12 +408,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	node.Initialize()
+	err = node.Initialize()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Err@node.Initialize: creating node indexes (check [Mongodb] attribute_indexes): %s\n", err.Error())
+		logger.Error("Err@node.Initialize: creating node indexes (check [Mongodb] attribute_indexes): " + err.Error())
+		os.Exit(1)
+	}
 	preauth.Initialize()
-	auth.Initialize()
+	if err = auth.Initialize(); err != nil {
+		fmt.Fprintf(os.Stderr, "Err@auth.Initialize: %s\n", err.Error())
+		logger.Error("Err@auth.Initialize: " + err.Error())
+		os.Exit(1)
+	}
 
 	node.InitReaper()
 	node.InitUploader()
+	if err = cache.Initialize(); err != nil {
+		logger.Error("Err@cache.Initialize: " + err.Error())
+	}
 	cache.InitCacheReaper()
 
 	err = versions.Initialize()
@@ -388,8 +458,13 @@ func main() {
 	}
 
 	// check if necessary directories exist or created
-	for _, path := range []string{conf.PATH_SITE, conf.PATH_DATA, conf.PATH_LOGS, conf.PATH_DATA + "/temp"} {
-		err = os.MkdirAll(path, 0777)
+	dirs := []string{conf.PATH_SITE, conf.PATH_DATA, conf.PATH_LOGS, conf.PATH_DATA + "/temp"}
+	if conf.PATH_CACHE != "" {
+		// downloads (S3Download, ...) create their temporary files in it
+		dirs = append(dirs, conf.PATH_CACHE)
+	}
+	for _, path := range dirs {
+		err = os.MkdirAll(path, 0700)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
 			logger.Errorf("error createing directory %s: %s", path, err.Error())
@@ -426,7 +501,7 @@ func main() {
 	if conf.GOMAXPROCS != "" {
 		if setting, err := strconv.Atoi(conf.GOMAXPROCS); err != nil {
 			err_msg := "ERROR: could not interpret configured GOMAXPROCS value as integer.\n"
-			fmt.Fprintf(os.Stderr, err_msg)
+			fmt.Fprint(os.Stderr, err_msg)
 			logger.Error("ERROR: " + err_msg)
 			os.Exit(1)
 		} else {
@@ -444,10 +519,10 @@ func main() {
 	}
 
 	if conf.PATH_PIDFILE != "" {
-		f, err := os.Create(conf.PATH_PIDFILE)
+		f, err := os.OpenFile(conf.PATH_PIDFILE, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			err_msg := "Could not create pid file: " + conf.PATH_PIDFILE + "\n"
-			fmt.Fprintf(os.Stderr, err_msg)
+			fmt.Fprint(os.Stderr, err_msg)
 			logger.Error("ERROR: " + err_msg)
 			os.Exit(1)
 		}
@@ -476,7 +551,7 @@ func main() {
 
 	if listenErr != nil {
 		err_msg := "Could not listen - " + listenErr.Error() + "\n"
-		fmt.Fprintf(os.Stderr, err_msg)
+		fmt.Fprint(os.Stderr, err_msg)
 		logger.Error("ERROR: " + err_msg)
 		os.Exit(1)
 	}

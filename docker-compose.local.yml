@@ -51,7 +51,7 @@ services:
       start_period: 10s
 
   shock-mongo:
-    image: mongo:5.0
+    image: mongo:9.0
     ports:
       - "27017:27017"
     volumes:
@@ -59,7 +59,7 @@ services:
     networks:
       - shock-net
     healthcheck:
-      test: ["CMD", "mongo", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
       interval: 5s
       timeout: 5s
       retries: 3
@@ -67,7 +67,7 @@ services:
 
   # Seeds admin and test user passwords into MongoDB after Shock creates them
   shock-seed:
-    image: mongo:5.0
+    image: mongo:9.0
     depends_on:
       shock-server:
         condition: service_healthy
@@ -82,7 +82,7 @@ services:
         echo "Waiting for Shock to create users..."
         sleep 2
         echo "Setting passwords for admin and user1..."
-        mongo mongodb://shock-mongo:27017/ShockDB --eval '
+        mongosh mongodb://shock-mongo:27017/ShockDB --eval '
           db.Users.updateOne(
             { username: "admin" },
             { $$set: { password: "secret", shock_admin: true } },

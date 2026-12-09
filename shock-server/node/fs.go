@@ -1,13 +1,11 @@
 package node
 
 import (
-	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
-	"syscall"
+	"path/filepath"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -17,16 +15,26 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 )
 
+// ownDataPath returns the path of the data file in the node's own data dir.
+// The Set*File* functions write the data file there, never to FilePath(): a
+// node without a file may still carry the file.path of the node it was copied
+// from (a copy of a node without a file), and that file belongs to that node
+// and its copies. They clear file.path once the node's own file is written.
+func (node *Node) ownDataPath() string {
+	return getPath(node.Id) + "/" + node.Id + ".data"
+}
+
 func (node *Node) SetFile(file file.FormFile) (err error) {
 	fileStat, err := os.Stat(file.Path)
 	if err != nil {
 		return
 	}
 
-	err = os.Rename(file.Path, node.FilePath())
+	err = os.Rename(file.Path, node.ownDataPath())
 	if err != nil {
 		return
 	}
+	node.File.Path = ""
 	node.File.Name = file.Name
 	node.File.Size = fileStat.Size()
 	node.File.Checksum = file.Checksum
@@ -130,81 +138,96 @@ func (node *Node) SetFileFromSubset(subsetIndices file.FormFile) (err error) {
 	return
 }
 
-// SetFileFromPath _
+// SetFileFromPath imports the file at path, which must lie inside one of the
+// local_paths directories (see openLocalImportAt). The file is opened once
+// and hashed (and for copy_file copied) from that descriptor. copy_file
+// copies it into a temporary file under PATH_DATA/temp and renames that to
+// the node's data file; move_file renames the opened file itself to the data
+// file (see moveLocalImport); keep_file leaves it in place and stores its
+// resolved path, which FileReader opens the same way on every read.
+// File.Name is the base name of the requested path.
 func (node *Node) SetFileFromPath(path string, action string) (err error) {
 	if action != "copy_file" && action != "move_file" && action != "keep_file" {
 		err = errors.New("setting file from path requires action field equal to copy_file, move_file or keep_file")
 		return
 	}
 
-	fileStat, err := os.Stat(path)
+	li, err := openLocalImportAt(path, conf.PATH_LOCAL)
 	if err != nil {
 		return
 	}
-	node.File.Name = fileStat.Name()
-	node.File.Size = fileStat.Size()
-	node.File.CreatedOn = fileStat.ModTime()
+	defer li.Close()
 
-	// only for copy_file and move_file
-	tmpPath := fmt.Sprintf("%s/temp/%d%d", conf.PATH_DATA, rand.Int(), rand.Int())
-
+	if action == "keep_file" {
+		if err = node.checkKeepFile(path, li.resolved); err != nil {
+			return
+		}
+	}
 	if action == "move_file" {
-		// Determine if device ID of src and target are the same before proceeding.
-		var devID1 uint64
-		var f, _ = os.Open(path)
-		var fi, _ = f.Stat()
-		sIf := fi.Sys()
-		s, ok := sIf.(*syscall.Stat_t)
-		if !ok {
-			err = errors.New("Could not determine device ID of data input file, try copy_file action instead.")
-			return
-		}
-
-		devID1 = uint64(s.Dev)
-
-		var devID2 uint64
-		var f2, _ = os.Open(tmpPath)
-		var fi2, _ = f2.Stat()
-		s2If := fi2.Sys()
-		s2, ok := s2If.(*syscall.Stat_t)
-		if !ok {
-			return errors.New("Could not complete move_file action, try copy_file action instead.")
-		}
-		devID2 = uint64(s2.Dev)
-
-		if devID1 != devID2 {
-			err = errors.New("Will not be able to rename file because data input file is on a different device than Shock data directory, try copy_file action instead.")
-			return
+		// the file is renamed into PATH_DATA/temp and from there into the
+		// node's dir, which only works on the device of both
+		for _, dir := range []string{filepath.Join(conf.PATH_DATA, "temp"), node.Path()} {
+			if err = li.sameDevice(dir); err != nil {
+				return
+			}
 		}
 	}
 
-	// Open file for reading.
-	f, err := os.Open(path)
+	fileStat, err := li.f.Stat()
 	if err != nil {
-		return err
+		return
 	}
-	defer f.Close()
 
 	// Set writer
 	var dst io.Writer
-	md5h := md5.New()
+	hasher := file.NewHasher()
 
+	var tmpFile *os.File
 	if action == "copy_file" {
-		tmpFile, err := os.Create(tmpPath)
+		tmpFile, err = os.CreateTemp(filepath.Join(conf.PATH_DATA, "temp"), "import-")
 		if err != nil {
 			return err
 		}
-		defer tmpFile.Close()
-		dst = io.MultiWriter(tmpFile, md5h)
+		defer func() {
+			tmpFile.Close()
+			if err != nil {
+				os.Remove(tmpFile.Name())
+			}
+		}()
+		dst = io.MultiWriter(tmpFile, hasher)
 	} else {
-		dst = md5h
+		dst = hasher
 	}
 
-	if _, err = io.Copy(dst, f); err != nil {
+	if _, err = io.Copy(dst, li.f); err != nil {
 		return err
 	}
+	if tmpFile != nil {
+		if err = tmpFile.Close(); err != nil {
+			return err
+		}
+	}
 
-	node.File.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+	if action == "copy_file" {
+		err = os.Rename(tmpFile.Name(), node.ownDataPath())
+		if err != nil {
+			return
+		}
+		node.File.Path = ""
+	} else if action == "move_file" {
+		err = moveLocalImport(li, node.ownDataPath())
+		if err != nil {
+			return
+		}
+		node.File.Path = ""
+	} else {
+		node.File.Path = li.resolved
+	}
+
+	node.File.Name = filepath.Base(filepath.Clean(path))
+	node.File.Size = fileStat.Size()
+	node.File.CreatedOn = fileStat.ModTime()
+	hasher.SetChecksums(node.File.Checksum)
 
 	//fill size index info
 	totalunits := node.File.Size / conf.CHUNK_SIZE
@@ -218,20 +241,6 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 		AvgUnitSize: conf.CHUNK_SIZE,
 		Format:      "dynamic",
 		CreatedOn:   time.Now(),
-	}
-
-	if action == "copy_file" {
-		err = os.Rename(tmpPath, node.FilePath())
-		if err != nil {
-			return
-		}
-	} else if action == "move_file" {
-		err = os.Rename(path, node.FilePath())
-		if err != nil {
-			return
-		}
-	} else {
-		node.File.Path = path
 	}
 
 	// Queue for auto-upload if enabled
@@ -250,10 +259,10 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 		locker.FileLockMgr.Error(id, err)
 	}()
 
-	outf := fmt.Sprintf("%s/%s.data", getPath(id), id)
+	outf := fmt.Sprintf("%s/%s.data", getPath(id), id) // never file.path, see ownDataPath
 
 	var outh *os.File
-	outh, err = os.Create(outf)
+	outh, err = os.OpenFile(outf, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return
 	}
@@ -306,8 +315,8 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 		cError <- ferr
 	}()
 
-	md5h := md5.New()
-	dst := io.MultiWriter(outh, md5h)
+	hasher := file.NewHasher()
+	dst := io.MultiWriter(outh, hasher)
 
 	// write from pipe to outfile / md5
 	// handle optional compression
@@ -355,8 +364,10 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 	if node.File.Name == "" {
 		node.File.Name = node.Id
 	}
+	// outf is the node's own data file (see ownDataPath)
+	node.File.Path = ""
 	node.File.Size = fileStat.Size()
-	node.File.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+	hasher.SetChecksums(node.File.Checksum)
 	node.File.CreatedOn = fileStat.ModTime()
 
 	//fill size index info
@@ -396,11 +407,11 @@ func (node *Node) Rmdir() (err error) {
 }
 
 func (node *Node) Mkdir() (err error) {
-	err = os.MkdirAll(node.Path(), 0777)
+	err = os.MkdirAll(node.Path(), 0700)
 	if err != nil {
 		return
 	}
-	err = os.MkdirAll(node.IndexPath(), 0777)
+	err = os.MkdirAll(node.IndexPath(), 0700)
 	if err != nil {
 		return
 	}

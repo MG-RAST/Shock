@@ -43,11 +43,17 @@ func (c *cache) delete(header string) {
 	return
 }
 
-func (c *cache) add(header string, u *user.User) {
+// add caches u for header until the cache timeout or, if earlier and not
+// zero, credentialExpiry (so an expired token is never served from cache).
+func (c *cache) add(header string, u *user.User, credentialExpiry time.Time) {
+	expires := time.Now().Add(time.Duration(conf.AUTH_CACHE_TIMEOUT) * time.Minute)
+	if !credentialExpiry.IsZero() && credentialExpiry.Before(expires) {
+		expires = credentialExpiry
+	}
 	c.Lock()
 	defer c.Unlock()
 	c.m[header] = cacheValue{
-		expires: time.Now().Add(time.Duration(conf.AUTH_CACHE_TIMEOUT) * time.Minute),
+		expires: expires,
 		user:    u,
 	}
 	return

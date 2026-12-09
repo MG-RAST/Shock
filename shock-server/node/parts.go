@@ -1,13 +1,12 @@
 package node
 
 import (
-	"crypto/md5"
 	"errors"
 	"fmt"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
-	"gopkg.in/mgo.v2/bson"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	"io"
 	"os"
 	"strconv"
@@ -29,7 +28,7 @@ func (node *Node) initParts(partsCount string, compressionFormat string) (err er
 	if partsCount != "unknown" && cerr != nil {
 		return cerr
 	}
-	if err = os.MkdirAll(fmt.Sprintf("%s/parts", node.Path()), 0777); err != nil {
+	if err = os.MkdirAll(fmt.Sprintf("%s/parts", node.Path()), 0700); err != nil {
 		return err
 	}
 
@@ -53,7 +52,7 @@ func (node *Node) initParts(partsCount string, compressionFormat string) (err er
 
 func (node *Node) addVirtualParts(ids []string) (err error) {
 	nodes := Nodes{}
-	if _, err := dbFind(bson.M{"id": bson.M{"$in": ids}}, &nodes, "", nil); err != nil {
+	if _, err := dbFind(db.M{"id": db.M{"$in": ids}}, &nodes, "", nil); err != nil {
 		return err
 	}
 	if len(ids) != len(nodes) {
@@ -64,17 +63,17 @@ func (node *Node) addVirtualParts(ids []string) (err error) {
 		if n.HasFile() && !n.HasFileLock() {
 			node.File.VirtualParts = append(node.File.VirtualParts, n.Id)
 		} else {
-			return errors.New("node %s: has no file or file is locked. All nodes in source must have available files.")
+			return fmt.Errorf("node %s: has no file or file is locked. All nodes in source must have available files.", n.Id)
 		}
 	}
 	if reader, err := node.FileReader(); err == nil {
 		defer reader.Close()
-		md5h := md5.New()
-		n, err := io.Copy(md5h, reader)
+		hasher := file.NewHasher()
+		n, err := io.Copy(hasher, reader)
 		if err != nil {
 			return err
 		}
-		node.File.Checksum["md5"] = fmt.Sprintf("%x", md5h.Sum(nil))
+		hasher.SetChecksums(node.File.Checksum)
 		node.File.Size = n
 	} else {
 		return err
@@ -83,6 +82,9 @@ func (node *Node) addVirtualParts(ids []string) (err error) {
 }
 
 func (node *Node) addPart(n int, file *file.FormFile) (err error) {
+	if n < 0 {
+		return errors.New("part number out of range: " + strconv.Itoa(n+1))
+	}
 	if n >= node.Parts.Count && !node.Parts.VarLen {
 		return errors.New("part number is greater than node length: " + strconv.Itoa(node.Parts.Length))
 	}
@@ -92,7 +94,7 @@ func (node *Node) addPart(n int, file *file.FormFile) (err error) {
 	}
 
 	// create part
-	part := partsFile{file.Name, file.Checksum["md5"]}
+	part := partsFile{file.Name, file.Checksum["md5"], file.Checksum["sha256"]}
 
 	// add part to node
 	if node.Parts.VarLen == true && n >= node.Parts.Count {

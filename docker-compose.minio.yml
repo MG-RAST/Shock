@@ -42,13 +42,13 @@ services:
 
   # MongoDB for metadata storage
   shock-mongo:
-    image: mongo:3.6
+    image: mongo:9.0
     ports:
       - "27017"
     volumes:
       - mongo-data:/data/db
     healthcheck:
-      test: ["CMD", "mongo", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -57,15 +57,15 @@ services:
 
   # Seed MongoDB with admin and test users
   shock-mongo-seed:
-    image: mongo:3.6
+    image: mongo:9.0
     depends_on:
       shock-mongo:
         condition: service_healthy
     entrypoint: >
       /bin/bash -c "
         set -x;
-        mongo mongodb://shock-mongo:27017/shock_integration_test --eval 'db.Users.updateOne({username: \"admin\"}, {$$setOnInsert: { uuid: UUID(), password: \"secret\", shock_admin: true }}, {upsert: true})';
-        mongo mongodb://shock-mongo:27017/shock_integration_test --eval 'db.Users.updateOne({username: \"user1\"}, {$$setOnInsert: { uuid: UUID(), password: \"secret\", shock_admin: false }}, {upsert: true})';
+        mongosh mongodb://shock-mongo:27017/shock_integration_test --eval 'db.Users.updateOne({username: \"admin\"}, {$$setOnInsert: { uuid: UUID(), password: \"secret\", shock_admin: true }}, {upsert: true})';
+        mongosh mongodb://shock-mongo:27017/shock_integration_test --eval 'db.Users.updateOne({username: \"user1\"}, {$$setOnInsert: { uuid: UUID(), password: \"secret\", shock_admin: false }}, {upsert: true})';
         echo 'Users seeded';
       "
 

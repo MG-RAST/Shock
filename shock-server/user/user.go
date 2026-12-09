@@ -5,9 +5,10 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
-	"github.com/MG-RAST/golib/go-uuid/uuid"
-	mgo "gopkg.in/mgo.v2"
-	"gopkg.in/mgo.v2/bson"
+	"github.com/google/uuid"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // Array of User
@@ -27,28 +28,29 @@ type User struct {
 // create the Users collection in mongodb. Then, it ensures that there is a unique index
 // on the uuid key and the username key in this collection, creating the indexes if necessary.
 func Initialize() (err error) {
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Users")
-	if err = c.EnsureIndex(mgo.Index{Key: []string{"uuid"}, Unique: true}); err != nil {
-		return err
-	}
-	if err = c.EnsureIndex(mgo.Index{Key: []string{"username"}, Unique: true}); err != nil {
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	c := db.Collection("Users")
+	// one options value per index: the driver records the generated index name in it
+	if _, err = c.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "uuid", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "username", Value: 1}}, Options: options.Index().SetUnique(true)},
+	}); err != nil {
 		return err
 	}
 
 	// Setting admin users based on config file.  First, set all users to Admin = false
-	if _, err = c.UpdateAll(bson.M{}, bson.M{"$set": bson.M{"shock_admin": false}}); err != nil {
+	if _, err = c.UpdateMany(ctx, db.M{}, db.M{"$set": db.M{"shock_admin": false}}); err != nil {
 		return err
 	}
 
 	// process list of amin users from config, create those that are missing
 	for _, v := range conf.AdminUsers {
-		info, err := c.UpdateAll(bson.M{"username": v}, bson.M{"$set": bson.M{"shock_admin": true}})
+		info, err := c.UpdateMany(ctx, db.M{"username": v}, db.M{"$set": db.M{"shock_admin": true}})
 		if err != nil {
 			return err
 		}
-		if info.Updated == 0 {
+		if info.MatchedCount == 0 {
 			if _, err := New(v, "", true); err != nil {
 				return err
 			}
@@ -58,7 +60,7 @@ func Initialize() (err error) {
 }
 
 func New(username string, password string, isAdmin bool) (u *User, err error) {
-	u = &User{Uuid: uuid.New(), Username: username, Password: password, Admin: isAdmin}
+	u = &User{Uuid: uuid.NewString(), Username: username, Password: password, Admin: isAdmin}
 	err = u.Save()
 	if err != nil {
 		u = nil
@@ -72,25 +74,31 @@ func FindByUuid(uuid string) (u *User, err error) {
 		return MockFindByUuid(uuid)
 	}
 
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Users")
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	c := db.Collection("Users")
 	u = &User{Uuid: uuid}
-	if err = c.Find(bson.M{"uuid": u.Uuid}).One(&u); err != nil {
-		return nil, err
+	if err = c.FindOne(ctx, db.M{"uuid": u.Uuid}).Decode(u); err != nil {
+		return nil, db.NotFound(err)
 	}
 	return
 }
 
+// FindByUsernamePassword returns the user with this username and password. An
+// empty password never matches (users created by token login or by a delegate
+// have none) and yields db.ErrNotFound.
 func FindByUsernamePassword(username string, password string) (u *User, err error) {
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Users")
+	if password == "" {
+		return nil, db.ErrNotFound
+	}
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	c := db.Collection("Users")
 	u = &User{}
-	err = c.Find(bson.M{"username": username, "password": password}).One(&u)
+	err = db.NotFound(c.FindOne(ctx, db.M{"username": username, "password": password}).Decode(u))
 	if err != nil {
 		if conf.DEBUG_AUTH {
-			err = fmt.Errorf("(FindByUsernamePassword) (username: %s) c.Find returned: %s", username, err.Error())
+			err = fmt.Errorf("(FindByUsernamePassword) (username: %s) c.Find returned: %w", username, err)
 		}
 		return
 	}
@@ -98,13 +106,28 @@ func FindByUsernamePassword(username string, password string) (u *User, err erro
 }
 
 func AdminGet(u *Users) (err error) {
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Users")
-	err = c.Find(nil).All(u)
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	c := db.Collection("Users")
+	cur, err := c.Find(ctx, db.M{})
+	if err != nil {
+		return err
+	}
+	err = cur.All(ctx, u)
 	return
 }
 
+// LookupUuid returns the uuid of an existing user. Unlike SetMongoInfo it never
+// creates a user: it returns db.ErrNotFound when the username is unknown.
+func LookupUuid(username string) (uuid string, err error) {
+	uuid, _, err = dbGetInfo(username)
+	return
+}
+
+// SetMongoInfo loads the uuid and admin flag of u.Username, creating the user
+// record when the username is unknown. Use LookupUuid where a user must not be
+// created. When a concurrent request creates the same username first, the
+// record it created is used.
 func (u *User) SetMongoInfo() (err error) {
 	// Use mock if provided
 	if MockSetMongoInfo != nil {
@@ -117,7 +140,7 @@ func (u *User) SetMongoInfo() (err error) {
 		return nil
 	} else {
 		// this is a new user
-		u.Uuid = uuid.New()
+		u.Uuid = uuid.NewString()
 		// check if user is on admin list, if so set as true
 		for _, v := range conf.AdminUsers {
 			if v == u.Username {
@@ -126,27 +149,35 @@ func (u *User) SetMongoInfo() (err error) {
 			}
 		}
 		if err := u.Save(); err != nil {
-			return err
+			if !mongo.IsDuplicateKeyError(err) {
+				return err
+			}
+			uu, admin, gerr := dbGetInfo(u.Username)
+			if gerr != nil {
+				return err
+			}
+			u.Uuid = uu
+			u.Admin = admin
 		}
 	}
 	return nil
 }
 
 func dbGetInfo(username string) (uuid string, admin bool, err error) {
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Users")
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	c := db.Collection("Users")
 	u := User{}
-	if err = c.Find(bson.M{"username": username}).One(&u); err != nil {
+	if err = db.NotFound(c.FindOne(ctx, db.M{"username": username}).Decode(&u)); err != nil {
 		return "", false, err
 	}
 	return u.Uuid, u.Admin, nil
 }
 
 func (u *User) Save() (err error) {
-	session := db.Connection.Session.Copy()
-	defer session.Close()
-	c := session.DB(conf.MONGODB_DATABASE).C("Users")
-	_, err = c.Upsert(bson.M{"uuid": u.Uuid}, &u)
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	c := db.Collection("Users")
+	_, err = c.ReplaceOne(ctx, db.M{"uuid": u.Uuid}, u, options.Replace().SetUpsert(true))
 	return
 }

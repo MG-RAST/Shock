@@ -34,7 +34,7 @@ func NewRecordIndexer(f *os.File, nType string, snFormat string, snIndexPath str
 func (i *record) Create(file string) (count int64, format string, err error) {
 	tmpFilePath := fmt.Sprintf("%s/temp/%d%d.idx", conf.PATH_DATA, rand.Int(), rand.Int())
 
-	f, err := os.Create(tmpFilePath)
+	f, err := os.OpenFile(tmpFilePath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return
 	}

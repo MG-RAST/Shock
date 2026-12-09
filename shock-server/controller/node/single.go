@@ -1,6 +1,8 @@
 package node
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,7 +12,9 @@ import (
 	"strconv"
 	"time"
 
+	sc "github.com/MG-RAST/Shock/clients/shock-go"
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
@@ -24,9 +28,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
-	sc "github.com/MG-RAST/go-shock-client"
 	"github.com/go-chi/chi/v5"
-	mgo "gopkg.in/mgo.v2"
 )
 
 type responseWrapper struct {
@@ -55,10 +57,16 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// ?export: the node directory as a zip for a peer server, admin only
+	if r.URL.Query().Has("export") {
+		exportNode(w, r, u, id)
+		return
+	}
+
 	// Load node by id
 	n, err := node.Load(id)
 	if err != nil {
-		if err == mgo.ErrNotFound {
+		if db.IsNotFound(err) {
 			logger.Error("err@node_Read: (node.Load) id=" + id + ": " + e.NodeNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 			return
@@ -82,6 +90,20 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 
 	// Gather query params
 	query := r.URL.Query()
+
+	// a virtual node's data is read from its sources: serving it needs read rights on every source
+	if n.File.Virtual && (query.Has("download") || query.Has("download_raw") || query.Has("download_url") || query.Has("download_post") || query.Has("download_idx")) {
+		if err = node.CheckSourcesReadable(u, n.File.VirtualParts); err != nil {
+			err_msg := "err@node_Read: (CheckSourcesReadable) id=" + id + ": " + err.Error()
+			logger.Error(err_msg)
+			if errors.Is(err, node.ErrSourceUnauthorized) {
+				responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+			} else {
+				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+			}
+			return
+		}
+	}
 	// set defaults
 	filename := n.Id
 	if n.File.Name != "" {
@@ -232,13 +254,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			fr, err := n.FileReader()
-			defer fr.Close()
 			if err != nil {
 				err_msg := "err@node_Read: (node.FileReader) id=" + id + ": " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 				return
 			}
+			defer fr.Close()
 			s := &request.Streamer{R: []file.SectionReader{}, W: w, ContentType: "application/octet-stream", Filename: filename, Size: length, Filter: fFunc, Compression: compressionFormat}
 			s.R = append(s.R, io.NewSectionReader(fr, seek, length))
 			if err = s.Stream(download_raw); err != nil {
@@ -259,6 +281,11 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					err_msg := "subset nodes do not support bam indices"
 					logger.Error("err@node_Read: (index/bai) id=" + id + ": " + err_msg)
 					responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+					return
+				}
+				if n.KeptFile() {
+					logger.Error("err@node_Read: (index/bai) id=" + id + ": " + node.ErrKeptFileBam.Error())
+					responder.RespondWithError(w, r, http.StatusBadRequest, node.ErrKeptFileBam.Error())
 					return
 				}
 
@@ -287,13 +314,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 
 			// open file
 			fr, err := n.FileReader()
-			defer fr.Close()
 			if err != nil {
 				err_msg := "err@node_Read: (node.FileReader) id=" + id + ": " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 				return
 			}
+			defer fr.Close()
 
 			// load index obj and info
 			idxInfo, ok := n.Indexes[idxName]
@@ -499,13 +526,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			// download full file
 		} else {
 			nf, err := n.FileReader()
-			defer nf.Close()
 			if err != nil {
 				err_msg := "err:@node_Read: (node.FileReader) " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 				return
 			}
+			defer nf.Close()
 			var s *request.Streamer
 			if n.Type == "subset" {
 				s = &request.Streamer{R: []file.SectionReader{}, W: w, ContentType: "application/octet-stream", Filename: filename, Size: n.File.Size, Filter: fFunc, Compression: compressionFormat}
@@ -554,7 +581,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				preauthFilename = preauthFilename + "." + compressionFormat
 			}
 			// set preauth
-			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options); err != nil {
+			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options, u.Uuid); err != nil {
 				err_msg := "err:@node_Read: (download_url) " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
@@ -574,6 +601,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		// This is a request to post the node to another Shock server. The 'post_url' parameter is required.
 		// By default the post operation will include the data file and attributes (these options can be set
 		// with post_data=0/1 and post_attr=0/1).
+		if !conf.DOWNLOAD_POST {
+			err_msg := "download_post is disabled on this server ([Uploads] download_post=false)"
+			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
+			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+			return
+		}
 		if n.Type == "subset" {
 			err_msg := "subset nodes do not currently support download_post operation"
 			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
@@ -612,22 +645,37 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		var authToken string
-		if _, hasAuth := r.Header["Authorization"]; hasAuth {
-			authToken = r.Header.Get("Authorization")
-		}
-		client := sc.NewShockClient(post_url, authToken, false)
+		// the post is sent without credentials (none of the caller's headers are
+		// forwarded); no client timeout, since the copied file can be large
+		client := sc.New(post_url, sc.WithHTTPClient(&http.Client{}))
 
 		var uploadPath string
+		var uploadFile *os.File
 		if (post_opts["post_data"] == 1) && n.HasFile() && !n.HasFileLock() {
-			uploadPath = n.FilePath()
+			if n.KeptFile() {
+				// a keep_file import: send the file opened through local_paths
+				var ferr error
+				if uploadFile, ferr = n.OpenLocalData(); ferr != nil {
+					err_msg := "err@node_Read: (download_post) id=" + id + ": " + ferr.Error()
+					logger.Error(err_msg)
+					responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+					return
+				}
+				defer uploadFile.Close()
+			} else {
+				uploadPath = n.FilePath()
+			}
 		}
 
 		var nodeAttr map[string]interface{}
 		if (post_opts["post_attr"]) == 1 && (n.Attributes != nil) {
-			var ok bool
-			nodeAttr, ok = n.Attributes.(map[string]interface{})
-			if !ok {
+			// attributes decode as a driver-specific map type (e.g. bson.M), so
+			// normalise through JSON instead of asserting a concrete type
+			attrJSON, jerr := json.Marshal(n.Attributes)
+			if jerr == nil {
+				jerr = json.Unmarshal(attrJSON, &nodeAttr)
+			}
+			if jerr != nil {
 				err_msg := "Node corrupted, got type " + reflect.TypeOf(n.Attributes).String() + " for attributes"
 				logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
@@ -635,7 +683,21 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		postedNode, err := client.PostFileWithAttributes(uploadPath, n.File.Name, nodeAttr)
+		createOpts := []sc.CreateOption{}
+		if uploadPath != "" || uploadFile != nil {
+			if uploadFile != nil {
+				createOpts = append(createOpts, sc.WithFile(uploadFile, path.Base(n.File.Path)))
+			} else {
+				createOpts = append(createOpts, sc.WithFilePath(uploadPath))
+			}
+			if n.File.Name != "" {
+				createOpts = append(createOpts, sc.WithFileName(n.File.Name))
+			}
+		}
+		if len(nodeAttr) > 0 {
+			createOpts = append(createOpts, sc.WithAttributes(nodeAttr))
+		}
+		postedNode, err := client.CreateNode(r.Context(), createOpts...)
 		if err != nil {
 			err_msg := "err:@node_Read POST: " + err.Error()
 			logger.Error(err_msg)

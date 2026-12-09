@@ -2,6 +2,8 @@
 package errors
 
 import (
+	stderrors "errors"
+	"fmt"
 	"regexp"
 )
 
@@ -9,14 +11,31 @@ var (
 	MongoDupKeyRegex = regexp.MustCompile("duplicate\\s+key")
 )
 
+// Classes of authentication failures. Auth methods wrap them with %w;
+// request.AuthError maps them to HTTP status codes.
+var (
+	// ErrInvalidCredentials: a credential was checked and rejected (401).
+	ErrInvalidCredentials = stderrors.New(InvalidCredentials)
+	// ErrCredentialsRejected: the auth method that owns the credential's
+	// format (e.g. a Shock service-account secret, a BV-BRC token, a basic
+	// auth password) rejected it definitively. It wins over another method
+	// being unavailable. It wraps ErrInvalidCredentials.
+	ErrCredentialsRejected = fmt.Errorf("%w", ErrInvalidCredentials)
+	// ErrAuthUnavailable: the credential could not be checked, e.g. the
+	// token server or MongoDB failed (503).
+	ErrAuthUnavailable = stderrors.New(AuthUnavailable)
+)
+
 const (
 	// Authentication and authorization
-	InvalidAuth    = "Invalid Auth Header"
-	UnAuth         = "User Unauthorized"
-	NoAuth         = "No Authorization"
-	InvalidToken   = "Invalid token"
-	NoEligibleTokens      = "No eligible tokens available"
-	InvalidAuthHeader     = "Invalid authorization header"
+	InvalidAuth            = "Invalid Auth Header"
+	InvalidCredentials     = "Invalid credentials"
+	AuthUnavailable        = "Authentication service unavailable"
+	UnAuth                 = "User Unauthorized"
+	NoAuth                 = "No Authorization"
+	InvalidToken           = "Invalid token"
+	NoEligibleTokens       = "No eligible tokens available"
+	InvalidAuthHeader      = "Invalid authorization header"
 	NoTokenProvidedNoLogin = "No token provided and no login credentials"
 	TokenExpired           = "Token has expired"
 	TokenFormatIncorrect   = "Token format is incorrect"
@@ -28,21 +47,21 @@ const (
 	ProvenanceImut = "Provenance info immutable"
 
 	// Index errors
-	InvalidIndex             = "Invalid index type"
-	InvalidIndexType         = "Invalid index type specified"
-	InvalidIndexRange        = "Invalid index record range"
-	InvalidFileTypeForFilter = "Invalid file type for filter"
+	InvalidIndex               = "Invalid index type"
+	InvalidIndexType           = "Invalid index type specified"
+	InvalidIndexRange          = "Invalid index record range"
+	InvalidFileTypeForFilter   = "Invalid file type for filter"
 	InvalidFileTypeForNewIndex = "Invalid file type for new index"
 	InvalidFileTypeForNewCopy  = "Invalid file type for new copy"
-	InvalidIndexForFilter    = "Invalid index for filter"
-	InvalidIndexNoAvail      = "Invalid index not available"
-	IndexOutBounds           = "Index record out of bounds"
-	IndexNoFile              = "Index file is missing"
-	IndexExists              = "Index already exists"
-	IndexNotFound            = "Index not found"
-	IndexCreationFailed      = "Index creation failed"
-	IndexNoAvail             = "Index not available"
-	IndexTypeMismatch        = "Index type mismatch"
+	InvalidIndexForFilter      = "Invalid index for filter"
+	InvalidIndexNoAvail        = "Invalid index not available"
+	IndexOutBounds             = "Index record out of bounds"
+	IndexNoFile                = "Index file is missing"
+	IndexExists                = "Index already exists"
+	IndexNotFound              = "Index not found"
+	IndexCreationFailed        = "Index creation failed"
+	IndexNoAvail               = "Index not available"
+	IndexTypeMismatch          = "Index type mismatch"
 
 	// Node state
 	NodeReferenced   = "Node referenced by virtual node"
@@ -87,19 +106,19 @@ const (
 	MongoDocNotFound = "MongoDB document not found"
 
 	// Upload errors
-	ExpiredUpload     = "Upload has expired"
-	InvalidPartNumber = "Invalid part number"
-	InvalidPartSize   = "Invalid part size"
-	InvalidUpload     = "Invalid upload"
-	PartNumberTooHigh = "Part number too high"
+	ExpiredUpload      = "Upload has expired"
+	InvalidPartNumber  = "Invalid part number"
+	InvalidPartSize    = "Invalid part size"
+	InvalidUpload      = "Invalid upload"
+	PartNumberTooHigh  = "Part number too high"
 	TotalPartsExceeded = "Total parts exceeded"
 
 	// Proxy errors
-	ProxyRequest        = "Proxy request"
-	ProxyRequestFailed  = "Proxy request failed"
-	ProxyMisconfigured  = "Proxy misconfigured"
-	ProxyNotFound       = "Proxy not found"
-	ProxyForward        = "Proxy forward"
+	ProxyRequest       = "Proxy request"
+	ProxyRequestFailed = "Proxy request failed"
+	ProxyMisconfigured = "Proxy misconfigured"
+	ProxyNotFound      = "Proxy not found"
+	ProxyForward       = "Proxy forward"
 
 	// Invalid input errors
 	InvalidConfig    = "Invalid configuration"
@@ -134,18 +153,18 @@ const (
 	UserUnauthorized     = "User unauthorized"
 
 	// Utility errors
-	UnableToMakeDirectory  = "Unable to make directory"
-	UnableToReadFile       = "Unable to read file"
-	UnableToSendMail       = "Unable to send mail"
-	UnableToSetExpiration  = "Unable to set expiration"
-	UnableToUnmarshal      = "Unable to unmarshal"
-	UnableToWriteFile      = "Unable to write file"
-	UnsupportedMediaType   = "Unsupported media type"
+	UnableToMakeDirectory = "Unable to make directory"
+	UnableToReadFile      = "Unable to read file"
+	UnableToSendMail      = "Unable to send mail"
+	UnableToSetExpiration = "Unable to set expiration"
+	UnableToUnmarshal     = "Unable to unmarshal"
+	UnableToWriteFile     = "Unable to write file"
+	UnsupportedMediaType  = "Unsupported media type"
 
 	// Client errors
-	ClientNotFound        = "Client not found"
-	ClientNotActive       = "Client not active"
-	ClientNoAuth          = "Client not authorized"
-	ClientTokenGen        = "Client token generation failed"
+	ClientNotFound         = "Client not found"
+	ClientNotActive        = "Client not active"
+	ClientNoAuth           = "Client not authorized"
+	ClientTokenGen         = "Client token generation failed"
 	ClientNoEligibleTokens = "Client has no eligible tokens"
 )

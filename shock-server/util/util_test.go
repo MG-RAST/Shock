@@ -160,3 +160,44 @@ func TestIsValidUploadFile(t *testing.T) {
 	assert.False(t, util.IsValidUploadFile("attributes"), "attributes should not be a valid upload file")
 	assert.False(t, util.IsValidUploadFile(""), "empty string should not be a valid upload file")
 }
+
+func TestIsUUID(t *testing.T) {
+	tests := []struct {
+		in   string
+		want bool
+	}{
+		{"0f3c6b1e-8d2a-4e5f-9a7b-1c2d3e4f5a6b", true},
+		{"urn:uuid:0f3c6b1e-8d2a-4e5f-9a7b-1c2d3e4f5a6b", true},
+		{"0f3c6b1e8d2a4e5f9a7b1c2d3e4f5a6b", false},       // no dashes: treated as a username, as before
+		{"{0f3c6b1e-8d2a-4e5f-9a7b-1c2d3e4f5a6b}", false}, // braces: treated as a username, as before
+		{"0f3c6b1e-8d2a-4e5f-9a7b-1c2d3e4f5a6g", false},
+		{"alice", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			if got := util.IsUUID(tt.in); got != tt.want {
+				t.Errorf("IsUUID(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestCopyFileMode checks that CopyFile creates the copy with mode 0600.
+func TestCopyFileMode(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := util.CopyFile(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0600 {
+		t.Errorf("copy: mode %o, want 0600", got)
+	}
+}

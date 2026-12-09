@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/ioutil"
 	"log"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -76,7 +75,21 @@ func SortByteArray(b []byte) []byte {
 //  Open opens the named file for reading from local disk
 //  Open file on list of remote stores
 
+// fmOpenTransitPoll is how often FMOpen checks whether another request's
+// transfer of the node (download, upload, eviction) has ended; replaced in
+// tests.
+var fmOpenTransitPoll = time.Second
+
 // FMOpen drop in replacement for os.Open that attempts to download files from locations stored in MongoDB
+//
+// If the file at filepath (the data file PATH_DATA/aa/bb/cc/<uuid>/<uuid>.data
+// of node <uuid>) cannot be opened, the node is marked in transit (after
+// waiting for a transfer of another request to end), the file is opened again
+// in case that transfer restored it, and otherwise it is fetched from the
+// node's locations in order: a location ID missing from Locations.yaml or of
+// an unsupported type is logged and skipped, a failed download is logged and
+// the next location tried. A file that landed in the cache (a symlink into the
+// node's cache dir) is registered with the cache reaper.
 func FMOpen(filepath string) (f *os.File, err error) {
 
 	// try to read file from disk
@@ -98,7 +111,19 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	filename := strings.TrimSuffix(filepath, ext) // find filename
 	uuid := path.Base(filename)                   // implement basename cmd
 
-	var nodeInstance, _ = Load(uuid)
+	// A pinned cache dir holds the data file of a copy node that took over
+	// this node's data (Node.Delete). The node may still exist if the hand-over
+	// could not be completed or undone; a download would put its data where the
+	// copy node's link points (handleDataFile refuses as well, this saves the
+	// transfer), so refuse here.
+	if cache.Pinned(uuid) {
+		return nil, fmt.Errorf("(FMOpen) data file of node %s is missing and its cache directory is pinned for a copy node, not downloading", uuid)
+	}
+
+	nodeInstance, err := Load(uuid)
+	if err != nil {
+		return nil, fmt.Errorf("(FMOpen) loading node %s: %w", uuid, err)
+	}
 
 	// lock access to map
 	for true {
@@ -107,12 +132,21 @@ func FMOpen(filepath string) (f *os.File, err error) {
 			break
 		}
 		TransitMapMutex.Unlock()
-		time.Sleep(1 * time.Second)
+		time.Sleep(fmOpenTransitPoll)
 	}
 	nodeInstance.SetInTransit()
 	TransitMapMutex.Unlock()
 
 	defer nodeInstance.UnSetInTransitLocked() // this is locked internally
+
+	// Another request may have restored the file since the open above: one
+	// this request waited for, or one that ended before this one checked.
+	if f, err = os.Open(filepath); err == nil {
+		if conf.PATH_CACHE != "" {
+			cache.Touch(uuid)
+		}
+		return
+	}
 
 	// create the directory infrastructure for node and index
 	err = nodeInstance.Mkdir()
@@ -125,9 +159,10 @@ LocationLoop:
 	for _, location := range nodeInstance.Locations {
 
 		locationConfig, ok := conf.LocationsMap[location.ID]
-		if !ok {
-			err = fmt.Errorf("(FMOpen) location unknown %s", location.ID)
-			return
+		if !ok || locationConfig == nil {
+			// e.g. the hostname that older servers stamped on nodes they imported
+			logger.Errorf("(FMOpen) node %s: location %q is not configured, skipped", uuid, location.ID)
+			continue
 		}
 
 		var md5sum string
@@ -143,8 +178,8 @@ LocationLoop:
 			err, md5sum = AzureDownload(uuid, nodeInstance, locationConfig)
 
 		case "Shock":
-			// this should be expanded to handle Shock servers sharing the same Mongo instance
-			err, md5sum = ShockDownload(uuid, nodeInstance, locationConfig)
+			// the peer's ?export archive: data file and index files
+			err, md5sum = ShockImport(uuid, nodeInstance, locationConfig)
 
 		// case "IRods"
 		// 	err, md5sum = IRodsDownload(uuid, nodeInstance, locationConfig)
@@ -175,9 +210,10 @@ LocationLoop:
 			return
 		}
 
-		if md5sum != nodeMd5 {
-			logger.Errorf("(FMOpen) md5sum=%s AND nodeMd5= %s", md5sum, nodeMd5)
-			logger.Errorf("(FMOpen) %s download returned: %s", locationConfig.Type, err.Error())
+		if !strings.EqualFold(md5sum, nodeMd5) {
+			// err is nil here: the download itself succeeded
+			logger.Errorf("(FMOpen) %s download of %s from %s: md5sum=%s AND nodeMd5= %s", locationConfig.Type, uuid, location.ID, md5sum, nodeMd5)
+			discardDownload(uuid)
 			continue LocationLoop
 		}
 
@@ -185,9 +221,10 @@ LocationLoop:
 		duration := time.Now().Sub(begin)
 		logger.Infof("(FMOpen) %s downloaded, UUID: %s, duration: %d, size:%d", locationConfig.Type, uuid, int(duration.Seconds()), int(nodeInstance.File.Size))
 
-		// Update cache access time for newly downloaded file
-		if conf.PATH_CACHE != "" {
-			cache.Touch(uuid)
+		// register a copy in the cache with the cache reaper; a regular file
+		// in the data dir (ShockImport with host_mode=master) is not one
+		if conf.PATH_CACHE != "" && cache.LinksInto(filepath, uuid) {
+			cache.Add(uuid, nodeInstance.File.Size)
 		}
 
 		// exit the loop
@@ -238,10 +275,11 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(%s) cannot create temporary file: %s [Err: %s]", functionName, uuid, err.Error())
+		logger.Errorf("(%s) cannot create temporary file: %s [Err: %s]", functionName, uuid, err.Error())
 		return
 	}
 	tmpfile.Close()
+	defer os.Remove(tmpfile.Name()) // gone already once moved into place
 
 	baseArgString := fmt.Sprintf("boto-s3-download.py --bucket=%s --region=%s --tmpfile=%s --s3endpoint=%s",
 		location.Bucket, location.Region, tmpfile.Name(), location.URL)
@@ -293,8 +331,25 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	itemkey := fmt.Sprintf("%s.data", uuid)
 	filepath := node.FilePath()
 
+	// a keep_file import is opened through local_paths and handed to the
+	// script as file descriptor 3
+	var kept *os.File
+	if node.keptFile() {
+		if kept, err = node.OpenLocalData(); err != nil {
+			logger.Debug(1, "(%s) cannot open kept file: %s [Err: %s]", functionName, filepath, err.Error())
+			return
+		}
+		defer kept.Close()
+		filepath = "/dev/fd/3"
+	}
+
 	// Check if file exists
-	fileInfo, err := os.Stat(filepath)
+	var fileInfo os.FileInfo
+	if kept != nil {
+		fileInfo, err = kept.Stat()
+	} else {
+		fileInfo, err = os.Stat(filepath)
+	}
 	if err != nil {
 		logger.Debug(1, "(%s) file not found: %s [Err: %s]", functionName, filepath, err.Error())
 		return
@@ -305,6 +360,9 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 		location.Bucket, location.Region, filepath, itemkey, location.URL)
 	args := strings.Fields(argString)
 	cmd := exec.Command(args[0], args[1:]...)
+	if kept != nil {
+		cmd.ExtraFiles = []*os.File{kept}
+	}
 
 	// passing parameters to external program via ENV variables
 	envAuth := fmt.Sprintf("AWS_ACCESS_KEY_ID=%s", location.AuthKey)
@@ -396,7 +454,7 @@ func AzureDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -455,7 +513,7 @@ func AzureDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	// index bits now
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -498,7 +556,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -508,7 +566,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	ctx := context.Background()
 	client, err := storage.NewClient(ctx, option.WithAPIKey(location.SecretKey))
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)Failed to create GCloud client: %s", err)
+		logger.Errorf("(GCloudStoreDownload)Failed to create GCloud client: %s", err)
 		return
 	}
 
@@ -521,7 +579,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	// read an object
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  blob not found: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload)  blob not found: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer reader.Close()
@@ -550,7 +608,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -562,7 +620,8 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	// read an object
 	reader, err = obj.NewReader(ctx)
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) blob not found: %s [Err: %s]", indexfile, err.Error())
+		logger.Errorf("(GCloudStoreDownload) blob not found: %s [Err: %s]", indexfile, err.Error())
+		return
 	}
 	defer reader.Close()
 	_, err = io.Copy(tmpfile, reader)
@@ -736,97 +795,6 @@ func DaosDownload(uuid string, nodeInstance *Node) (err error, md5sum string) {
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 
-// ShockDownload download a file from a Shock server
-func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfig) (err error, md5sum string) {
-
-	itemkey := fmt.Sprintf("%s.data", uuid)
-
-	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
-	if err != nil {
-		log.Fatalf("(ShockDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
-
-	var dst io.Writer
-	md5h := md5.New()
-	dst = io.MultiWriter(tmpfile, md5h)
-
-	// a transport helps with proxies, TLS configuration, keep-alives, compression, and other settings
-	transport := &http.Transport{
-		MaxIdleConns:       10,
-		IdleConnTimeout:    30 * time.Second,
-		DisableCompression: false,
-	}
-	client := &http.Client{Transport: transport}
-
-	// we expect the form "authorization: mgrast 12345678A123456789012345" the auth has to make sense for the remote Shock instance
-	authkey := location.AuthKey
-
-	url := fmt.Sprintf("%s/%s?download", location.URL, uuid)
-
-	// create a request to enable adding auth to header
-
-	request, err := http.NewRequest("GET", url, nil)
-	// ...
-	request.Header.Add("authorization", authkey)
-	resp, err := client.Do(request)
-
-	// For control over proxies, TLS configuration, keep-alives, compression, and other settings, create a Transport:
-
-	// tr := &http.Transport{
-	// 	MaxIdleConns:       10,
-	// 	IdleConnTimeout:    30 * time.Second,
-	// 	DisableCompression: true,
-	// }
-	// client := &http.Client{Transport: tr}
-	// resp, err := client.Get("https://example.com")
-
-	// Get the data
-
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-
-	// Check server response
-	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("bad status: %s", resp.Status)
-		return
-	}
-
-	// Writer the body to file
-	_, err = io.Copy(dst, resp.Body)
-	if err != nil {
-		log.Fatalf("(ShockDownload) Unable to download item %q for %s, %v", itemkey, uuid, err)
-		return
-	}
-
-	md5sum = fmt.Sprintf("%x", md5h.Sum(nil))
-
-	err = handleDataFile(tmpfile.Name(), uuid, "ShockDownload")
-	if err != nil {
-		logger.Debug(3, "(ShockDownload) error moving directory structure and symkink into place for : %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	// end of SHOCK specific part
-
-	// now download the indices
-	tmpfile.Close()
-
-	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
-	if err != nil {
-		log.Printf("(ShockDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
-
-	// END HERE - index file download not supported
-	return
-}
-
 // Unzip will decompress a zip archive, moving all files and folders q
 // within the zip file (parameter 1) to an output directory (parameter 2).
 func Unzip(src string, dest string) ([]string, error) {
@@ -853,16 +821,16 @@ func Unzip(src string, dest string) ([]string, error) {
 
 		if f.FileInfo().IsDir() {
 			// Make Folder
-			os.MkdirAll(fpath, os.ModePerm)
+			os.MkdirAll(fpath, 0700)
 			continue
 		}
 
 		// Make File
-		if err = os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
+		if err = os.MkdirAll(filepath.Dir(fpath), 0700); err != nil {
 			return filenames, err
 		}
 
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
 			return filenames, err
 		}
@@ -895,31 +863,30 @@ func handleIdxZipFile(fp *os.File, uuid string, funcName string) (err error) {
 	cacheindexpath := uuid2CachePath(uuid)
 	indexpath := uuid2Path(uuid)
 
-	indextemppath := fmt.Sprintf("%s/%s", conf.PATH_LOCAL, indexfile) // use the PATH_LOCAL to configure tmp dir
-
-	file, err := os.Create(indextemppath)
+	file, err := os.CreateTemp(filepath.Join(conf.PATH_DATA, "temp"), "*.idx.zip")
 	if err != nil {
-		logger.Infof("(%s) attempting create index temp dir: %s FAILED", funcName, indextemppath)
+		logger.Infof("(%s) attempting create index temp file for %s FAILED", funcName, indexfile)
 		return
 	}
+	indextemppath := file.Name()
+	defer os.Remove(indextemppath)
 	defer file.Close()
 
-	if _, err := io.Copy(file, fp); err != nil {
-		logger.Debug(3, "(%s) error coipying file: %s [Err: %s]", funcName, indexfile, err.Error())
+	// copy from the start of fp, which the caller may have just written
+	if _, err = fp.Seek(0, io.SeekStart); err != nil {
+		err = fmt.Errorf("(%s) error rewinding %s: %s", funcName, indexfile, err.Error())
+		return
+	}
+	if _, err = io.Copy(file, fp); err != nil {
+		err = fmt.Errorf("(%s) error copying %s: %s", funcName, indexfile, err.Error())
+		return
 	}
 	file.Close()
 
-	_, err = Unzip(indexfile, cacheindexpath) // unzip into idx folder
+	_, err = Unzip(indextemppath, cacheindexpath) // unzip into idx folder
 	if err != nil {
 		// debug output
 		err = fmt.Errorf("(%s) error decompressing: %s", funcName, err.Error())
-		return
-	}
-	// remove the zip file
-	err = os.Remove(indextemppath)
-	if err != nil {
-		// debug output
-		err = fmt.Errorf("(%s) error removing temp file: %s", funcName, err.Error())
 		return
 	}
 
@@ -932,6 +899,27 @@ func handleIdxZipFile(fp *os.File, uuid string, funcName string) (err error) {
 	}
 
 	return nil
+}
+
+// discardDownload removes a downloaded data file of uuid that failed the md5
+// check, so that it is not served later: the data file link (only if it is a
+// symlink into the node's cache dir) and the file in the cache dir.
+func discardDownload(uuid string) {
+	if conf.PATH_CACHE == "" || len(uuid) < 6 || cache.Pinned(uuid) {
+		return
+	}
+	itemfile := path.Join(uuid2Path(uuid), uuid+".data")
+	if cache.LinksInto(itemfile, uuid) {
+		if err := os.Remove(itemfile); err != nil {
+			logger.Errorf("(FMOpen) cannot remove link %s to a bad download: %s", itemfile, err.Error())
+		}
+	}
+	cachefile := path.Join(uuid2CachePath(uuid), uuid+".data")
+	if fi, err := os.Lstat(cachefile); err == nil && fi.Mode().IsRegular() {
+		if err = os.Remove(cachefile); err != nil {
+			logger.Errorf("(FMOpen) cannot remove bad download %s: %s", cachefile, err.Error())
+		}
+	}
 }
 
 // handleDataFile handle <uuid>.data files
@@ -950,9 +938,15 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 	itempath := uuid2Path(uuid)
 	itemfile := path.Join(itempath, uuid+".data")
 
+	// a pinned cache dir holds the data file of a copy node (see
+	// Node.Delete); a download must not replace it
+	if cache.Pinned(uuid) {
+		return fmt.Errorf("(%s) cache directory %s is pinned for a copy node, not replacing %s", funcName, cacheitempath, cacheitemfile)
+	}
+
 	in, err := os.Open(filename)
 	if err != nil {
-		log.Fatalf("(%s) Cannot open file %s for reading [%s]", funcName, filename, err.Error())
+		logger.Errorf("(%s) Cannot open file %s for reading [%s]", funcName, filename, err.Error())
 		return
 	}
 	in.Close()
@@ -960,16 +954,16 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 	//logger.Infof("(FMOpen-> handleDataFile) cacheFile: %s, itemfile: %s", cacheitemfile, itemfile)
 
 	// create cache dir path
-	err = os.MkdirAll(cacheitempath, 0777)
+	err = os.MkdirAll(cacheitempath, 0700)
 	if err != nil {
-		log.Fatalf("(%s) Unable to create cache path for item %s [%s], %s", funcName, cacheitemfile, cacheitempath, err.Error())
+		logger.Errorf("(%s) Unable to create cache path for item %s [%s], %s", funcName, cacheitemfile, cacheitempath, err.Error())
 		return
 	}
 	//logger.Infof("(FMOpen-> handleDataFile) created cache path ")
 
-	err = os.MkdirAll(itempath, 0777)
+	err = os.MkdirAll(itempath, 0700)
 	if err != nil {
-		log.Fatalf("(%s) Unable to create path for item %s [%s], %s", funcName, itemfile, itempath, err.Error())
+		logger.Errorf("(%s) Unable to create path for item %s [%s], %s", funcName, itemfile, itempath, err.Error())
 		return
 	}
 

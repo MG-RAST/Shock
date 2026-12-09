@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
@@ -18,7 +20,6 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/go-chi/chi/v5"
-	mgo "gopkg.in/mgo.v2"
 )
 
 type getRes struct {
@@ -27,6 +28,29 @@ type getRes struct {
 }
 
 type m map[string]string
+
+const errUploadedWriteOnce = "This index was uploaded and can only be replaced or deleted by an admin, the node owner or a delegate with write access to the node."
+
+const errVirtualIndexBuild = "Indexes cannot be built for virtual nodes; upload the index file with ?upload instead."
+
+// checkVirtualSources responds and returns false when n is a virtual node and
+// u may not read all of its sources; the index describes the sources' data.
+func checkVirtualSources(w http.ResponseWriter, r *http.Request, u *user.User, n *node.Node) bool {
+	if !n.File.Virtual {
+		return true
+	}
+	if err := node.CheckSourcesReadable(u, n.File.VirtualParts); err != nil {
+		err_msg := "err@node_Index: (CheckSourcesReadable) id=" + n.Id + ": " + err.Error()
+		logger.Error(err_msg)
+		if errors.Is(err, node.ErrSourceUnauthorized) {
+			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+		} else {
+			responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+		}
+		return false
+	}
+	return true
+}
 
 // GET, PUT, DELETE: /node/{nid}/index/{idxType}
 func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
@@ -56,10 +80,18 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Load node by id
-	n, err := node.Load(nid)
+	// Load node by id; PUT and DELETE hold the node lock from here on and check the state loaded under it
+	var n *node.Node
+	if rmeth == "PUT" || rmeth == "DELETE" {
+		n, err = node.LockAndLoad(nid)
+		if err == nil {
+			defer locker.NodeLockMgr.UnlockNode(nid)
+		}
+	} else {
+		n, err = node.Load(nid)
+	}
 	if err != nil {
-		if err == mgo.ErrNotFound {
+		if db.IsNotFound(err) {
 			logger.Error("err@node_Index: (node.Load) id=" + nid + ": " + e.NodeNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
 		} else {
@@ -73,6 +105,12 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rights := n.Acl.Check(u.Uuid)
+	// an uploaded index may be replaced or deleted by an admin, the node owner or a delegate with write rights
+	mayReplaceUploaded := func(n *node.Node) bool {
+		return u.Admin || (n.Acl.Owner == u.Uuid && u.Uuid != "public") || (n.Acl.Check(u.Uuid)["write"] && conf.IsDelegate(u.Username))
+	}
+	mayChangeUploaded := mayReplaceUploaded(n)
+	prights := n.Acl.Check("public")
 
 	switch rmeth {
 	case "DELETE":
@@ -82,12 +120,20 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if _, has := n.Indexes[idxType]; has {
+		if v, has := n.Indexes[idxType]; has {
+			if v.Uploaded && !mayChangeUploaded {
+				logger.Error("err@node_Index: (node.DeleteIndex) id=" + nid + ": " + errUploadedWriteOnce)
+				responder.RespondWithError(w, r, http.StatusUnauthorized, errUploadedWriteOnce)
+				return
+			}
 			if err = n.DeleteIndex(idxType); err != nil {
 				err_msg := "err@node_Index: (node.DeleteIndex) id=" + nid + ":" + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 				return
+			}
+			if v.Uploaded {
+				logger.Infof("uploaded index deleted: node=%s index=%s user=%s (%s) old_sha256=%s", nid, idxType, u.Username, u.Uuid, v.Sha256)
 			}
 			responder.RespondOK(w, r)
 		} else {
@@ -97,9 +143,12 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "GET":
-		if rights["read"] == false && u.Admin == false && n.Acl.Owner != u.Uuid {
+		if rights["read"] == false && u.Admin == false && n.Acl.Owner != u.Uuid && prights["read"] == false {
 			logger.Error("err@node_Index: (Authenticate) id=" + nid + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+			return
+		}
+		if !checkVirtualSources(w, r, u, n) {
 			return
 		}
 
@@ -117,16 +166,9 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return
 		}
-
-		// lock node
-		err = locker.NodeLockMgr.LockNode(nid)
-		if err != nil {
-			err_msg := "err@node_Index: (LockNode) id=" + nid + ": " + err.Error()
-			logger.Error(err_msg)
-			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+		if !checkVirtualSources(w, r, u, n) {
 			return
 		}
-		defer locker.NodeLockMgr.UnlockNode(nid)
 
 		// check for locks and file
 		if n.HasFileLock() {
@@ -156,8 +198,22 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		_, isUpload := query["upload"]
+		if isUpload {
+			if err = index.ValidateCustomName(idxType); err != nil {
+				logger.Error("err@node_Index: (index.ValidateCustomName) id=" + nid + ": " + err.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+
 		// does it already exist
-		if _, has := n.Indexes[idxType]; has {
+		if v, has := n.Indexes[idxType]; has {
+			if v.Uploaded && !mayChangeUploaded {
+				logger.Error("err@node_Index: (node.Indexes) id=" + nid + ": " + errUploadedWriteOnce)
+				responder.RespondWithError(w, r, http.StatusUnauthorized, errUploadedWriteOnce)
+				return
+			}
 			if idxType == "size" {
 				responder.RespondOK(w, r)
 				return
@@ -168,8 +224,6 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-
-		_, isUpload := query["upload"]
 
 		if !isUpload {
 			// check for invalid combinations
@@ -185,6 +239,12 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 			return
 		}
+		if !isUpload && n.File.Virtual {
+			// the indexers read the node's own data file, which a virtual node does not have
+			logger.Error("err@node_Index: (node.Indexes) id=" + nid + ": " + errVirtualIndexBuild)
+			responder.RespondWithError(w, r, http.StatusBadRequest, errVirtualIndexBuild)
+			return
+		}
 		if idxType == "bai" {
 			if n.Type == "subset" {
 				err_msg := "subset nodes do not support bam indices"
@@ -196,6 +256,11 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				err_msg := "Index type bai requires .bam file."
 				logger.Error("err@node_Index: (index/bai) id=" + nid + ": " + err_msg)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+				return
+			}
+			if n.KeptFile() {
+				logger.Error("err@node_Index: (index/bai) id=" + nid + ": " + node.ErrKeptFileBam.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, node.ErrKeptFileBam.Error())
 				return
 			}
 		}
@@ -265,6 +330,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 
 			var files file.FormFiles
 			_, files, err = request.ParseMultipartForm(r)
+			defer file.RemoveAllFormFiles(files)
 			if err != nil {
 				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
 				return
@@ -276,10 +342,30 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
 				return
 			}
-			// move index file
-			newIndexFilePath := n.IndexPath() + "/" + idxType + ".idx"
-			err = os.Rename(indexUpload.Path, newIndexFilePath)
+
+			// the number of entries is taken from the file, every entry must lie within the data file
+			count, sum, verr := index.ValidateUploadedIndex(indexUpload.Path, n.File.Size)
+			if verr != nil {
+				logger.Error("err@node_Index: (index.ValidateUploadedIndex) id=" + nid + ": " + verr.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, "invalid index file: "+verr.Error())
+				return
+			}
+			if hasTotalUnits && totalUnits != count {
+				err = fmt.Errorf("totalUnits %d does not match the %d entries in the index file", totalUnits, count)
+				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+				return
+			}
+			totalUnits = count
+
+			// move the index file into the index directory; it gets its final name once the node is saved
+			tmpPath, terr := n.IndexTempPath(idxType)
+			if terr != nil {
+				responder.RespondWithError(w, r, http.StatusInternalServerError, terr.Error())
+				return
+			}
+			err = os.Rename(indexUpload.Path, tmpPath)
 			if err != nil {
+				os.Remove(tmpPath)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
 				return
 			}
@@ -291,18 +377,59 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				Format:      indexFormat,
 				CreatedOn:   time.Now(),
 				Locked:      nil,
+				Sha256:      sum,
+				Uploaded:    true,
 			}
 
-			n.SetIndexInfo(idxType, idxInfo)
-			if err = n.Save(); err != nil {
-				err_msg := "err@node_Index (node.Save): id=" + nid + ": " + err.Error()
+			old := n.Indexes[idxType]
+			if err = n.InstallIndex(idxType, tmpPath, idxInfo); err != nil {
+				err_msg := "err@node_Index (node.InstallIndex): id=" + nid + ": " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 				return
 			}
+			if old != nil && old.Uploaded {
+				logger.Infof("uploaded index replaced: node=%s index=%s user=%s (%s) old_sha256=%s", nid, idxType, u.Username, u.Uuid, old.Sha256)
+			}
 			responder.RespondWithData(w, r, idxInfo)
 			return
 		}
+		// a subset index needs its form read before the response is sent
+		var subset *node.SubsetIndexParams
+		if idxType == "subset" {
+			params, files, perr := request.ParseMultipartForm(r)
+			indices, hasIndices := files["subset_indices"]
+			delete(files, "subset_indices")
+			file.RemoveAllFormFiles(files)
+			if perr == nil && !hasIndices {
+				perr = errors.New("Index type subset requires subset_indices file.")
+			}
+			if perr != nil {
+				indices.Remove()
+				logger.Error("err@node_Index: (index/subset) id=" + nid + ": " + perr.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, perr.Error())
+				return
+			}
+			subset = &node.SubsetIndexParams{
+				ParentIndex: params["parent_index"],
+				IndexName:   params["index_name"],
+				IndicesPath: indices.Path,
+				Admin:       u.Admin,
+				MayReplace:  mayReplaceUploaded,
+				User:        u.Username + " (" + u.Uuid + ")",
+			}
+			if err = node.CheckSubsetIndex(n, subset); err != nil {
+				indices.Remove()
+				status := http.StatusBadRequest
+				if errors.Is(err, node.ErrSubsetOverUploaded) {
+					status = http.StatusUnauthorized
+				}
+				logger.Error("err@node_Index: (index/subset) id=" + nid + ": " + err.Error())
+				responder.RespondWithError(w, r, status, err.Error())
+				return
+			}
+		}
+
 		// lock this index, trigger async indexing, save state
 		idxInfo := &node.IdxInfo{
 			Type:   idxType,
@@ -310,13 +437,21 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		n.SetIndexInfo(idxType, idxInfo)
 		if err = n.Save(); err != nil {
+			if subset != nil {
+				os.Remove(subset.IndicesPath)
+			}
 			err_msg := "err@node_Index (node.Save): id=" + nid + ": " + err.Error()
 			logger.Error(err_msg)
 			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 			return
 		}
 
-		go node.AsyncIndexer(idxType, nid, colNum, r)
+		// AsyncIndexer derives the column<N> name itself from colNum
+		asyncType := idxType
+		if colNum > 0 {
+			asyncType = "column"
+		}
+		go node.AsyncIndexer(asyncType, nid, colNum, subset)
 		responder.RespondOK(w, r)
 
 	default:

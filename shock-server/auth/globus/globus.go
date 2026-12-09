@@ -2,12 +2,13 @@
 package globus
 
 import (
-	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/ioutil"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/auth/basic"
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -28,6 +29,26 @@ type token struct {
 	TokenId         string      `json:"token_id"`
 	TokeType        string      `json:"token_type"`
 	UserName        string      `json:"user_name"`
+}
+
+// httpClient sends the requests to the Globus token and profile servers.
+// Certificates are verified with the system roots; a request gives up after
+// 10 seconds, so an unreachable server gives "unavailable" instead of
+// hanging. Tests replace it.
+var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+// statusError classifies an unexpected response status: 400, 401 and 403
+// reject the credentials, anything else means they could not be checked.
+func statusError(resp *http.Response) error {
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("(globus) %s: Authentication failed: response status %s: %w", e.InvalidAuth, resp.Status, e.ErrInvalidCredentials)
+	}
+	return fmt.Errorf("(globus) Authentication failed: Unexpected response status: %s: %w", resp.Status, e.ErrAuthUnavailable)
+}
+
+// unavailable wraps err as e.ErrAuthUnavailable.
+func unavailable(what string, err error) error {
+	return fmt.Errorf("(globus) %s: %w: %s", what, e.ErrAuthUnavailable, err.Error())
 }
 
 func authHeaderType(header string) string {
@@ -69,107 +90,107 @@ func Auth(header string) (usr *user.User, err error) {
 
 // fetchToken takes username and password and then retrieves user token
 func fetchToken(u string, p string) (t *token, err error) {
-	client := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-	}
 	req, err := http.NewRequest("GET", conf.AUTH_GLOBUS_TOKEN_URL, nil)
 	if err != nil {
-		return nil, errors.New("(globus) HTTP GET: " + err.Error())
+		return nil, unavailable("HTTP GET", err)
 	}
 	req.SetBasicAuth(u, p)
-	if resp, err := client.Do(req); err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusCreated {
-			if body, err := ioutil.ReadAll(resp.Body); err == nil {
-				if err = json.Unmarshal(body, &t); err != nil {
-					return nil, errors.New("(globus) JSON Unmarshal: " + err.Error())
-				}
-			}
-		} else {
-			return nil, errors.New("(globus) Authentication failed: Unexpected response status: " + resp.Status)
-		}
-	} else {
-		return nil, errors.New("(globus) " + err.Error())
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, unavailable("HTTP GET", err)
 	}
-	return
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		return nil, statusError(resp)
+	}
+	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		return nil, unavailable("reading response", err)
+	}
+	t = &token{}
+	if err = json.Unmarshal(body, t); err != nil {
+		return nil, unavailable("JSON Unmarshal", err)
+	}
+	return t, nil
 }
 
 // fetchProfile validiates token by using it to fetch user profile
 func fetchProfile(t string) (u *user.User, err error) {
-	client := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-	}
 	cid, err := clientId(t)
 	if err != nil {
 		return nil, err
 	}
 	req, err := http.NewRequest("GET", conf.AUTH_GLOBUS_PROFILE_URL+"/"+cid, nil)
 	if err != nil {
-		return nil, errors.New("(globus) HTTP GET: " + err.Error())
+		return nil, unavailable("HTTP GET", err)
 	}
 	req.Header.Add("Authorization", "Globus-Goauthtoken "+t)
-	if resp, err := client.Do(req); err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			if body, err := ioutil.ReadAll(resp.Body); err == nil {
-				u = &user.User{}
-				if err = json.Unmarshal(body, &u); err != nil {
-					return nil, errors.New("(globus) JSON Unmarshal: " + err.Error())
-				} else {
-					if u.Username == "" {
-						return nil, errors.New("(globus) " + e.InvalidAuth)
-					}
-					if err = u.SetMongoInfo(); err != nil {
-						return nil, errors.New("(globus) MongoDB: " + err.Error())
-					}
-				}
-			}
-		} else if resp.StatusCode == http.StatusForbidden {
-			return nil, errors.New("(globus) " + e.InvalidAuth)
-		} else {
-			return nil, errors.New("(globus) Authentication failed: Unexpected response status: " + resp.Status)
-		}
-	} else {
-		return nil, errors.New("(globus) " + err.Error())
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, unavailable("HTTP GET", err)
 	}
-	return
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, statusError(resp)
+	}
+	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		return nil, unavailable("reading response", err)
+	}
+	u = &user.User{}
+	if err = json.Unmarshal(body, u); err != nil {
+		return nil, unavailable("JSON Unmarshal", err)
+	}
+	if u.Username == "" {
+		return nil, fmt.Errorf("(globus) %s: %w", e.InvalidAuth, e.ErrInvalidCredentials)
+	}
+	if err = u.SetMongoInfo(); err != nil {
+		return nil, unavailable("MongoDB", err)
+	}
+	return u, nil
 }
 
 func clientId(t string) (c string, err error) {
 	// test for old format first
 	for _, part := range strings.Split(t, "|") {
 		if kv := strings.Split(part, "="); kv[0] == "client_id" {
+			if len(kv) < 2 || kv[1] == "" {
+				return "", errors.New("(globus) Invalid token: client_id has no value")
+			}
 			return kv[1], nil
 		}
 	}
 	//if we get here then we have a new style token and need to make a call to look up the
 	//ID instead of parsing the string
-	client := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-	}
 	req, err := http.NewRequest("GET", conf.AUTH_GLOBUS_TOKEN_URL, nil)
 	if err != nil {
-		return "", errors.New("(globus) HTTP GET: " + err.Error())
+		return "", unavailable("HTTP GET", err)
 	}
 	req.Header.Add("X-Globus-Goauthtoken", t)
-	if resp, err := client.Do(req); err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK {
-			if body, err := ioutil.ReadAll(resp.Body); err == nil {
-				var dat map[string]interface{}
-				if err = json.Unmarshal(body, &dat); err != nil {
-					return "", errors.New("(globus) JSON Unmarshal: " + err.Error())
-				} else {
-					return dat["client_id"].(string), nil
-				}
-			}
-		} else if resp.StatusCode == http.StatusForbidden {
-			return "", errors.New("(globus) " + e.InvalidAuth)
-		} else {
-			return "", errors.New("(globus) Authentication failed: Unexpected response status: " + resp.Status)
-		}
-	} else {
-		return "", errors.New("(globus) " + err.Error())
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", unavailable("HTTP GET", err)
 	}
-	return
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return "", statusError(resp)
+	}
+	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		return "", unavailable("reading response", err)
+	}
+	var dat map[string]interface{}
+	if err = json.Unmarshal(body, &dat); err != nil {
+		return "", unavailable("JSON Unmarshal", err)
+	}
+	v, found := dat["client_id"]
+	c, ok := v.(string)
+	if found && !ok {
+		return "", unavailable("token lookup", errors.New("client_id in response is not a string"))
+	}
+	if c == "" {
+		// the token server knows no client for this token
+		return "", fmt.Errorf("(globus) %s: response has no client_id: %w", e.InvalidAuth, e.ErrInvalidCredentials)
+	}
+	return c, nil
 }

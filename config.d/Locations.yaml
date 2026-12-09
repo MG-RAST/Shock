@@ -19,7 +19,7 @@ Locations:
     SecretKey: "yet_another_nother_key"
     Bucket: "ssd"
     Persistent: true
-    Region: "us-east-1" Priority:
+    Region: "us-east-1"
     Priority: 0
     Tier: 3
     Cost: 0
@@ -33,7 +33,7 @@ Locations:
     Priority: 0
     Tier: 5
     Cost: 0
--   ID: "MyAzure"
+ -  ID: "MyAzure"
     Type: "azure"
     Description: "Joe User's Azure blob storage"
     URL: "" 
@@ -43,7 +43,7 @@ Locations:
     Priority: 0
     Tier: 5
     Cost: 0
--   ID: "MyGCS"
+ -  ID: "MyGCS"
     Type: "gcs"
     Description: "Joe User's Google cloud storage"
     URL: "" 

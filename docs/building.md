@@ -4,8 +4,8 @@ Shock is actively being developed at [github.com/MG-RAST/Shock](https://github.c
 
 ## Requirements
 
-- **Go 1.22+**
-- **MongoDB 3.6+**
+- **Go 1.27+**
+- **MongoDB 4.4+** (tested with 5.0 and 9.0)
 
 ## Building from Source
 
@@ -66,14 +66,14 @@ Shock requires MongoDB for metadata storage. The easiest way to run MongoDB is w
 docker-compose up -d
 ```
 
-This starts both Shock and MongoDB 3.6 using the included `docker-compose.yml`.
+This starts both Shock and MongoDB 9.0 using the included `docker-compose.yml`.
 
 ### Running MongoDB standalone
 
 With Docker:
 
 ```bash
-docker run --rm --name shock-mongo -p 27017:27017 mongo:3.6
+docker run --rm --name shock-mongo -p 27017:27017 mongo:9.0
 ```
 
 Or install MongoDB via your system package manager and start it:
