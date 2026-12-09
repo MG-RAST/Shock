@@ -58,6 +58,10 @@ var ErrTokenInvalid = errors.New("bvbrc: token invalid")
 // outage, not a rejected credential.
 var ErrKeyUnavailable = errors.New("bvbrc: verifying key unavailable")
 
+// ErrIssuerNotAllowed marks the ErrTokenInvalid returned for a token whose
+// SigningSubject is not a pinned issuer.
+var ErrIssuerNotAllowed = errors.New("SigningSubject is not an allowed issuer")
+
 // VerifiedToken carries the fields of a BV-BRC token whose signature has
 // been verified against a pinned issuer key. Only fields read after
 // signature verification are exposed here.
@@ -178,7 +182,7 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (*VerifiedToken, erro
 	if _, ok := v.allowlist[signingSubject]; !ok {
 		// Before any network call: an unpinned SigningSubject must never
 		// cause a key fetch, since the URL is client-supplied.
-		return nil, fmt.Errorf("%w: SigningSubject is not an allowed issuer", ErrTokenInvalid)
+		return nil, fmt.Errorf("%w: %w", ErrTokenInvalid, ErrIssuerNotAllowed)
 	}
 
 	expiry, err := parseExpiry(fields)

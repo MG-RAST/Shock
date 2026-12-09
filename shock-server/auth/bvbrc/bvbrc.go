@@ -30,8 +30,9 @@ func SetVerifier(v *Verifier) { verifier = v }
 
 // Auth returns the user named by a valid BV-BRC token in header and the
 // token's expiry. Errors: ErrNotBVBRC when the header is not a BV-BRC token,
-// e.InvalidCredentials when it is one but fails verification, and a
-// "(bvbrc) ..." error when the issuer key cannot be obtained.
+// e.ErrInvalidCredentials when its issuer is not pinned,
+// e.ErrCredentialsRejected when it fails verification, and an error
+// wrapping e.ErrAuthUnavailable when the issuer key or MongoDB fails.
 func Auth(header string) (*user.User, time.Time, error) {
 	token, ok := tokenFromHeader(header)
 	if !ok {
@@ -41,19 +42,23 @@ func Auth(header string) (*user.User, time.Time, error) {
 	defer cancel()
 	vt, err := verifier.Verify(ctx, token)
 	if err != nil {
-		if errors.Is(err, ErrTokenInvalid) {
-			return nil, time.Time{}, errors.New(e.InvalidCredentials)
+		if errors.Is(err, ErrIssuerNotAllowed) {
+			// not from a pinned issuer: another method may know it
+			return nil, time.Time{}, e.ErrInvalidCredentials
 		}
-		return nil, time.Time{}, fmt.Errorf("(bvbrc) %w", err)
+		if errors.Is(err, ErrTokenInvalid) {
+			return nil, time.Time{}, e.ErrCredentialsRejected
+		}
+		return nil, time.Time{}, fmt.Errorf("(bvbrc) %w: %w", e.ErrAuthUnavailable, err)
 	}
 	// BV-BRC usernames always carry a realm ("name@bvbrc"); names without
 	// one are reserved for Shock service accounts.
 	if !strings.Contains(vt.Username, "@") {
-		return nil, time.Time{}, errors.New(e.InvalidCredentials)
+		return nil, time.Time{}, e.ErrCredentialsRejected
 	}
 	u := &user.User{Username: vt.Username}
 	if err := u.SetMongoInfo(); err != nil {
-		return nil, time.Time{}, fmt.Errorf("(bvbrc) MongoDB: %w", err)
+		return nil, time.Time{}, fmt.Errorf("(bvbrc) MongoDB: %w: %w", e.ErrAuthUnavailable, err)
 	}
 	return u, vt.Expiry, nil
 }
