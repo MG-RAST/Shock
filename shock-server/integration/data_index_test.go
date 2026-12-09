@@ -244,12 +244,16 @@ func TestUploadedIndexValidation(t *testing.T) {
 	assert.Equal(t, true, info["uploaded"])
 }
 
-// TestUploadedIndexWriteOnce checks that an uploaded index can only be replaced or deleted by an admin.
+// TestUploadedIndexWriteOnce checks that an uploaded index can only be replaced or deleted by an admin,
+// the node owner or a delegate with write access to the node, not by a user who only has write access.
 func TestUploadedIndexWriteOnce(t *testing.T) {
 	content := []byte("0123456789abcdefghij\n")
 	id := nodesB4Upload(t, "w.txt", content)
-	// user2 gets write access to the node
+	// user2 gets write access to the node, the delegate only read access
+	delUUID, delAuth := delegateUser(t)
 	rep := nodesB4Do(t, "PUT", "/node/"+id+"/acl/write?users="+user2UUID, user1Auth, nil, nil)
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	rep = nodesB4Do(t, "PUT", "/node/"+id+"/acl/read?users="+delUUID, user1Auth, nil, nil)
 	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
 
 	first := dataIdxEntries(0, 5, 5, 5)
@@ -268,22 +272,29 @@ func TestUploadedIndexWriteOnce(t *testing.T) {
 	assert.Equal(t, true, got["uploaded"])
 
 	second := dataIdxEntries(0, 21)
-	writeOnce := []string{"This index was uploaded and can only be replaced or deleted by an admin."}
-	for _, auth := range []string{user1Auth, user2Auth} {
-		for _, q := range []string{"", "&force_rebuild=1"} {
-			rep = dataIdxUpload(t, id, "chunks", q, auth, second)
-			assert.Equal(t, http.StatusUnauthorized, rep.Status)
-			assert.Equal(t, writeOnce, rep.Errors)
-		}
-		rep = nodesB4Do(t, "DELETE", "/node/"+id+"/index/chunks", auth, nil, nil)
+	third := dataIdxEntries(0, 1, 1, 1, 2, 1)
+	subsetOver := [][2]string{{"parent_index", "chunks"}, {"index_name", "chunks"}}
+	writeOnce := []string{"This index was uploaded and can only be replaced or deleted by an admin, the node owner or a delegate with write access to the node."}
+	subsetOnce := []string{"chunks is an uploaded index and can only be replaced by an admin, the node owner or a delegate with write access to the node."}
+	// a user with write access only may not replace or delete it, nor take its name for a custom subset index
+	for _, q := range []string{"", "&force_rebuild=1"} {
+		rep = dataIdxUpload(t, id, "chunks", q, user2Auth, second)
 		assert.Equal(t, http.StatusUnauthorized, rep.Status)
 		assert.Equal(t, writeOnce, rep.Errors)
 	}
-	// a custom subset index cannot take the name of an uploaded index either
-	rep = nodesB4Do(t, "PUT", "/node/"+id+"/index/subset", user1Auth,
-		[][2]string{{"parent_index", "chunks"}, {"index_name", "chunks"}}, []nodesB4File{{"subset_indices", "s.txt", []byte("1\n")}})
+	rep = nodesB4Do(t, "DELETE", "/node/"+id+"/index/chunks", user2Auth, nil, nil)
 	assert.Equal(t, http.StatusUnauthorized, rep.Status)
-	assert.Equal(t, []string{"chunks is an uploaded index and cannot be replaced by a subset index."}, rep.Errors)
+	assert.Equal(t, writeOnce, rep.Errors)
+	rep = dataIdxPutSubset(t, id, user2Auth, subsetOver, []byte("1\n"))
+	assert.Equal(t, http.StatusUnauthorized, rep.Status)
+	assert.Equal(t, subsetOnce, rep.Errors)
+	// a delegate without write access to the node gets nothing
+	rep = dataIdxUpload(t, id, "chunks", "&force_rebuild=1", delAuth, second)
+	assert.Equal(t, http.StatusUnauthorized, rep.Status)
+	rep = nodesB4Do(t, "DELETE", "/node/"+id+"/index/chunks", delAuth, nil, nil)
+	assert.Equal(t, http.StatusUnauthorized, rep.Status)
+	rep = dataIdxPutSubset(t, id, delAuth, subsetOver, []byte("1\n"))
+	assert.Equal(t, http.StatusUnauthorized, rep.Status)
 	n := nodesB4Get(t, id)
 	assert.Equal(t, []string{"chunks", "size"}, nodesB4Keys(nodesB4Sub(t, n, "indexes")), "no subset build was started")
 	got = nodesB4Sub(t, nodesB4Sub(t, n, "indexes"), "chunks")
@@ -292,6 +303,28 @@ func TestUploadedIndexWriteOnce(t *testing.T) {
 	code, body := dataIdxGet(t, "/node/"+id+"?download&index=chunks&part=2")
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "56789", string(body))
+
+	// the owner may replace it (force_rebuild=1)
+	rep = dataIdxUpload(t, id, "chunks", "", user1Auth, second)
+	assert.Equal(t, http.StatusBadRequest, rep.Status, "an existing index needs force_rebuild=1")
+	rep = dataIdxUpload(t, id, "chunks", "&force_rebuild=1", user1Auth, second)
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	got = nodesB4Sub(t, nodesB4Sub(t, nodesB4Get(t, id), "indexes"), "chunks")
+	assert.Equal(t, nodesB4SHA256(second), got["sha256"])
+	assert.Equal(t, json.Number("1"), got["total_units"])
+	assert.Equal(t, true, got["uploaded"])
+
+	// a delegate with write access may replace it too
+	rep = nodesB4Do(t, "PUT", "/node/"+id+"/acl/write?users="+delUUID, user1Auth, nil, nil)
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	rep = dataIdxUpload(t, id, "chunks", "", delAuth, third)
+	assert.Equal(t, http.StatusBadRequest, rep.Status, "an existing index needs force_rebuild=1")
+	rep = dataIdxUpload(t, id, "chunks", "&force_rebuild=1", delAuth, third)
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	got = nodesB4Sub(t, nodesB4Sub(t, nodesB4Get(t, id), "indexes"), "chunks")
+	assert.Equal(t, nodesB4SHA256(third), got["sha256"])
+	assert.Equal(t, json.Number("3"), got["total_units"])
+	assert.Equal(t, true, got["uploaded"])
 
 	// an admin may replace it (force_rebuild=1) and delete it
 	rep = dataIdxUpload(t, id, "chunks", "", adminAuth, second)
@@ -309,6 +342,37 @@ func TestUploadedIndexWriteOnce(t *testing.T) {
 	rep = nodesB4Do(t, "DELETE", "/node/"+id+"/index/chunks", adminAuth, nil, nil)
 	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
 	assert.NotContains(t, nodesB4Keys(nodesB4Sub(t, nodesB4Get(t, id), "indexes")), "chunks")
+
+	// the owner and a delegate with write access may delete it; any writer may upload a new name
+	for _, auth := range []string{user1Auth, delAuth} {
+		rep = dataIdxUpload(t, id, "chunks", "", user2Auth, first)
+		assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+		rep = nodesB4Do(t, "DELETE", "/node/"+id+"/index/chunks", user2Auth, nil, nil)
+		assert.Equal(t, http.StatusUnauthorized, rep.Status)
+		rep = nodesB4Do(t, "DELETE", "/node/"+id+"/index/chunks", auth, nil, nil)
+		assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+		assert.NotContains(t, nodesB4Keys(nodesB4Sub(t, nodesB4Get(t, id), "indexes")), "chunks")
+	}
+
+	// the owner and a delegate with write access may take the name for a custom subset index
+	rep = dataIdxUpload(t, id, "base", "", user1Auth, first)
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	for _, auth := range []string{user1Auth, delAuth} {
+		q := ""
+		if _, has := nodesB4Sub(t, nodesB4Get(t, id), "indexes")["chunks"]; has {
+			q = "&force_rebuild=1"
+		}
+		rep = dataIdxUpload(t, id, "chunks", q, user1Auth, first)
+		assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+		rep = dataIdxPutSubset(t, id, auth, [][2]string{{"parent_index", "base"}, {"index_name", "chunks"}}, []byte("2\n"))
+		assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+		got = nodesB4Sub(t, nodesB4Sub(t, nodesB4Poll(t, id, dataIdxSubsetDone("chunks", "1")), "indexes"), "chunks")
+		assert.Nil(t, got["uploaded"])
+		assert.Nil(t, got["sha256"])
+		code, body = dataIdxGet(t, "/node/"+id+"?download&index=chunks&part=1")
+		assert.Equal(t, http.StatusOK, code)
+		assert.Equal(t, "56789", string(body))
+	}
 
 	// built indexes stay deletable by writers
 	rep = nodesB4Do(t, "PUT", "/node/"+id+"/index/line", user2Auth, nil, nil)
@@ -447,12 +511,14 @@ func TestSubsetIndexPut(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, lines[2], string(body))
 
-	// an admin may replace an uploaded index by a subset index; the result is a built index
+	// an admin may replace an uploaded index by a subset index, a user with write access only may not; the result is a built index
 	rep = dataIdxUpload(t, id, "up", "", user1Auth, dataIdxEntries(0, 1, 1, 1))
 	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
-	rep = dataIdxPutSubset(t, id, user1Auth, [][2]string{{"parent_index", "line"}, {"index_name", "up"}}, dataIdxSubsetList(4))
+	rep = nodesB4Do(t, "PUT", "/node/"+id+"/acl/write?users="+user2UUID, user1Auth, nil, nil)
+	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
+	rep = dataIdxPutSubset(t, id, user2Auth, [][2]string{{"parent_index", "line"}, {"index_name", "up"}}, dataIdxSubsetList(4))
 	assert.Equal(t, http.StatusUnauthorized, rep.Status)
-	assert.Equal(t, []string{"up is an uploaded index and cannot be replaced by a subset index."}, rep.Errors)
+	assert.Equal(t, []string{"up is an uploaded index and can only be replaced by an admin, the node owner or a delegate with write access to the node."}, rep.Errors)
 	rep = dataIdxPutSubset(t, id, adminAuth, [][2]string{{"parent_index", "line"}, {"index_name", "up"}}, dataIdxSubsetList(4))
 	assert.Equal(t, http.StatusOK, rep.Status, "%v", rep.Errors)
 	up := nodesB4Sub(t, nodesB4Sub(t, nodesB4Poll(t, id, dataIdxSubsetDone("up", "1")), "indexes"), "up")
@@ -523,8 +589,9 @@ func TestUploadedIndexConcurrent(t *testing.T) {
 			winner = i
 			continue
 		}
-		assert.Equal(t, http.StatusUnauthorized, rep.Status)
-		assert.Equal(t, []string{"This index was uploaded and can only be replaced or deleted by an admin."}, rep.Errors)
+		// the uploads are sent by the node owner, who may replace the index but did not ask for it
+		assert.Equal(t, http.StatusBadRequest, rep.Status)
+		assert.Equal(t, []string{"This index already exists, please add the parameter 'force_rebuild=1' to force a rebuild of the existing index."}, rep.Errors)
 	}
 	if !assert.NotEqual(t, -1, winner, "no upload succeeded") {
 		return

@@ -57,12 +57,6 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// ?export: the node directory as a zip for a peer server, admin only
-	if r.URL.Query().Has("export") {
-		exportNode(w, r, u, id)
-		return
-	}
-
 	// Load node by id
 	n, err := node.Load(id)
 	if err != nil {
@@ -91,8 +85,14 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 	// Gather query params
 	query := r.URL.Query()
 
+	// ?export: the node directory as a zip for a peer server, for any reader
+	if query.Has("export") {
+		exportNode(w, r, u, n)
+		return
+	}
+
 	// a virtual node's data is read from its sources: serving it needs read rights on every source
-	if n.File.Virtual && (query.Has("download") || query.Has("download_raw") || query.Has("download_url") || query.Has("download_post")) {
+	if n.File.Virtual && (query.Has("download") || query.Has("download_raw") || query.Has("download_url") || query.Has("download_post") || query.Has("download_idx")) {
 		if err = node.CheckSourcesReadable(u, n.File.VirtualParts); err != nil {
 			err_msg := "err@node_Read: (CheckSourcesReadable) id=" + id + ": " + err.Error()
 			logger.Error(err_msg)
@@ -254,13 +254,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			fr, err := n.FileReader()
-			defer fr.Close()
 			if err != nil {
 				err_msg := "err@node_Read: (node.FileReader) id=" + id + ": " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 				return
 			}
+			defer fr.Close()
 			s := &request.Streamer{R: []file.SectionReader{}, W: w, ContentType: "application/octet-stream", Filename: filename, Size: length, Filter: fFunc, Compression: compressionFormat}
 			s.R = append(s.R, io.NewSectionReader(fr, seek, length))
 			if err = s.Stream(download_raw); err != nil {
@@ -321,13 +321,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 
 			// open file
 			fr, err := n.FileReader()
-			defer fr.Close()
 			if err != nil {
 				err_msg := "err@node_Read: (node.FileReader) id=" + id + ": " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 				return
 			}
+			defer fr.Close()
 
 			// load index obj and info
 			idxInfo, ok := n.Indexes[idxName]
@@ -533,13 +533,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			// download full file
 		} else {
 			nf, err := n.FileReader()
-			defer nf.Close()
 			if err != nil {
 				err_msg := "err:@node_Read: (node.FileReader) " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 				return
 			}
+			defer nf.Close()
 			var s *request.Streamer
 			if n.Type == "subset" {
 				s = &request.Streamer{R: []file.SectionReader{}, W: w, ContentType: "application/octet-stream", Filename: filename, Size: n.File.Size, Filter: fFunc, Compression: compressionFormat}
@@ -588,7 +588,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				preauthFilename = preauthFilename + "." + compressionFormat
 			}
 			// set preauth
-			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options); err != nil {
+			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options, u.Uuid); err != nil {
 				err_msg := "err:@node_Read: (download_url) " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)

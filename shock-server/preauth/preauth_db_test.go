@@ -49,7 +49,7 @@ func TestLoadUnknownIsNotFound(t *testing.T) {
 
 func TestClaimOnce(t *testing.T) {
 	needDB(t)
-	_, err := New("claim_once", "download", []string{"n1"}, map[string]string{"filename": "f"})
+	_, err := New("claim_once", "download", []string{"n1"}, map[string]string{"filename": "f"}, "u1")
 	if !assert.NoError(t, err) {
 		return
 	}
@@ -80,7 +80,7 @@ func TestClaimUnknown(t *testing.T) {
 
 func TestClaimConcurrent(t *testing.T) {
 	needDB(t)
-	_, err := New("claim_race", "download", []string{"n1"}, nil)
+	_, err := New("claim_race", "download", []string{"n1"}, nil, "u1")
 	if !assert.NoError(t, err) {
 		return
 	}

@@ -98,7 +98,7 @@ func FindByUsernamePassword(username string, password string) (u *User, err erro
 	err = db.NotFound(c.FindOne(ctx, db.M{"username": username, "password": password}).Decode(u))
 	if err != nil {
 		if conf.DEBUG_AUTH {
-			err = fmt.Errorf("(FindByUsernamePassword) (username: %s) c.Find returned: %s", username, err.Error())
+			err = fmt.Errorf("(FindByUsernamePassword) (username: %s) c.Find returned: %w", username, err)
 		}
 		return
 	}

@@ -36,7 +36,7 @@ func expTestZip(t *testing.T, w io.Writer, nodeDir string, roots []string) (erro
 	}
 	defer data.Close()
 	var logs []string
-	err = writeExportZip(w, expTestID, data, nodeDir, roots, func(m string) { logs = append(logs, m) })
+	err = writeExportZip(w, expTestID, data, nodeDir, roots, true, func(m string) { logs = append(logs, m) })
 	return err, logs
 }
 
@@ -103,6 +103,45 @@ func TestWriteExportZipEntries(t *testing.T) {
 		assert.Contains(t, logs[1], "skipping idx/dirlink")
 		assert.Contains(t, logs[2], "skipping idx/outside.idx")
 		assert.Contains(t, logs[3], "skipping idx/sub")
+	}
+}
+
+// For a reader that is neither admin nor owner (sidecar false) the sidecar is
+// left out, silently; the data file and the index files are exported as ever.
+func TestWriteExportZipWithoutSidecar(t *testing.T) {
+	nodeDir := filepath.Join(t.TempDir(), expTestID)
+	roots := []string{nodeDir}
+	expTestWrite(t, nodeDir, expTestID+".data", "the data")
+	expTestWrite(t, nodeDir, expTestID+".bson", "the sidecar")
+	expTestWrite(t, nodeDir, "idx/line.idx", "line index")
+	// not the sidecar by another name either
+	expTestWrite(t, nodeDir, "idx/"+expTestID+".bson", "an index file")
+
+	for _, sidecar := range []bool{true, false} {
+		data, err := openExportFile(filepath.Join(nodeDir, expTestID+".data"), roots)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var buf bytes.Buffer
+		var logs []string
+		err = writeExportZip(&buf, expTestID, data, nodeDir, roots, sidecar, func(m string) { logs = append(logs, m) })
+		data.Close()
+		assert.NoError(t, err)
+		assert.Empty(t, logs)
+		want := map[string]string{
+			expTestID + ".data":          "the data",
+			"idx/line.idx":               "line index",
+			"idx/" + expTestID + ".bson": "an index file",
+		}
+		if sidecar {
+			want[expTestID+".bson"] = "the sidecar"
+		}
+		got, files := expTestEntries(t, buf.Bytes())
+		assert.Equal(t, want, got, "sidecar=%v", sidecar)
+		assert.Equal(t, expTestID+".data", files[0].Name)
+		if !sidecar {
+			assert.NotContains(t, buf.String(), "the sidecar")
+		}
 	}
 }
 
@@ -273,7 +312,7 @@ func expTestZipData(t *testing.T, w io.Writer, nodeDir string, roots []string) (
 	}
 	defer data.Close()
 	var logs []string
-	err = writeExportZip(w, expTestID, data, nodeDir, roots, func(m string) { logs = append(logs, m) })
+	err = writeExportZip(w, expTestID, data, nodeDir, roots, true, func(m string) { logs = append(logs, m) })
 	return err, logs
 }
 

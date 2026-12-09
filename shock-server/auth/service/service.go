@@ -98,7 +98,8 @@ func Load(path string) error {
 
 // Auth returns the service account named by the secret in header.
 // Errors: ErrNotService when the header carries no service secret,
-// e.InvalidCredentials for an unknown secret.
+// e.ErrCredentialsRejected for an unknown secret, e.ErrAuthUnavailable when
+// MongoDB fails.
 func Auth(header string) (*user.User, time.Time, error) {
 	scheme, secret, found := strings.Cut(header, " ")
 	if !found {
@@ -116,11 +117,11 @@ func Auth(header string) (*user.User, time.Time, error) {
 	sum := sha256.Sum256([]byte(secret))
 	name, ok := names[hex.EncodeToString(sum[:])]
 	if !ok {
-		return nil, time.Time{}, errors.New(e.InvalidCredentials)
+		return nil, time.Time{}, e.ErrCredentialsRejected
 	}
 	u := &user.User{Username: name}
 	if err := u.SetMongoInfo(); err != nil {
-		return nil, time.Time{}, fmt.Errorf("(service) MongoDB: %w", err)
+		return nil, time.Time{}, fmt.Errorf("(service) MongoDB: %w: %w", e.ErrAuthUnavailable, err)
 	}
 	return u, time.Time{}, nil
 }

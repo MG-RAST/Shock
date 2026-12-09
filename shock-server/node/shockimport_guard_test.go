@@ -88,10 +88,13 @@ func pullRawEntry(t *testing.T, zw *zip.Writer, h *zip.FileHeader, body []byte) 
 	mustOK(t, err)
 }
 
-// Index files beyond the limits refuse the archive: one that deflates to more
-// than the idx total (a zip bomb), one that declares terabytes, several that
-// exceed the total together, more entries than allowed.
+// Index files beyond the limits are all skipped, the data file is imported
+// and verified: one that deflates to more than the idx total (a zip bomb),
+// one that declares terabytes, several that exceed the total together, more
+// entries than allowed.
 func TestPullIdxLimits(t *testing.T) {
+	assert.EqualValues(t, 1<<30, shockImportIdxMinTotal, "default idx total")
+
 	id := "a0b1c2d3-0000-4000-8000-00000000bad0"
 	declared := func() []byte {
 		var buf bytes.Buffer
@@ -109,24 +112,55 @@ func TestPullIdxLimits(t *testing.T) {
 		for _, c := range []struct {
 			name    string
 			archive []byte
-			want    string
 		}{
-			{"bomb", pullZip(t, pullEntry{name: id + ".data", body: pullContent}, pullEntry{name: "idx/record.idx", body: zeros}), "index files of more than 2048 bytes in all"},
-			{"declared", declared, "idx/record.idx declares 1099511627776 bytes"},
+			{"bomb", pullZip(t, pullEntry{name: id + ".data", body: pullContent}, pullEntry{name: "idx/record.idx", body: zeros})},
+			{"declared", declared},
 			{"sum", pullZip(t, pullEntry{name: id + ".data", body: pullContent},
 				pullEntry{name: "idx/a.idx", body: strings.Repeat("a", 1000)},
 				pullEntry{name: "idx/b.idx", body: strings.Repeat("b", 1000)},
-				pullEntry{name: "idx/c.idx", body: strings.Repeat("c", 100)}), "index files of more than 2048 bytes in all"},
+				pullEntry{name: "idx/c.idx", body: strings.Repeat("c", 100)})},
 			{"too many", pullZip(t, pullEntry{name: id + ".data", body: pullContent},
 				pullEntry{name: "idx/1.idx", body: "1"}, pullEntry{name: "idx/2.idx", body: "2"},
-				pullEntry{name: "idx/3.idx", body: "3"}, pullEntry{name: "idx/4.idx", body: "4"}), "4 index files, at most 3 allowed"},
+				pullEntry{name: "idx/3.idx", body: "3"}, pullEntry{name: "idx/4.idx", body: "4"})},
 		} {
 			t.Run(mode+":"+c.name, func(t *testing.T) {
+				s := pullSetup(t, mode)
 				pullLimits(t, 2048, 3, 1<<20)
-				pullImportFails(t, mode, c.archive, -1, "", c.want)
+				n := pullNode(t, s, id, pullContent, "peer")
+				pullServeZip(t, c.archive)
+				err, sum := ShockImport(id, n, conf.LocationsMap["peer"])
+				mustOK(t, err)
+				assert.Equal(t, md5Of(pullContent), sum)
+				assert.Equal(t, pullContent, readData(t, dataPath(id)))
+				if mode == conf.HostModeCache {
+					assert.Equal(t, []string{id + ".data@", "idx/"}, pullListing(t, uuid2Path(id)))
+					assert.Equal(t, []string{id + ".data"}, pullListing(t, uuid2CachePath(id)), "no index file, no temporary file")
+				} else {
+					assert.Equal(t, []string{id + ".data", "idx/"}, pullListing(t, uuid2Path(id)), "no index file, no temporary file")
+					assert.Nil(t, pullListing(t, uuid2CachePath(id)))
+				}
 			})
 		}
 	}
+
+	// a wrong data file is refused as before, with the index files skipped
+	t.Run("skip, bad md5", func(t *testing.T) {
+		pullLimits(t, 2048, 3, 1<<20)
+		pullImportFails(t, conf.HostModeMaster, declared, -1, md5Of("other"), "md5 of the data file")
+	})
+
+	// the idx total is at least 4 x the file size (a line index of short lines)
+	t.Run("4 x file size", func(t *testing.T) {
+		s := pullSetup(t, conf.HostModeMaster)
+		pullLimits(t, 16, 3, 1<<20)
+		id := "a0b1c2d3-0000-4000-8000-00000000b00d"
+		n := pullNode(t, s, id, pullContent, "peer")
+		pullServeZip(t, pullZip(t, pullEntry{name: id + ".data", body: pullContent},
+			pullEntry{name: "idx/line.idx", body: strings.Repeat("1", 4*len(pullContent))}))
+		err, _ := ShockImport(id, n, conf.LocationsMap["peer"])
+		mustOK(t, err)
+		assert.Equal(t, []string{id + ".data", "idx/", "idx/line.idx"}, pullListing(t, uuid2Path(id)))
+	})
 
 	// within the limits: imported
 	t.Run("at the limits", func(t *testing.T) {
@@ -217,6 +251,51 @@ func TestPullKeepsExistingIndexFiles(t *testing.T) {
 		assert.Equal(t, []string{"idx/", "idx/record.idx"}, pullListing(t, uuid2CachePath(id)), "only what the import created is gone")
 		assert.Equal(t, []string{"idx"}, pullListing(t, uuid2Path(id)))
 	})
+}
+
+// An index file that appears at the final name just before the import puts
+// its own there (a local index build) is left untouched, also when the import
+// fails afterwards; the other index files are imported.
+func TestPullIdxPlacementNeverReplaces(t *testing.T) {
+	for _, c := range []struct {
+		name, mode string
+		fail       bool
+	}{{"master", conf.HostModeMaster, false}, {"cache", conf.HostModeCache, false}, {"rollback", conf.HostModeCache, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			s := pullSetup(t, c.mode)
+			id := "a0b1c2d3-0000-4000-8000-00000000b00e"
+			n := pullNode(t, s, id, pullContent, "peer")
+			destDir := uuid2Path(id)
+			if c.mode == conf.HostModeCache {
+				destDir = uuid2CachePath(id)
+			}
+			if c.fail {
+				// the links cannot be made: fails after the files are in place
+				mustOK(t, os.Remove(filepath.Join(uuid2Path(id), "idx")))
+				mustOK(t, os.WriteFile(filepath.Join(uuid2Path(id), "idx"), nil, 0600))
+			}
+			local := filepath.Join(destDir, "idx", "record.idx")
+			t.Cleanup(func() { shockImportBeforeIdxPlace = nil })
+			shockImportBeforeIdxPlace = func(final string) {
+				if final == local {
+					mustOK(t, os.WriteFile(local, []byte("LOCAL INDEX"), 0600))
+				}
+			}
+			pullServeZip(t, pullGoodArchive(t, id))
+			placed := pullRecordPlaced(t, nil)
+			err, _ := ShockImport(id, n, conf.LocationsMap["peer"])
+			assert.Equal(t, "LOCAL INDEX", readData(t, local))
+			assert.NotContains(t, *placed, local)
+			if c.fail {
+				assert.ErrorContains(t, err, "not a directory")
+				assert.Equal(t, []string{"idx/", "idx/record.idx"}, pullListing(t, destDir), "only what the import created is gone")
+				return
+			}
+			mustOK(t, err)
+			assert.Equal(t, "chunk index", readData(t, filepath.Join(destDir, "idx", "chunkrecord.idx")))
+			assert.Equal(t, []string{id + ".data", "idx/", "idx/chunkrecord.idx", "idx/record.idx"}, pullListing(t, destDir), "no temporary files")
+		})
+	}
 }
 
 // host_mode=cache: if an idx dir is a symlink (handleIdxZipFile links the
