@@ -99,11 +99,10 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	}
 
 	// Check if already at the target location
-	for _, loc := range node.Locations {
-		if loc.ID == conf.DEFAULT_LOCATION && loc.Stored {
-			logger.Debug(2, "(UploadManager) Node %s already stored at %s, skipping", nodeId, conf.DEFAULT_LOCATION)
-			return
-		}
+	if node.storedAt(conf.DEFAULT_LOCATION) {
+		logger.Debug(2, "(UploadManager) Node %s already stored at %s, skipping upload", nodeId, conf.DEFAULT_LOCATION)
+		releaseLocalData(node)
+		return
 	}
 
 	// Get location config
@@ -120,7 +119,7 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	}
 
 	// Perform the upload
-	err, verified := S3Upload(nodeId, node, locationConfig)
+	err, verified := s3Upload(nodeId, node, locationConfig)
 	if err != nil {
 		logger.Errorf("(UploadManager) Failed to upload node %s to %s: %s", nodeId, conf.DEFAULT_LOCATION, err.Error())
 		return
@@ -141,8 +140,14 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 
 	err = node.AddLocation(newLocation)
 	if err != nil {
-		// Location might already exist (race condition), try to update it
+		// the location exists (e.g. added with stored=false): mark it stored
 		logger.Debug(2, "(UploadManager) AddLocation for node %s returned: %s", nodeId, err.Error())
+		for i := range node.Locations {
+			if node.Locations[i].ID == conf.DEFAULT_LOCATION {
+				node.Locations[i].Stored = true
+				node.Locations[i].RequestedDate = &now
+			}
+		}
 	}
 
 	// Save the node
@@ -153,4 +158,7 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	}
 
 	logger.Infof("(UploadManager) Successfully uploaded node %s to %s", nodeId, conf.DEFAULT_LOCATION)
+
+	// verified and recorded: the local data file may become a cached copy
+	releaseLocalData(node)
 }

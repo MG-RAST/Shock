@@ -172,7 +172,7 @@ LocationLoop:
 		// download location types that are handled by external scripts
 		switch locationConfig.Type {
 		case "S3":
-			err, md5sum = S3Download(uuid, nodeInstance, locationConfig)
+			err, md5sum = s3Download(uuid, nodeInstance, locationConfig)
 
 		case "Azure":
 			err, md5sum = AzureDownload(uuid, nodeInstance, locationConfig)

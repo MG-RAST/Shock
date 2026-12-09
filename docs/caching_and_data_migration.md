@@ -138,6 +138,25 @@ upload_workers = 3
 
 When a file is uploaded to Shock, the auto-upload workers will asynchronously copy it to the configured remote location. The node's `locations` field is updated once the upload completes.
 
+### S3 as primary store (`auto_upload_release`)
+
+With `auto_upload_release = true` the S3 location becomes the primary home of node data and the local disk only a cache. After an auto-upload has been verified (the uploaded size matches) and the node has been saved with `{"id": <default_location>, "stored": true}`, the worker moves the local data file into the cache. A worker that finds the node already stored at `default_location` does the same. The file goes to `cache_path/aa/bb/cc/<id>/<id>.data`, the data path becomes a symlink to it, and the copy is registered with the cache. This is the same state a download from S3 leaves, so from then on the file is a cached copy. Reads go through the symlink. The CacheReaper evicts the copy after `cache_ttl`, or when disk usage passes the watermark, under the usual conditions (for example, no copy node references it). After an eviction, the next read downloads the file from S3 again.
+
+```ini
+[Cache]
+cache_path = /usr/local/shock/cache
+auto_upload = true
+default_location = s3
+auto_upload_release = true
+```
+
+- Requirements (checked at startup, the server refuses to start otherwise): `auto_upload = true`, a `default_location` defined in `Locations.yaml` with `Type: S3`, and a `cache_path`. The location must also be `Persistent: true` (not checked at startup): without it a copy could never be evicted, so nothing is released.
+- A file stays where it is (logged at debug level) if the node has no md5, is virtual, does not own its data file (copy/subset node, `keep_file` import), its data file is not a regular file in the data directory, the node's size does not match the file, an upload or index build holds a lock on the node, or the node's cache directory is pinned. Nothing is released when the upload failed or could not be verified.
+- Index files (`idx/`) are not uploaded and stay in the data directory.
+- On one filesystem the file gets its cache name by a hard link. Across filesystems it is copied to a temporary file in the cache directory and its size is checked. Then the data file is replaced by the symlink in one rename. The data path always holds the complete file.
+- Limitation: the upload queue lives only in memory (1000 entries). Nodes still queued when the server stops, or dropped because the queue was full (logged as `Upload queue full`), are never uploaded and so never released. They stay as regular files in the data directory. Only regular uploads (also `upload_url` and archive unpacking), path imports (`copy_file`, `move_file`, `keep_file`) and completed parts uploads are queued.
+- After an eviction, `?export` of the node returns 404 until a read has restored the file. A peer that pulls the node through a `Shock` location therefore fails meanwhile.
+
 ### MinIO as S3 Backend
 
 [MinIO](https://min.io/) is an S3-compatible object store that can be used as a local development and testing backend for Shock's S3 storage features. The repository includes a ready-to-use Docker Compose stack:
