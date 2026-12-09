@@ -2,8 +2,10 @@ package node
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -13,7 +15,9 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -295,6 +299,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 	// run and capture the output
 	out, err := cmd.Output()
 	if err != nil {
+		err = scriptErr(err)
 		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
 		//fmt.Printf("(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err.Error())
 		return
@@ -362,14 +367,12 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	}
 
 	// passing parameters to external program via ENV variables
-	envAuth := fmt.Sprintf("AWS_ACCESS_KEY_ID=%s", location.AuthKey)
-	envSecret := fmt.Sprintf("AWS_SECRET_ACCESS_KEY=%s", location.SecretKey)
-	newEnv := append(os.Environ(), envAuth, envSecret)
-	cmd.Env = newEnv
+	cmd.Env = s3Env(location)
 
 	// run and capture the output
 	out, err := cmd.Output()
 	if err != nil {
+		err = scriptErr(err)
 		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
 		return
 	}
@@ -394,12 +397,12 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	return
 }
 
-// S3Verify verify a file exists in S3 and matches expected size
+// S3Verify verify a file exists in S3 and matches the node: its size and,
+// where the ETag is the md5 of the object, its md5 (see s3Confirms)
 func S3Verify(uuid string, node *Node, location *conf.LocationConfig) (verified bool) {
 	functionName := "S3Verify"
 
 	itemkey := fmt.Sprintf("%s.data", uuid)
-	expectedSize := node.File.Size
 
 	argString := fmt.Sprintf("boto-s3-upload.py --bucket=%s --region=%s --objectname=%s --s3endpoint=%s --verify-only",
 		location.Bucket, location.Region, itemkey, location.URL)
@@ -407,36 +410,67 @@ func S3Verify(uuid string, node *Node, location *conf.LocationConfig) (verified 
 	cmd := exec.Command(args[0], args[1:]...)
 
 	// passing parameters to external program via ENV variables
-	envAuth := fmt.Sprintf("AWS_ACCESS_KEY_ID=%s", location.AuthKey)
-	envSecret := fmt.Sprintf("AWS_SECRET_ACCESS_KEY=%s", location.SecretKey)
-	newEnv := append(os.Environ(), envAuth, envSecret)
-	cmd.Env = newEnv
+	cmd.Env = s3Env(location)
 
 	// run and capture the output
 	out, err := cmd.Output()
 	if err != nil {
-		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
+		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, scriptErr(err))
 		return false
 	}
 
-	// Parse the returned size
-	sizeStr := strings.TrimRight(string(out), "\r\n")
-	var remoteSize int64
-	_, err = fmt.Sscanf(sizeStr, "%d", &remoteSize)
-	if err != nil {
-		logger.Debug(1, "(%s) failed to parse size from output: %s", functionName, sizeStr)
-		return false
-	}
-
-	// Verify by comparing sizes
-	if remoteSize == expectedSize {
-		verified = true
-		logger.Debug(2, "(%s) verified %s exists in %s (size: %d)", functionName, uuid, location.ID, remoteSize)
+	verified, why := s3Confirms(string(out), node.File.Size, node.File.Checksum["md5"])
+	if verified {
+		logger.Debug(2, "(%s) verified %s exists in %s (%s)", functionName, uuid, location.ID, strings.TrimSpace(string(out)))
 	} else {
-		logger.Errorf("(%s) size mismatch for %s: expected %d, got %d", functionName, uuid, expectedSize, remoteSize)
+		logger.Errorf("(%s) %s not confirmed in %s: %s", functionName, uuid, location.ID, why)
 	}
 
 	return
+}
+
+// s3MD5ETag matches an ETag that is the md5 of the object (single-part
+// upload); a multipart ETag ends in "-<parts>".
+var s3MD5ETag = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+
+// s3Confirms reports whether out, the output of boto-s3-upload.py
+// --verify-only ("<size> <etag>", or only "<size>"), confirms an object of
+// size bytes with the md5 md5sum; why says why not. The size must match. If
+// the ETag is a plain md5 and the node has an md5 they must match too; a
+// multipart ETag, no ETag or no md5 leave the check at the size.
+func s3Confirms(out string, size int64, md5sum string) (ok bool, why string) {
+	fields := strings.Fields(out)
+	if len(fields) == 0 {
+		return false, "no output"
+	}
+	remoteSize, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return false, fmt.Sprintf("failed to parse size from output: %q", out)
+	}
+	if remoteSize != size {
+		return false, fmt.Sprintf("size mismatch: expected %d, got %d", size, remoteSize)
+	}
+	if len(fields) > 1 && md5sum != "" && s3MD5ETag.MatchString(fields[1]) && !strings.EqualFold(fields[1], md5sum) {
+		return false, fmt.Sprintf("md5 mismatch: expected %s, the ETag is %s", md5sum, fields[1])
+	}
+	return true, ""
+}
+
+// scriptErr returns err with the end (at most 500 bytes) of what a failed
+// script wrote to stderr, which cmd.Output keeps in the *exec.ExitError.
+func scriptErr(err error) error {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return err
+	}
+	msg := bytes.TrimSpace(exit.Stderr)
+	if len(msg) > 500 {
+		msg = msg[len(msg)-500:]
+	}
+	if len(msg) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, msg)
 }
 
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************

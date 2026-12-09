@@ -1,6 +1,7 @@
 package node
 
 import (
+	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +29,8 @@ var s3Download = S3Download
 var releaseLink = os.Link
 
 // s3Verify confirms that the object of a node exists at an S3 location with
-// the node's size (S3Verify, a HEAD request); replaced in tests.
+// the node's size and, where the ETag tells, md5 (S3Verify, a HEAD request);
+// replaced in tests.
 var s3Verify = S3Verify
 
 // storedAt reports whether n has a location entry locID with stored=true.
@@ -97,7 +99,7 @@ func (n *Node) releaseRefusal() (why string, transient bool) {
 // stored flag may also have been set through the locations API), or (logged
 // as error) if moving fails; the data file is then left in place. retry
 // reports a refusal for a transient reason (file or index lock, node in
-// transit), see retryRelease. The node is marked in transit meanwhile, so
+// transit, object not confirmed), see retryRelease. The node is marked in transit meanwhile, so
 // the cache reaper and downloads keep away.
 //
 // See moveToCache for the move itself and why every intermediate state is
@@ -111,9 +113,14 @@ func releaseLocalData(n *Node) (released bool, retry bool) {
 		return false, transient
 	}
 	loc, ok := conf.LocationsMap[conf.DEFAULT_LOCATION]
-	if !ok || loc == nil || loc.Type != "S3" || !s3Verify(n.Id, n, loc) {
-		logger.Infof("(releaseLocalData) keeping the data file of %s: the object at %s could not be confirmed (S3Verify: exists with %d bytes)", n.Id, conf.DEFAULT_LOCATION, n.File.Size)
+	if !ok || loc == nil || loc.Type != "S3" {
+		logger.Infof("(releaseLocalData) keeping the data file of %s: %s is not an S3 location", n.Id, conf.DEFAULT_LOCATION)
 		return false, false
+	}
+	// may be a network error: transient
+	if !s3Verify(n.Id, n, loc) {
+		logger.Infof("(releaseLocalData) keeping the data file of %s: the object at %s could not be confirmed (S3Verify: exists with %d bytes and, where the ETag tells, the node's md5)", n.Id, conf.DEFAULT_LOCATION, n.File.Size)
+		return false, true
 	}
 
 	TransitMapMutex.Lock()
@@ -126,7 +133,7 @@ func releaseLocalData(n *Node) (released bool, retry bool) {
 	TransitMapMutex.Unlock()
 	defer n.UnSetInTransitLocked()
 
-	size, err := moveToCache(n.Id)
+	size, err := moveToCache(n.Id, n.File.Checksum["md5"])
 	if err != nil {
 		logger.Errorf("(releaseLocalData) data file of %s not released: %s", n.Id, err.Error())
 		return false, false
@@ -150,13 +157,13 @@ func releaseLocalData(n *Node) (released bool, retry bool) {
 // leaves at worst an extra name (the hard link or the complete renamed copy)
 // or a temporary file in the cache dir. The next release attempt of the node
 // (if it is queued again) first removes its temporary files, then takes a
-// leftover cache file with the size of the data file (releaseRefusal checked
-// it against the node) as the finished link or copy and only replaces the
-// data file by the link; a leftover of another size is removed and the file
-// linked or copied again. The cache file gets the current time as mtime, so
+// leftover cache file that is the data file itself (the hard link) or has its
+// size and the md5 md5sum of the node (the copy) as the finished link or copy
+// and only replaces the data file by the link; any other leftover is removed
+// and the file linked or copied again. The cache file gets the current time as mtime, so
 // that cache.Initialize does not take a released file for an old copy. On
 // error the data file is in place and the cache name, if created, removed.
-func moveToCache(id string) (size int64, err error) {
+func moveToCache(id string, md5sum string) (size int64, err error) {
 	dataFile := filepath.Join(uuid2Path(id), id+".data")
 	cacheDir := uuid2CachePath(id)
 	cacheFile := filepath.Join(cacheDir, id+".data")
@@ -183,10 +190,11 @@ func moveToCache(id string) (size int64, err error) {
 	}
 
 	// a cache file left by an earlier attempt (crash after the link or the
-	// copy, before the data file was replaced): complete if it has the size
+	// copy, before the data file was replaced): complete if it is the data
+	// file (hard link) or has its size and the node's md5 (copy)
 	leftover := false
 	if cfi, lerr := os.Lstat(cacheFile); lerr == nil && !cfi.IsDir() {
-		if cfi.Mode().IsRegular() && cfi.Size() == size {
+		if cfi.Mode().IsRegular() && (os.SameFile(fi, cfi) || (cfi.Size() == size && md5sum != "" && fileMD5(cacheFile) == md5sum)) {
 			leftover = true
 			logger.Infof("(releaseLocalData) %s: completing the release with the leftover %s", id, cacheFile)
 		} else if err = os.Remove(cacheFile); err != nil {
@@ -271,4 +279,18 @@ func copyToCache(src string, cacheDir string, dst string, size int64) (err error
 		return fmt.Errorf("cannot rename %s to %s: %w", tmpName, dst, err)
 	}
 	return nil
+}
+
+// fileMD5 returns the md5 of the file path as hex, "" if it cannot be read.
+func fileMD5(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := md5.New()
+	if _, err = io.Copy(h, f); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
 }

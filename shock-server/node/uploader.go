@@ -19,51 +19,75 @@ type UploadManager struct {
 }
 
 // A release (auto_upload_release) refused for a transient reason (file or
-// index lock, node in transit, node lock not obtained) is tried again: the
-// node is queued again after releaseRetryDelay, up to releaseAttempts
-// attempts in all. Replaced in tests.
+// index lock, node in transit, node lock not obtained, object not confirmed)
+// is tried again: the node is queued again after releaseRetryDelay, up to
+// releaseAttempts attempts in all. Replaced in tests.
 var (
 	releaseRetryDelay = 5 * time.Minute
 	releaseAttempts   = 3
 )
 
-// releaseTries counts the release attempts of the nodes queued again by
-// retryRelease.
+// releaseTries holds the release attempts (m) and the pending retry timers
+// of the nodes queued again by retryRelease. A node has an entry in m only
+// while a retry of it is pending or queued: every attempt that does not end
+// in a retry removes it (forgetRelease).
 var releaseTries = struct {
 	sync.Mutex
-	m map[string]int
-}{m: map[string]int{}}
+	m      map[string]int
+	timers map[string]*time.Timer
+}{m: map[string]int{}, timers: map[string]*time.Timer{}}
 
 // lockUploadNode takes the node lock for processUpload; replaced in tests.
 var lockUploadNode = func(id string) error { return locker.NodeLockMgr.LockNode(id) }
 
 // retryRelease queues nodeId again after releaseRetryDelay unless it has had
-// releaseAttempts attempts; why is logged.
+// releaseAttempts attempts; why is logged. While a retry of the node is
+// pending, further calls (the node was queued more than once) do nothing.
 func retryRelease(nodeId string, why string) {
 	releaseTries.Lock()
+	defer releaseTries.Unlock()
+	if releaseTries.timers[nodeId] != nil {
+		return
+	}
 	tries := releaseTries.m[nodeId] + 1
 	if tries >= releaseAttempts {
 		delete(releaseTries.m, nodeId)
-		releaseTries.Unlock()
 		logger.Infof("(UploadManager) data file of node %s not released after %d attempts: %s", nodeId, tries, why)
 		return
 	}
 	releaseTries.m[nodeId] = tries
-	releaseTries.Unlock()
 	logger.Infof("(UploadManager) data file of node %s not released (%s), trying again in %s", nodeId, why, releaseRetryDelay)
-	time.AfterFunc(releaseRetryDelay, func() { QueueUpload(nodeId) })
+	var timer *time.Timer
+	timer = time.AfterFunc(releaseRetryDelay, func() {
+		releaseTries.Lock()
+		defer releaseTries.Unlock()
+		if releaseTries.timers[nodeId] != timer {
+			return // cancelled
+		}
+		delete(releaseTries.timers, nodeId)
+		if !QueueUpload(nodeId) {
+			delete(releaseTries.m, nodeId)
+		}
+	})
+	releaseTries.timers[nodeId] = timer
+}
+
+// forgetRelease drops the attempt count of nodeId unless a retry is pending.
+func forgetRelease(nodeId string) {
+	releaseTries.Lock()
+	if releaseTries.timers[nodeId] == nil {
+		delete(releaseTries.m, nodeId)
+	}
+	releaseTries.Unlock()
 }
 
 // release runs releaseLocalData on n and queues it again if the release was
-// refused for a transient reason.
-func release(n *Node) {
-	if _, retry := releaseLocalData(n); retry {
-		retryRelease(n.Id, "file or index lock, or node in transit")
-		return
+// refused for a transient reason (retry).
+func release(n *Node) (retry bool) {
+	if _, retry = releaseLocalData(n); retry {
+		retryRelease(n.Id, "file or index lock, node in transit, or object not confirmed")
 	}
-	releaseTries.Lock()
-	delete(releaseTries.m, n.Id)
-	releaseTries.Unlock()
+	return retry
 }
 
 // InitUploader initializes the upload worker pool
@@ -99,17 +123,20 @@ func InitUploader() {
 	logger.Infof("(InitUploader) UploadManager started with %d workers, target location: %s", workers, conf.DEFAULT_LOCATION)
 }
 
-// QueueUpload adds a node ID to the upload queue (non-blocking)
-func QueueUpload(nodeId string) {
+// QueueUpload adds a node ID to the upload queue (non-blocking); it reports
+// whether the node was queued
+func QueueUpload(nodeId string) bool {
 	if UploadQueue == nil {
-		return
+		return false
 	}
 
 	select {
 	case UploadQueue <- nodeId:
 		logger.Debug(2, "(QueueUpload) Queued node %s for upload", nodeId)
+		return true
 	default:
 		logger.Errorf("(QueueUpload) Upload queue full, dropping node %s", nodeId)
+		return false
 	}
 }
 
@@ -126,11 +153,20 @@ func (um *UploadManager) worker(id int) {
 func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	logger.Debug(2, "(UploadManager) Worker %d processing node %s", workerId, nodeId)
 
+	// an attempt that does not end in a retry is the node's last
+	retry := false
+	defer func() {
+		if !retry {
+			forgetRelease(nodeId)
+		}
+	}()
+
 	// Lock the node
 	err := lockUploadNode(nodeId)
 	if err != nil {
 		logger.Errorf("(UploadManager) Failed to lock node %s: %s", nodeId, err.Error())
 		if conf.AUTO_UPLOAD_RELEASE {
+			retry = true
 			retryRelease(nodeId, "node lock: "+err.Error())
 		}
 		return
@@ -150,13 +186,17 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 		return
 	}
 
-	// Check if already at the target location
+	// Check if already at the target location. The stored flag may have been
+	// set through the locations API: without the object there the node is
+	// uploaded like any other
 	if node.storedAt(conf.DEFAULT_LOCATION) {
-		logger.Debug(2, "(UploadManager) Node %s already stored at %s, skipping upload", nodeId, conf.DEFAULT_LOCATION)
-		// releaseLocalData confirms the object with S3Verify first: the
-		// stored flag may have been set through the locations API
-		release(node)
-		return
+		loc, ok := conf.LocationsMap[conf.DEFAULT_LOCATION]
+		if !ok || loc.Type != "S3" || s3Verify(nodeId, node, loc) {
+			logger.Debug(2, "(UploadManager) Node %s already stored at %s, skipping upload", nodeId, conf.DEFAULT_LOCATION)
+			retry = release(node)
+			return
+		}
+		logger.Infof("(UploadManager) Node %s is marked stored at %s but the object could not be confirmed, uploading", nodeId, conf.DEFAULT_LOCATION)
 	}
 
 	// Get location config
@@ -214,5 +254,5 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	logger.Infof("(UploadManager) Successfully uploaded node %s to %s", nodeId, conf.DEFAULT_LOCATION)
 
 	// verified and recorded: the local data file may become a cached copy
-	release(node)
+	retry = release(node)
 }

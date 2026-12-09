@@ -59,12 +59,11 @@ func s3pEnv(t *testing.T) (*guardStore, *s3pBucket) {
 	cache.CacheMap = map[string]*cache.Item{}
 	cache.CacheMapLock.Unlock()
 	t.Cleanup(func() {
+		// first: no retry timer may queue into UploadQueue from here on
+		s3pStopRetries()
 		conf.AUTO_UPLOAD, conf.AUTO_UPLOAD_RELEASE, conf.DEFAULT_LOCATION = prevUp, prevRel, prevLoc
 		s3Upload, s3Download, releaseLink, store = prevUpload, prevDownload, prevLink, prevStore
 		s3Verify, UploadQueue, releaseRetryDelay, releaseAttempts, lockUploadNode = prevVerify, prevQueue, prevDelay, prevAttempts, prevLock
-		releaseTries.Lock()
-		releaseTries.m = map[string]int{}
-		releaseTries.Unlock()
 		cache.CacheMapLock.Lock()
 		cache.CacheMap = prevMap
 		cache.CacheMapLock.Unlock()
@@ -119,6 +118,28 @@ func s3pEnv(t *testing.T) (*guardStore, *s3pBucket) {
 		return ok && int64(len(body)) == n.File.Size
 	}
 	return gs, b
+}
+
+// s3pStopRetries cancels the pending release retries and forgets all
+// attempts. A retry timer queues under the releaseTries lock and only while
+// it is registered, so none touches UploadQueue once this has returned.
+func s3pStopRetries() {
+	releaseTries.Lock()
+	defer releaseTries.Unlock()
+	for id, timer := range releaseTries.timers {
+		timer.Stop()
+		delete(releaseTries.timers, id)
+	}
+	releaseTries.m = map[string]int{}
+}
+
+// s3pTries returns the release attempts counted for id and whether it has
+// an entry.
+func s3pTries(id string) (int, bool) {
+	releaseTries.Lock()
+	defer releaseTries.Unlock()
+	n, ok := releaseTries.m[id]
+	return n, ok
 }
 
 // s3pNode stores node id with its own data file (content s3pContent) in its
@@ -275,8 +296,9 @@ func TestS3pReleaseExistingLocationEntry(t *testing.T) {
 }
 
 // TestS3pReleaseWhenAlreadyStored: a node already stored at the default
-// location is not uploaded again; it is released only if S3Verify confirms
-// the object (the stored flag can be set through the locations API).
+// location is not uploaded again if S3Verify confirms the object. If not
+// (the stored flag can be set through the locations API, with no object or
+// another one there), it is uploaded like any other node and then released.
 func TestS3pReleaseWhenAlreadyStored(t *testing.T) {
 	gs, b := s3pEnv(t)
 	id := uid("s3p-stored")
@@ -287,10 +309,10 @@ func TestS3pReleaseWhenAlreadyStored(t *testing.T) {
 	s3pProcess(id)
 
 	assert.Empty(t, b.uploads)
-	assert.Equal(t, []string{id}, b.verifies)
+	assert.Equal(t, []string{id, id}, b.verifies, "before skipping the upload and before the release")
 	s3pAssertReleased(t, id)
 
-	// flag set, but no object or one of another size: kept
+	// flag set, but no object or one of another size: uploaded, then released
 	missing := uid("s3p-stored-missing")
 	s3pNode(t, gs, missing)
 	gs.nodes[missing].Locations = []Location{{ID: "s3", Stored: true}}
@@ -302,10 +324,16 @@ func TestS3pReleaseWhenAlreadyStored(t *testing.T) {
 	s3pProcess(missing)
 	s3pProcess(short)
 
-	assert.Empty(t, b.uploads)
-	assert.Equal(t, []string{id, missing, short}, b.verifies)
-	s3pAssertKept(t, missing)
-	s3pAssertKept(t, short)
+	assert.Equal(t, []string{missing, short}, b.uploads)
+	assert.Equal(t, []string{id, id, missing, missing, short, short}, b.verifies)
+	assert.Equal(t, s3pContent, b.objects[missing])
+	assert.Equal(t, s3pContent, b.objects[short])
+	for _, n := range []string{missing, short} {
+		assert.True(t, s3pLoad(t, gs, n).storedAt("s3"), "still stored")
+		s3pAssertReleased(t, n)
+		_, counted := s3pTries(n)
+		assert.False(t, counted, "no retry left behind")
+	}
 }
 
 // TestS3pVerifyBeforeRelease: after an upload, the object is confirmed again
@@ -673,8 +701,9 @@ func TestS3pRetryTransientRefusal(t *testing.T) {
 	s3pNoNext(t, id)
 }
 
-// TestS3pRetryGivesUp: a transient refusal is tried releaseAttempts times
-// in all; a permanent one (no md5, object not confirmed) is not retried.
+// TestS3pRetryGivesUp: a transient refusal (index lock, object not
+// confirmed) is tried releaseAttempts times in all; a permanent one (no md5)
+// is not retried.
 func TestS3pRetryGivesUp(t *testing.T) {
 	gs, b := s3pEnv(t)
 	UploadQueue = make(chan string, 10)
@@ -694,7 +723,7 @@ func TestS3pRetryGivesUp(t *testing.T) {
 	s3pNoNext(t, id)
 	s3pAssertKept(t, id)
 	assert.Len(t, b.uploads, 1)
-	assert.Len(t, b.verifies, 0, "refused before the check")
+	assert.Len(t, b.verifies, releaseAttempts-1, "once per retry, before the upload is skipped; the release is refused before its check")
 
 	noMd5 := uid("s3p-retry-nomd5")
 	s3pNode(t, gs, noMd5)
@@ -702,12 +731,139 @@ func TestS3pRetryGivesUp(t *testing.T) {
 	s3pProcess(noMd5)
 	s3pNoNext(t, noMd5)
 
+	// the check fails (e.g. the network): tried again, then given up
 	unconfirmed := uid("s3p-retry-unconfirmed")
 	s3pNode(t, gs, unconfirmed)
-	gs.nodes[unconfirmed].Locations = []Location{{ID: "s3", Stored: true}}
+	var checks int
+	s3Verify = func(string, *Node, *conf.LocationConfig) bool { checks++; return false }
 	s3pProcess(unconfirmed)
+	for i := 1; i < releaseAttempts; i++ {
+		if !assert.True(t, s3pNext(t, unconfirmed), "attempt %d", i+1) {
+			return
+		}
+		s3pProcess(unconfirmed)
+	}
 	s3pNoNext(t, unconfirmed)
 	s3pAssertKept(t, unconfirmed)
+	assert.True(t, s3pLoad(t, gs, unconfirmed).storedAt("s3"))
+	// per attempt once before the release, and from the second attempt on
+	// (node marked stored) once before the upload is skipped or repeated
+	assert.Equal(t, 2*releaseAttempts-1, checks)
+	_, counted := s3pTries(unconfirmed)
+	assert.False(t, counted, "entry removed when giving up")
+}
+
+// TestS3pRetryRecoversFromUnconfirmed: an object that cannot be confirmed
+// right after the upload (a network error) does not leave the file
+// unreleased: the next attempt confirms it and releases, without uploading
+// again.
+func TestS3pRetryRecoversFromUnconfirmed(t *testing.T) {
+	gs, b := s3pEnv(t)
+	UploadQueue = make(chan string, 10)
+	id := uid("s3p-retry-blip")
+	s3pNode(t, gs, id)
+	verify := s3Verify
+	s3Verify = func(string, *Node, *conf.LocationConfig) bool { return false }
+
+	s3pProcess(id)
+	s3pAssertKept(t, id)
+	if !assert.True(t, s3pNext(t, id), "queued again") {
+		return
+	}
+	s3Verify = verify
+	s3pProcess(id)
+
+	assert.Len(t, b.uploads, 1, "not uploaded again")
+	s3pAssertReleased(t, id)
+	s3pNoNext(t, id)
+}
+
+// TestS3pRetryEntryRemoved: the attempt count of a node queued again is
+// dropped when the next attempt ends without a release or a further retry
+// (node deleted, no file, upload failed or not verified), and when the node
+// cannot be queued again (queue full).
+func TestS3pRetryEntryRemoved(t *testing.T) {
+	gs, b := s3pEnv(t)
+	realLock := lockUploadNode
+	// retried sends id into its second attempt: the first one does not get
+	// the node lock
+	retried := func(t *testing.T, id string) {
+		t.Helper()
+		lockUploadNode = func(string) error { return errors.New("Timeout!! Waited 30 mins on lock") }
+		s3pProcess(id)
+		lockUploadNode = realLock
+	}
+	for _, c := range []struct {
+		name string
+		then func(t *testing.T, id string)
+	}{
+		{"node deleted", func(t *testing.T, id string) {
+			gs.mu.Lock()
+			delete(gs.nodes, id)
+			gs.mu.Unlock()
+		}},
+		{"no file", func(t *testing.T, id string) { gs.nodes[id].File.Size = 0 }},
+		{"upload failed", func(t *testing.T, id string) {
+			b.uploadErr = errors.New("exit status 1")
+			t.Cleanup(func() { b.uploadErr = nil })
+		}},
+		{"upload not verified", func(t *testing.T, id string) {
+			b.verified = false
+			t.Cleanup(func() { b.verified = true })
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s3pStopRetries()
+			UploadQueue = make(chan string, 10)
+			id := uid("s3p-forget-" + c.name)
+			s3pNode(t, gs, id)
+			retried(t, id)
+			if !assert.True(t, s3pNext(t, id), "queued again") {
+				return
+			}
+			tries, _ := s3pTries(id)
+			assert.Equal(t, 1, tries, "counted")
+			c.then(t, id)
+			s3pProcess(id)
+			_, counted := s3pTries(id)
+			assert.False(t, counted, "entry removed")
+		})
+	}
+
+	t.Run("queue full", func(t *testing.T) {
+		s3pStopRetries()
+		UploadQueue = make(chan string, 1)
+		UploadQueue <- "another node"
+		id := uid("s3p-forget-full")
+		s3pNode(t, gs, id)
+		retried(t, id)
+		time.Sleep(5 * releaseRetryDelay)
+		assert.Eventually(t, func() bool { _, counted := s3pTries(id); return !counted },
+			time.Second, 5*time.Millisecond, "entry removed when the retry is dropped")
+		assert.Equal(t, "another node", <-UploadQueue)
+	})
+}
+
+// TestS3pRetryQueuedTwice: a node that is in the queue twice and refused
+// twice uses one attempt and gets one retry.
+func TestS3pRetryQueuedTwice(t *testing.T) {
+	gs, _ := s3pEnv(t)
+	UploadQueue = make(chan string, 10)
+	releaseRetryDelay = 100 * time.Millisecond
+	id := uid("s3p-retry-twice")
+	s3pNode(t, gs, id)
+	locker.FileLockMgr.Add(id)
+	t.Cleanup(func() { locker.FileLockMgr.Remove(id) })
+
+	s3pProcess(id)
+	s3pProcess(id)
+
+	tries, _ := s3pTries(id)
+	assert.Equal(t, 1, tries, "one attempt counted")
+	assert.True(t, s3pNext(t, id), "queued again")
+	if s3pNextWithin(id, 300*time.Millisecond) {
+		t.Errorf("queued twice")
+	}
 }
 
 // TestS3pRetryNodeLockBusy: a worker that cannot get the node lock queues
@@ -768,6 +924,24 @@ func TestS3pReleaseLeftovers(t *testing.T) {
 			}
 		})
 	}
+
+	// a file of the right size that is neither the data file nor has its
+	// md5 is not a leftover of this release: replaced
+	t.Run("other content", func(t *testing.T) {
+		id := uid("s3p-leftover-other")
+		s3pNode(t, gs, id)
+		gs.nodes[id].Locations = []Location{{ID: "s3", Stored: true}}
+		b.objects[id] = s3pContent
+		mustOK(t, os.MkdirAll(uuid2CachePath(id), 0700))
+		mustOK(t, os.WriteFile(cachePath(id), bytes.Repeat([]byte("x"), len(s3pContent)), 0600))
+		var linked int
+		releaseLink = func(oldname, newname string) error { linked++; return os.Link(oldname, newname) }
+
+		s3pProcess(id)
+
+		assert.Equal(t, 1, linked, "linked again")
+		s3pAssertReleased(t, id) // also: the content is the node's
+	})
 }
 
 // TestS3pReleaseSetsMtime: the released cache file gets the current mtime
@@ -780,12 +954,23 @@ func TestS3pReleaseSetsMtime(t *testing.T) {
 	old := time.Now().Add(-72 * time.Hour)
 	mustOK(t, os.Chtimes(dataPath(id), old, old))
 	start := time.Now().Add(-time.Second)
+	dataFile, err := os.Stat(dataPath(id))
+	mustOK(t, err)
+	var linkErrs []error
+	releaseLink = func(oldname, newname string) error {
+		lerr := os.Link(oldname, newname)
+		linkErrs = append(linkErrs, lerr)
+		return lerr
+	}
 
 	s3pProcess(id)
 
 	s3pAssertReleased(t, id)
+	// the hard-link path, where the cache file inherits the old mtime
+	assert.Equal(t, []error{nil}, linkErrs, "hard link made")
 	fi, err := os.Stat(cachePath(id))
 	if assert.NoError(t, err) {
+		assert.True(t, os.SameFile(dataFile, fi), "the cache file is the data file (hard link), not a copy")
 		assert.False(t, fi.ModTime().Before(start), "mtime %s", fi.ModTime())
 	}
 	mustOK(t, cache.Initialize())
