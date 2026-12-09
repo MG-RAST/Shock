@@ -34,15 +34,16 @@ var (
 
 // Limits on what a peer can make ShockImport write; package variables so that
 // tests can shorten them. With idxCap = max(shockImportIdxMinTotal,
-// File.Size): the index files of the archive declare at most idxCap bytes in
-// all (each entry is read exactly as declared), the archive has at most
-// shockImportIdxMaxEntries index files, and the response body has at most
-// File.Size + idxCap + (File.Size+idxCap)/1024 + shockImportBodySlack bytes.
-// The 1/1024 covers deflate overhead on incompressible data (older peers
-// compress), the slack the sidecar (a BSON document, at most 16 MiB in
-// MongoDB) and the zip headers. Exceeding any refuses the archive.
+// 4*File.Size) (a line index has 16 bytes per line): the response body has at
+// most File.Size + idxCap + (File.Size+idxCap)/1024 + shockImportBodySlack
+// bytes, a larger one is refused. The 1/1024 covers deflate overhead on
+// incompressible data (older peers compress), the slack the sidecar (a BSON
+// document, at most 16 MiB in MongoDB) and the zip headers. If the index
+// files of the archive declare more than idxCap bytes in all (each entry is
+// read exactly as declared) or are more than shockImportIdxMaxEntries, the
+// data file is imported and all index files are skipped.
 var (
-	shockImportIdxMinTotal   int64 = 64 << 20
+	shockImportIdxMinTotal   int64 = 1 << 30
 	shockImportIdxMaxEntries       = 64
 	shockImportBodySlack     int64 = 16 << 20
 )
@@ -50,6 +51,10 @@ var (
 // shockImportPlaced, if set (tests), is called after ShockImport put a file
 // or symlink in place.
 var shockImportPlaced func(path string)
+
+// shockImportBeforeIdxPlace, if set (tests), is called before ShockImport
+// puts the index file final in place.
+var shockImportBeforeIdxPlace func(final string)
 
 // exportIdxName matches the name of an index file that ShockImport extracts
 // from an export archive entry idx/<name>.
@@ -69,7 +74,7 @@ var errRedirectRefused = errors.New("redirect refused")
 // any other entry (older servers send more) are skipped, the local sidecar is
 // never written. The whole archive is refused if any entry name is absolute,
 // has a ".." element or a backslash, if an entry to extract is not a regular
-// file or appears twice, or if it exceeds the limits above. The data entry
+// file or appears twice, or if the body exceeds the limit above. The data entry
 // must have the size n.File.Size (no more is copied) and the md5
 // n.File.Checksum["md5"], which is mandatory.
 //
@@ -78,12 +83,13 @@ var errRedirectRefused = errors.New("redirect refused")
 // (refused if it is pinned, see cache.Pin) and the data node directory gets
 // symlinks to them. The response body is written to a temporary file (mode
 // 0600) in the destination node directory, the entries are extracted to
-// temporary names there and renamed into place only after the data entry has
+// temporary names there and put in place only after the data entry has
 // been verified, the data file first; an existing symlink at the data file is
 // removed first, never written through. An index file that exists locally
 // (in the data or the cache node directory, of any type) is never replaced:
-// that entry is skipped; if an idx directory is a symlink, all index files
-// are skipped. On any error nothing new is left in place (except files in a
+// that entry is skipped (index files are hard-linked into place, which fails
+// if the name exists); if an idx directory is a symlink or the index files
+// exceed the limits above, all index files are skipped. On any error nothing new is left in place (except files in a
 // cache node directory that was pinned meanwhile) and every temporary file is
 // removed; temporary files of an earlier import of the node that crashed are
 // removed at the start. The node is neither changed nor saved.
@@ -114,7 +120,7 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 	if n.File.Size < 0 {
 		return fmt.Errorf("invalid file size %d", n.File.Size), ""
 	}
-	idxCap := max(shockImportIdxMinTotal, n.File.Size)
+	idxCap := max(shockImportIdxMinTotal, 4*n.File.Size)
 	bodyCap := n.File.Size + idxCap + (n.File.Size+idxCap)/1024 + shockImportBodySlack
 
 	cacheMode := conf.HOST_MODE == conf.HostModeCache
@@ -181,15 +187,24 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 	if dataEntry.UncompressedSize64 != uint64(n.File.Size) {
 		return fmt.Errorf("data file in the archive has %d bytes, node has %d", dataEntry.UncompressedSize64, n.File.Size), ""
 	}
+	// index files beyond the limits: the data file is imported without them
+	idxSkip := ""
 	if len(idxEntries) > shockImportIdxMaxEntries {
-		return fmt.Errorf("export archive refused: %d index files, at most %d allowed", len(idxEntries), shockImportIdxMaxEntries), ""
+		idxSkip = fmt.Sprintf("%d index files, at most %d allowed", len(idxEntries), shockImportIdxMaxEntries)
 	}
 	var idxTotal uint64
 	for _, e := range idxEntries {
+		if idxSkip != "" {
+			break
+		}
 		if e.UncompressedSize64 > uint64(idxCap)-idxTotal {
-			return fmt.Errorf("export archive refused: index files of more than %d bytes in all (%s declares %d bytes)", idxCap, e.Name, e.UncompressedSize64), ""
+			idxSkip = fmt.Sprintf("index files of more than %d bytes in all (%s declares %d bytes)", idxCap, e.Name, e.UncompressedSize64)
 		}
 		idxTotal += e.UncompressedSize64
+	}
+	if idxSkip != "" {
+		logger.Infof("(%s) %s: importing the data file only, not the %d index file(s): %s", fn, uuid, len(idxEntries), idxSkip)
+		idxEntries = nil
 	}
 
 	// index files: nothing local is replaced or written through
@@ -234,7 +249,7 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 		idxNames = append(idxNames, name)
 	}
 
-	// verified: rename into place, the data file first, the index files after
+	// verified: put in place, the data file first, the index files after
 	var placed []string // created here, removed again on a later error
 	defer func() {
 		if err != nil {
@@ -278,17 +293,19 @@ func ShockImport(uuid string, n *Node, location *conf.LocationConfig) (err error
 	imported := 0
 	for _, name := range idxNames {
 		final := filepath.Join(destDir, "idx", name)
-		if _, lerr := os.Lstat(final); lerr == nil {
+		if shockImportBeforeIdxPlace != nil {
+			shockImportBeforeIdxPlace(final)
+		}
+		// a hard link, not a rename: never replaces what is at final
+		if lerr := os.Link(temps[final], final); os.IsExist(lerr) {
 			// appeared meanwhile: not replaced, the temporary file goes
 			logger.Infof("(%s) %s: keeping %s, not importing idx/%s", fn, uuid, final, name)
 			continue
-		} else if !os.IsNotExist(lerr) {
+		} else if lerr != nil {
 			err = lerr
 			return err, ""
 		}
-		if err = os.Rename(temps[final], final); err != nil {
-			return err, ""
-		}
+		os.Remove(temps[final])
 		delete(temps, final)
 		place(final)
 		imported++
