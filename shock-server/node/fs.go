@@ -164,9 +164,12 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 		}
 	}
 	if action == "move_file" {
-		// the rename only works on the device of the node's data dir
-		if err = li.sameDevice(node.Path()); err != nil {
-			return
+		// the file is renamed into PATH_DATA/temp and from there into the
+		// node's dir, which only works on the device of both
+		for _, dir := range []string{filepath.Join(conf.PATH_DATA, "temp"), node.Path()} {
+			if err = li.sameDevice(dir); err != nil {
+				return
+			}
 		}
 	}
 

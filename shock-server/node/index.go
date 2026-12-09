@@ -71,6 +71,10 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 
 	var f *os.File
 	if idxType == "bai" {
+		if n.keptFile() {
+			err = ErrKeptFileBam
+			return
+		}
 		err = index.CreateBamIndex(n.FilePath())
 		if err != nil {
 			return

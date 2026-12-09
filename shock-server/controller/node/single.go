@@ -283,6 +283,11 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 					return
 				}
+				if n.KeptFile() {
+					logger.Error("err@node_Read: (index/bai) id=" + id + ": " + node.ErrKeptFileBam.Error())
+					responder.RespondWithError(w, r, http.StatusBadRequest, node.ErrKeptFileBam.Error())
+					return
+				}
 
 				s := &request.Streamer{R: []file.SectionReader{}, W: w, ContentType: "application/octet-stream", Filename: filename, Size: n.File.Size, Filter: fFunc, Compression: compressionFormat}
 
@@ -645,8 +650,21 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		client := sc.New(post_url, sc.WithHTTPClient(&http.Client{}))
 
 		var uploadPath string
+		var uploadFile *os.File
 		if (post_opts["post_data"] == 1) && n.HasFile() && !n.HasFileLock() {
-			uploadPath = n.FilePath()
+			if n.KeptFile() {
+				// a keep_file import: send the file opened through local_paths
+				var ferr error
+				if uploadFile, ferr = n.OpenLocalData(); ferr != nil {
+					err_msg := "err@node_Read: (download_post) id=" + id + ": " + ferr.Error()
+					logger.Error(err_msg)
+					responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+					return
+				}
+				defer uploadFile.Close()
+			} else {
+				uploadPath = n.FilePath()
+			}
 		}
 
 		var nodeAttr map[string]interface{}
@@ -666,8 +684,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		}
 
 		createOpts := []sc.CreateOption{}
-		if uploadPath != "" {
-			createOpts = append(createOpts, sc.WithFilePath(uploadPath))
+		if uploadPath != "" || uploadFile != nil {
+			if uploadFile != nil {
+				createOpts = append(createOpts, sc.WithFile(uploadFile, path.Base(n.File.Path)))
+			} else {
+				createOpts = append(createOpts, sc.WithFilePath(uploadPath))
+			}
 			if n.File.Name != "" {
 				createOpts = append(createOpts, sc.WithFileName(n.File.Name))
 			}

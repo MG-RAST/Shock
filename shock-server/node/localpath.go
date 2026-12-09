@@ -14,7 +14,10 @@ import (
 // Only absolute entries count as configured; empty and relative entries are
 // ignored, and if no absolute entry remains, path uploads are refused. The
 // cleaned path is first compared on directory boundaries, so "/data" does not
-// allow "/data2/x" or "/data/../etc". Then symlinks are resolved in both the
+// allow "/data2/x" or "/data/../etc"; a path inside the symlink-resolved form
+// of an allowed directory passes as well (keep_file stores the resolved path,
+// which must stay readable when an entry is or lies below a symlink, e.g.
+// /scratch -> /mnt/lustre/scratch). Then symlinks are resolved in both the
 // path and the allowed directories and the comparison is repeated on the
 // resolved paths, so a symlink inside an allowed directory cannot point
 // outside of it. A path that does not exist returns the os.Stat error.
@@ -30,7 +33,7 @@ func checkLocalPath(path string, allowed string) (resolved string, err error) {
 	}
 	notAllowed := errNotLocalPath
 
-	if !insideAny(cleaned, roots) {
+	if !insideAny(cleaned, roots) && !insideAny(cleaned, resolvedRoots(roots)) {
 		return "", notAllowed
 	}
 
