@@ -1399,9 +1399,9 @@ func TestNodesB4LineIndex(t *testing.T) {
 	assert.Equal(t, []string{"line", "size"}, nodesB4Keys(idx))
 	line := nodesB4Sub(t, idx, "line")
 	assert.Equal(t, nodesB4IndexKeys, nodesB4Keys(line))
-	// CURRENT BEHAVIOUR (possible bug): total_units is the number of lines plus one for a file that ends in a newline
-	assert.Equal(t, json.Number("5"), line["total_units"])
-	assert.Equal(t, json.Number(fmt.Sprint(len(content)/5)), line["average_unit_size"], "average_unit_size = size / total_units")
+	// total_units is the number of lines
+	assert.Equal(t, json.Number("4"), line["total_units"])
+	assert.Equal(t, json.Number(fmt.Sprint(len(content)/4)), line["average_unit_size"], "average_unit_size = size / total_units")
 	assert.Nil(t, line["locked"])
 	assert.Regexp(t, nodesB4MilliRE, line["created_on"])
 	assert.NotEqual(t, nodesB4ZeroTime, line["created_on"])

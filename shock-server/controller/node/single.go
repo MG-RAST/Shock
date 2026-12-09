@@ -486,8 +486,9 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				} else if hasPart {
 					// download parts
 					for _, p := range query["part"] {
-						// special case for subset ranges
-						if idxInfo.Type == "subset" {
+						// special case for subset ranges, and for uploaded indexes: their entries may have gaps,
+						// overlap or be unsorted, so a range is read entry by entry and not as one span
+						if idxInfo.Type == "subset" || (idxInfo.Uploaded && n.File.Size != 0) {
 							recSlice, err := idx.Range(p, n.IndexPath()+"/"+idxName+".idx", idxInfo.TotalUnits)
 							if err != nil {
 								err_msg := "err@node_Read: (idx.Range) id=" + id + ": " + err.Error()

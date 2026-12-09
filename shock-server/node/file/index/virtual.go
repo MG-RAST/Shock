@@ -52,7 +52,7 @@ func SizePart(part string, v *vIndex) (pos int64, length int64, err error) {
 		startend := strings.Split(part, "-")
 		start, startEr := strconv.ParseInt(startend[0], 10, 64)
 		end, endEr := strconv.ParseInt(startend[1], 10, 64)
-		if startEr != nil || endEr != nil || start <= 0 || (start-1)*v.ChunkSize > v.size || end <= 0 || (end-1)*v.ChunkSize > v.size {
+		if startEr != nil || endEr != nil || start <= 0 || (start-1)*v.ChunkSize > v.size || end <= 0 || (end-1)*v.ChunkSize > v.size || start > end {
 			err = errors.New(e.InvalidIndexRange)
 			return
 		}

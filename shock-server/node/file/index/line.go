@@ -58,6 +58,11 @@ func (l *lineRecord) Create(file string) (count int64, format string, err error)
 			eof = true
 		}
 
+		// no entry for the empty remainder after the last line; an empty file keeps its single zero-length entry
+		if eof && n == 0 && count > 0 {
+			break
+		}
+
 		x := (buffer_pos * 16)
 		if x == 16777216 {
 			f.Write(b[:])
