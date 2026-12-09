@@ -20,7 +20,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/util"
 )
 
-//Update has node Modification functions
+// Update has node Modification functions
 func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock bool) (err error) {
 	// Exclusive conditions
 	// 1.1. has files[upload] (regular upload)
@@ -198,12 +198,8 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 			err = errors.New("path upload requires action field equal to copy_file, move_file, or keep_file")
 			return
 		}
-		var localPath string
-		if localPath, err = checkLocalPath(params["path"], conf.PATH_LOCAL); err != nil {
-			return
-		}
-
-		err = node.SetFileFromPath(localPath, params["action"])
+		// SetFileFromPath checks the path against local_paths and opens it
+		err = node.SetFileFromPath(params["path"], params["action"])
 		if err != nil {
 			err = fmt.Errorf("(node.SetFileFromPath) %s", err.Error())
 			return

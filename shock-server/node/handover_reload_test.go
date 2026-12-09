@@ -101,7 +101,11 @@ func TestSetFileFromPathAndPartsWriteOwnDataFile(t *testing.T) {
 		s.addFileless(t, id, o)
 	}
 	mustOK(t, os.MkdirAll(filepath.Join(conf.PATH_DATA, "temp"), 0700))
-	local := filepath.Join(t.TempDir(), "local.txt")
+	localDir := t.TempDir()
+	oldLocal := conf.PATH_LOCAL
+	conf.PATH_LOCAL = localDir
+	t.Cleanup(func() { conf.PATH_LOCAL = oldLocal })
+	local := filepath.Join(localDir, "local.txt")
 	mustOK(t, os.WriteFile(local, []byte("local content"), 0600))
 
 	n, err := Load(x)

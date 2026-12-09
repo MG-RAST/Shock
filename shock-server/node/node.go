@@ -204,21 +204,25 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 	if hasCheckSumMD5 {
 		matchingNodes := Nodes{}
 
-		_, err = dbFind(db.M{"file.checksum.md5": checkSumMD5, "type": "basic"}, &matchingNodes, "", nil) // TODO search in public and owner nodes only
+		// only nodes u may read: the result must not reveal whether a file
+		// with this md5 exists
+		q := db.M{"file.checksum.md5": checkSumMD5, "type": "basic"}
+		if !u.Admin {
+			q["$or"] = []db.M{{"acl.read": "public"}, {"acl.read": u.Uuid}, {"acl.owner": u.Uuid}}
+		}
+		_, err = dbFind(q, &matchingNodes, "", nil)
 		if err != nil {
 			return nil, err
 		}
 
-		if len(matchingNodes) > 0 {
-			var matchingNode *Node
-			matchingNode = matchingNodes[0]
-
-			params["copy_data"] = matchingNode.Id
-			delete(params, "path")
-
-		} else {
-			// node not found, continue as usual
+		for _, matchingNode := range matchingNodes {
+			if matchingNode.CanRead(u) {
+				params["copy_data"] = matchingNode.Id
+				delete(params, "path")
+				break
+			}
 		}
+		// no readable node found: continue as usual
 	}
 
 	if copy_data_id, hasCopyData := params["copy_data"]; hasCopyData {
@@ -228,12 +232,9 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 			return
 		}
 
-		rights := copy_data_node.Acl.Check(u.Uuid)
-		if copy_data_node.Acl.Owner != u.Uuid && u.Admin == false && copy_data_node.Acl.Owner != "public" && rights["read"] == false {
+		if !copy_data_node.CanRead(u) {
 			logger.Error("err@CreateNodeUpload: (Authenticate) id=" + copy_data_id + ": " + e.UnAuth)
-			//responder.RespondWithError(ctx, http.StatusUnauthorized, e.UnAuth)
-			//err = request.AuthError(err, ctx)
-			err = fmt.Errorf("copy_data_node auth error")
+			err = fmt.Errorf("%w: copy_data node %s", ErrSourceUnauthorized, copy_data_id)
 			return
 		}
 	}
@@ -245,12 +246,9 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 			return
 		}
 
-		rights := parentNode.Acl.Check(u.Uuid)
-		if parentNode.Acl.Owner != u.Uuid && u.Admin == false && parentNode.Acl.Owner != "public" && rights["read"] == false {
+		if !parentNode.CanRead(u) {
 			logger.Error("err@CreateNodeUpload: (Authenticate) id=" + parentNode_id + ": " + e.UnAuth)
-			//responder.RespondWithError(ctx, http.StatusUnauthorized, e.UnAuth)
-			//err = request.AuthError(err, ctx)
-			err = fmt.Errorf("parentNode auth error")
+			err = fmt.Errorf("%w: parent_node %s", ErrSourceUnauthorized, parentNode_id)
 			return
 		}
 	}
@@ -327,7 +325,17 @@ func CreateNodesFromArchiveFor(u *user.User, owner *user.User, params map[string
 	}
 
 	// get files / delete unpack dir when done
-	fileList, unpackDir, err := archive.FilesFromArchive(aFormat, archiveNode.FilePath())
+	archivePath := archiveNode.FilePath()
+	if archiveNode.keptFile() {
+		// a keep_file import: unpack the file opened through local_paths
+		af, aerr := openLocalImport(archiveNode.File.Path, conf.PATH_LOCAL)
+		if aerr != nil {
+			return nil, aerr
+		}
+		defer af.Close()
+		archivePath = fmt.Sprintf("/proc/self/fd/%d", af.Fd())
+	}
+	fileList, unpackDir, err := archive.FilesFromArchive(aFormat, archivePath)
 	defer os.RemoveAll(unpackDir)
 	if err != nil {
 		return nil, err
@@ -397,6 +405,10 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 			}
 		}
 		return file.MultiReaderAt(readers...), nil
+	}
+	if node.keptFile() {
+		// a keep_file import: opened through local_paths on every read
+		return openLocalImport(node.File.Path, conf.PATH_LOCAL)
 	}
 	return FMOpen(node.FilePath())
 }

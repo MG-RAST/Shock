@@ -250,6 +250,11 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 				return
 			}
+			if n.KeptFile() {
+				logger.Error("err@node_Index: (index/bai) id=" + nid + ": " + node.ErrKeptFileBam.Error())
+				responder.RespondWithError(w, r, http.StatusBadRequest, node.ErrKeptFileBam.Error())
+				return
+			}
 		}
 		if n.Type == "subset" && (idxType != "chunkrecord" || n.Subset.Parent.IndexName != "record") {
 			err_msg := "For subset nodes, Shock currently only supports subset and chunkrecord indexes. Also, for a chunkrecord index, the subset node must have been generated from a record index."

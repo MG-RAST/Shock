@@ -71,6 +71,10 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 
 	var f *os.File
 	if idxType == "bai" {
+		if n.keptFile() {
+			err = ErrKeptFileBam
+			return
+		}
 		err = index.CreateBamIndex(n.FilePath())
 		if err != nil {
 			return
@@ -78,7 +82,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 		indexFormat = "bai"
 	} else if idxType == "column" {
 		idxType = fmt.Sprintf("%s%d", idxType, colNum)
-		f, err = os.Open(n.FilePath())
+		f, err = n.OpenLocalData()
 		if err != nil {
 			return
 		}
@@ -122,7 +126,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 			err = fmt.Errorf("no indexer for index type %q", idxType)
 			return
 		}
-		f, err = os.Open(n.FilePath())
+		f, err = n.OpenLocalData()
 		if err != nil {
 			return
 		}

@@ -4,9 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
-	"syscall"
+	"path/filepath"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
@@ -139,80 +138,95 @@ func (node *Node) SetFileFromSubset(subsetIndices file.FormFile) (err error) {
 	return
 }
 
-// SetFileFromPath _
+// SetFileFromPath imports the file at path, which must lie inside one of the
+// local_paths directories (see openLocalImportAt). The file is opened once
+// and hashed (and for copy_file copied) from that descriptor. copy_file
+// copies it into a temporary file under PATH_DATA/temp and renames that to
+// the node's data file; move_file renames the opened file itself to the data
+// file (see moveLocalImport); keep_file leaves it in place and stores its
+// resolved path, which FileReader opens the same way on every read.
+// File.Name is the base name of the requested path.
 func (node *Node) SetFileFromPath(path string, action string) (err error) {
 	if action != "copy_file" && action != "move_file" && action != "keep_file" {
 		err = errors.New("setting file from path requires action field equal to copy_file, move_file or keep_file")
 		return
 	}
 
-	fileStat, err := os.Stat(path)
+	li, err := openLocalImportAt(path, conf.PATH_LOCAL)
 	if err != nil {
 		return
 	}
-	node.File.Name = fileStat.Name()
-	node.File.Size = fileStat.Size()
-	node.File.CreatedOn = fileStat.ModTime()
+	defer li.Close()
 
-	// only for copy_file and move_file
-	tmpPath := fmt.Sprintf("%s/temp/%d%d", conf.PATH_DATA, rand.Int(), rand.Int())
-
+	if action == "keep_file" {
+		if err = node.checkKeepFile(path, li.resolved); err != nil {
+			return
+		}
+	}
 	if action == "move_file" {
-		// Determine if device ID of src and target are the same before proceeding.
-		var devID1 uint64
-		var f, _ = os.Open(path)
-		var fi, _ = f.Stat()
-		sIf := fi.Sys()
-		s, ok := sIf.(*syscall.Stat_t)
-		if !ok {
-			err = errors.New("Could not determine device ID of data input file, try copy_file action instead.")
-			return
-		}
-
-		devID1 = uint64(s.Dev)
-
-		var devID2 uint64
-		var f2, _ = os.Open(tmpPath)
-		var fi2, _ = f2.Stat()
-		s2If := fi2.Sys()
-		s2, ok := s2If.(*syscall.Stat_t)
-		if !ok {
-			return errors.New("Could not complete move_file action, try copy_file action instead.")
-		}
-		devID2 = uint64(s2.Dev)
-
-		if devID1 != devID2 {
-			err = errors.New("Will not be able to rename file because data input file is on a different device than Shock data directory, try copy_file action instead.")
-			return
+		// the file is renamed into PATH_DATA/temp and from there into the
+		// node's dir, which only works on the device of both
+		for _, dir := range []string{filepath.Join(conf.PATH_DATA, "temp"), node.Path()} {
+			if err = li.sameDevice(dir); err != nil {
+				return
+			}
 		}
 	}
 
-	// Open file for reading.
-	f, err := os.Open(path)
+	fileStat, err := li.f.Stat()
 	if err != nil {
-		return err
+		return
 	}
-	defer f.Close()
 
 	// Set writer
 	var dst io.Writer
 	hasher := file.NewHasher()
 
+	var tmpFile *os.File
 	if action == "copy_file" {
-		tmpFile, err := os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+		tmpFile, err = os.CreateTemp(filepath.Join(conf.PATH_DATA, "temp"), "import-")
 		if err != nil {
 			return err
 		}
-		defer tmpFile.Close()
+		defer func() {
+			tmpFile.Close()
+			if err != nil {
+				os.Remove(tmpFile.Name())
+			}
+		}()
 		dst = io.MultiWriter(tmpFile, hasher)
 	} else {
 		dst = hasher
 	}
 
-	if _, err = io.Copy(dst, f); err != nil {
+	if _, err = io.Copy(dst, li.f); err != nil {
 		return err
 	}
+	if tmpFile != nil {
+		if err = tmpFile.Close(); err != nil {
+			return err
+		}
+	}
 
+	if action == "copy_file" {
+		err = os.Rename(tmpFile.Name(), node.ownDataPath())
+		if err != nil {
+			return
+		}
+		node.File.Path = ""
+	} else if action == "move_file" {
+		err = moveLocalImport(li, node.ownDataPath())
+		if err != nil {
+			return
+		}
+		node.File.Path = ""
+	} else {
+		node.File.Path = li.resolved
+	}
+
+	node.File.Name = filepath.Base(filepath.Clean(path))
+	node.File.Size = fileStat.Size()
+	node.File.CreatedOn = fileStat.ModTime()
 	hasher.SetChecksums(node.File.Checksum)
 
 	//fill size index info
@@ -227,22 +241,6 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 		AvgUnitSize: conf.CHUNK_SIZE,
 		Format:      "dynamic",
 		CreatedOn:   time.Now(),
-	}
-
-	if action == "copy_file" {
-		err = os.Rename(tmpPath, node.ownDataPath())
-		if err != nil {
-			return
-		}
-		node.File.Path = ""
-	} else if action == "move_file" {
-		err = os.Rename(path, node.ownDataPath())
-		if err != nil {
-			return
-		}
-		node.File.Path = ""
-	} else {
-		node.File.Path = path
 	}
 
 	// Queue for auto-upload if enabled

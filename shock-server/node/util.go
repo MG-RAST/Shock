@@ -251,7 +251,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(%s) cannot create temporary file: %s [Err: %s]", functionName, uuid, err.Error())
+		logger.Errorf("(%s) cannot create temporary file: %s [Err: %s]", functionName, uuid, err.Error())
 		return
 	}
 	tmpfile.Close()
@@ -307,8 +307,25 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	itemkey := fmt.Sprintf("%s.data", uuid)
 	filepath := node.FilePath()
 
+	// a keep_file import is opened through local_paths and handed to the
+	// script as file descriptor 3
+	var kept *os.File
+	if node.keptFile() {
+		if kept, err = node.OpenLocalData(); err != nil {
+			logger.Debug(1, "(%s) cannot open kept file: %s [Err: %s]", functionName, filepath, err.Error())
+			return
+		}
+		defer kept.Close()
+		filepath = "/dev/fd/3"
+	}
+
 	// Check if file exists
-	fileInfo, err := os.Stat(filepath)
+	var fileInfo os.FileInfo
+	if kept != nil {
+		fileInfo, err = kept.Stat()
+	} else {
+		fileInfo, err = os.Stat(filepath)
+	}
 	if err != nil {
 		logger.Debug(1, "(%s) file not found: %s [Err: %s]", functionName, filepath, err.Error())
 		return
@@ -319,6 +336,9 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 		location.Bucket, location.Region, filepath, itemkey, location.URL)
 	args := strings.Fields(argString)
 	cmd := exec.Command(args[0], args[1:]...)
+	if kept != nil {
+		cmd.ExtraFiles = []*os.File{kept}
+	}
 
 	// passing parameters to external program via ENV variables
 	envAuth := fmt.Sprintf("AWS_ACCESS_KEY_ID=%s", location.AuthKey)
@@ -410,7 +430,7 @@ func AzureDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -469,7 +489,7 @@ func AzureDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	// index bits now
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -512,7 +532,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -522,7 +542,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	ctx := context.Background()
 	client, err := storage.NewClient(ctx, option.WithAPIKey(location.SecretKey))
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)Failed to create GCloud client: %s", err)
+		logger.Errorf("(GCloudStoreDownload)Failed to create GCloud client: %s", err)
 		return
 	}
 
@@ -535,7 +555,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	// read an object
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload)  blob not found: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload)  blob not found: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer reader.Close()
@@ -564,7 +584,7 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 
 	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -576,7 +596,8 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	// read an object
 	reader, err = obj.NewReader(ctx)
 	if err != nil {
-		log.Fatalf("(GCloudStoreDownload) blob not found: %s [Err: %s]", indexfile, err.Error())
+		logger.Errorf("(GCloudStoreDownload) blob not found: %s [Err: %s]", indexfile, err.Error())
+		return
 	}
 	defer reader.Close()
 	_, err = io.Copy(tmpfile, reader)
@@ -757,7 +778,7 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
-		log.Fatalf("(ShockDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(ShockDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
 		return
 	}
 	defer tmpfile.Close()
@@ -813,7 +834,7 @@ func ShockDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 	// Writer the body to file
 	_, err = io.Copy(dst, resp.Body)
 	if err != nil {
-		log.Fatalf("(ShockDownload) Unable to download item %q for %s, %v", itemkey, uuid, err)
+		logger.Errorf("(ShockDownload) Unable to download item %q for %s, %v", itemkey, uuid, err)
 		return
 	}
 
@@ -992,7 +1013,7 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 
 	in, err := os.Open(filename)
 	if err != nil {
-		log.Fatalf("(%s) Cannot open file %s for reading [%s]", funcName, filename, err.Error())
+		logger.Errorf("(%s) Cannot open file %s for reading [%s]", funcName, filename, err.Error())
 		return
 	}
 	in.Close()
@@ -1002,14 +1023,14 @@ func handleDataFile(filename string, uuid string, funcName string) (err error) {
 	// create cache dir path
 	err = os.MkdirAll(cacheitempath, 0700)
 	if err != nil {
-		log.Fatalf("(%s) Unable to create cache path for item %s [%s], %s", funcName, cacheitemfile, cacheitempath, err.Error())
+		logger.Errorf("(%s) Unable to create cache path for item %s [%s], %s", funcName, cacheitemfile, cacheitempath, err.Error())
 		return
 	}
 	//logger.Infof("(FMOpen-> handleDataFile) created cache path ")
 
 	err = os.MkdirAll(itempath, 0700)
 	if err != nil {
-		log.Fatalf("(%s) Unable to create path for item %s [%s], %s", funcName, itemfile, itempath, err.Error())
+		logger.Errorf("(%s) Unable to create path for item %s [%s], %s", funcName, itemfile, itempath, err.Error())
 		return
 	}
 

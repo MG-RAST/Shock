@@ -7,13 +7,13 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/go-chi/chi/v5"
-	"github.com/MG-RAST/Shock/shock-server/db"
 )
 
 // GET, PUT, DELETE: /node/{nid}/locations/{loc}  , for PUT send body: {loc}, specify -H "Content-Type: application/json"
@@ -56,8 +56,7 @@ func LocationsRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if conf.USE_AUTH {
-		rights := n.Acl.Check(u.Uuid)
-		if n.Acl.Owner != u.Uuid && u.Admin == false && n.Acl.Owner != "public" && rights["read"] == false {
+		if !n.CanRead(u) {
 			logger.Error("err@node_Acl: (Authenticate) id=" + nid + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return
