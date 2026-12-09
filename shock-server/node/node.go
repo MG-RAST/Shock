@@ -471,18 +471,6 @@ func dataFileExists(p string) bool {
 	return err == nil
 }
 
-// dataReferences returns the other nodes whose file.path names the data file
-// of node (copy and subset nodes), with the query of the eviction guard. That
-// suffix regex makes MongoDB scan the whole file.path index; when it fails,
-// also on a timeout, the error says that nothing was changed.
-func (node *Node) dataReferences(fn string) (refs Nodes, err error) {
-	refs = Nodes{}
-	if _, err = dbFind(dataReferenceQuery(node.Id), &refs, "", nil); err != nil {
-		return nil, fmt.Errorf("(Node->%s) node %s left unchanged: cannot look up the nodes that use its data file: %s", fn, node.Id, err.Error())
-	}
-	return refs, nil
-}
-
 // usesDataOf reports whether the file.path of n names the data file of node
 // id, with the rule of dataReferenceQuery.
 func usesDataOf(n *Node, id string) bool {
