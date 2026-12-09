@@ -10,6 +10,7 @@ import (
 	"path"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	sc "github.com/MG-RAST/Shock/clients/shock-go"
@@ -485,6 +486,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					}
 				} else if hasPart {
 					// download parts
+					if idxInfo.Uploaded && idxPartEntries(query["part"]) > maxUploadedIndexEntries {
+						err_msg := fmt.Sprintf("err@node_Read: id=%s: the parts name more than %d entries of an uploaded index", id, maxUploadedIndexEntries)
+						logger.Error(err_msg)
+						responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+						return
+					}
 					for _, p := range query["part"] {
 						// special case for subset ranges, and for uploaded indexes: their entries may have gaps,
 						// overlap or be unsorted, so a range is read entry by entry and not as one span
@@ -711,4 +718,27 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		// Base case respond with node in json
 		responder.RespondWithData(w, r, n)
 	}
+}
+
+// maxUploadedIndexEntries is the most entries of an uploaded index one download request may name.
+// Uploaded entries may repeat and overlap, so each one costs memory until the response is written.
+const maxUploadedIndexEntries = 1000000
+
+// idxPartEntries counts the index entries named by part parameters ("7" or "3-9").
+// A malformed part counts as one; the index reader rejects it later.
+func idxPartEntries(parts []string) (total int64) {
+	for _, p := range parts {
+		n := int64(1)
+		if a, b, isRange := strings.Cut(p, "-"); isRange {
+			start, e1 := strconv.ParseInt(a, 10, 64)
+			end, e2 := strconv.ParseInt(b, 10, 64)
+			if e1 == nil && e2 == nil && start > 0 && end >= start {
+				n = end - start + 1
+			}
+		}
+		if total += n; total > maxUploadedIndexEntries {
+			return total
+		}
+	}
+	return total
 }

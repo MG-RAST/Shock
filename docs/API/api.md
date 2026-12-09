@@ -165,7 +165,7 @@ A line index has one record per line of the file (`total_units` is the number of
 
 ##### reading index records
 
-`?download&index=<name>&part=<n>` returns record n (1-based); `part` can be repeated, the records are returned in request order. `part=<a>-<b>` returns records a to b; a must not be greater than b (400). For an uploaded index, whose records may overlap, leave gaps or be unsorted, a range returns each record a..b one after the other, exactly as repeating `part=` for each of them would; for the indexes Shock builds itself the records are adjacent and the range is read as one span.
+`?download&index=<name>&part=<n>` returns record n (1-based); `part` can be repeated, the records are returned in request order. `part=<a>-<b>` returns records a to b; a must not be greater than b (400). For an uploaded index, whose records may overlap, leave gaps or be unsorted, a range returns each record a..b one after the other, exactly as repeating `part=` for each of them would, and one request may name at most 1,000,000 records of an uploaded index (400 beyond that); for the indexes Shock builds itself the records are adjacent and the range is read as one span.
 
 ##### column index
 
@@ -181,7 +181,7 @@ Also, in order to use this feature, you must sort your .bam file using the 'samt
 
 Create a named index based on a list of sorted record numbers that are a subset of an existing index.
 
-The `subset_indices` file holds one record number per line, ascending and without repeats. Lines may end in `\n` or `\r\n`, the last line does not need a line ending, and empty lines are ignored; anything else that is not a number is rejected.
+The `subset_indices` file holds one record number per line, ascending and without repeats. Lines may end in `\n` or `\r\n`, the last line does not need a line ending, and empty lines are ignored; a line with anything but a whole number is rejected, and so is a list without any record number.
 
 ##### bam index (bai) argument mapping from URL to samtools
 

@@ -158,6 +158,8 @@ func TestIdxrSubsetIndicesLineEndings(t *testing.T) {
 		{"not a number", "2\n5x\n", nil},
 		{"not a number last line", "2\n5x", nil},
 		{"blank after number", "2 \n5\n", nil},
+		{"only a newline", "\n", nil},
+		{"only crlf lines", "\r\n\r\n", nil},
 	} {
 		// subset node
 		rep := nodesB4Create(t, [][2]string{{"parent_node", id}, {"parent_index", "line"}},
