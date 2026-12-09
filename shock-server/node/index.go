@@ -17,8 +17,12 @@ type SubsetIndexParams struct {
 	ParentIndex string // parent_index: index the subset entries refer to
 	IndexName   string // index_name: name of the new index
 	IndicesPath string // path of the subset_indices file, removed by AsyncIndexer
-	Admin       bool   // the user may replace an uploaded index (admin, node owner or delegate with write rights)
-	User        string // acting user, logged when an uploaded index is replaced
+	Admin       bool   // an admin may replace an uploaded index
+	// MayReplace, if set, reports whether the acting user may replace an
+	// uploaded index of n (node owner, delegate with write rights). It is
+	// evaluated on the current node, also after the index was built.
+	MayReplace func(n *Node) bool
+	User       string // acting user, logged when an uploaded index is replaced
 }
 
 // ErrSubsetOverUploaded is wrapped by CheckSubsetIndex when index_name names an
@@ -38,7 +42,7 @@ func CheckSubsetIndex(n *Node, p *SubsetIndexParams) error {
 		return fmt.Errorf("%s is a reserved index name and cannot be used to create a custom subset index.", p.IndexName)
 	} else if err := index.ValidateCustomName(p.IndexName); err != nil {
 		return err
-	} else if existing, has := n.Indexes[p.IndexName]; has && existing.Uploaded && !p.Admin {
+	} else if existing, has := n.Indexes[p.IndexName]; has && existing.Uploaded && !p.Admin && !(p.MayReplace != nil && p.MayReplace(n)) {
 		return fmt.Errorf("%s %w", p.IndexName, ErrSubsetOverUploaded)
 	}
 	return nil

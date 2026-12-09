@@ -85,7 +85,10 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 
 	rights := n.Acl.Check(u.Uuid)
 	// an uploaded index may be replaced or deleted by an admin, the node owner or a delegate with write rights
-	mayChangeUploaded := u.Admin || (n.Acl.Owner == u.Uuid && u.Uuid != "public") || (rights["write"] && conf.IsDelegate(u.Username))
+	mayReplaceUploaded := func(n *node.Node) bool {
+		return u.Admin || (n.Acl.Owner == u.Uuid && u.Uuid != "public") || (n.Acl.Check(u.Uuid)["write"] && conf.IsDelegate(u.Username))
+	}
+	mayChangeUploaded := mayReplaceUploaded(n)
 
 	switch rmeth {
 	case "DELETE":
@@ -372,7 +375,8 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				ParentIndex: params["parent_index"],
 				IndexName:   params["index_name"],
 				IndicesPath: indices.Path,
-				Admin:       mayChangeUploaded,
+				Admin:       u.Admin,
+				MayReplace:  mayReplaceUploaded,
 				User:        u.Username + " (" + u.Uuid + ")",
 			}
 			if err = node.CheckSubsetIndex(n, subset); err != nil {
