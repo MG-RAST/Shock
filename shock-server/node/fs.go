@@ -103,6 +103,9 @@ func (node *Node) SetFileFromSubset(subsetIndices file.FormFile) (err error) {
 	if err != nil {
 		return
 	}
+	if coCount == 0 || oCount == 0 {
+		return errors.New("Uploaded subset_indices file lists no records.")
+	}
 
 	// this info refers to the compressed index for the subset node's data file
 	node.Subset.Index.Path = coIndexPath

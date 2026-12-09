@@ -1,6 +1,7 @@
 package index
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,6 +25,14 @@ func NewSubsetIndexer(f *os.File) subset {
 		r:     line.NewReader(f),
 		Index: New(),
 	}
+}
+
+// subsetLine returns a line of a subset_indices list without its line ending
+// ("\n" or "\r\n"); the last line of the list may have no line ending.
+func subsetLine(buf []byte) string {
+	buf = bytes.TrimSuffix(buf, []byte("\n"))
+	buf = bytes.TrimSuffix(buf, []byte("\r"))
+	return string(buf)
 }
 
 func (s *subset) Create(string) (count int64, err error) {
@@ -58,7 +67,6 @@ func CreateSubsetIndex(s *subset, oifile string, ifile string, iformat string, i
 		var b [16777216]byte
 		for {
 			buf, er := s.r.ReadLine()
-			n := len(buf)
 			if er != nil {
 				if er != io.EOF {
 					err = er
@@ -66,12 +74,12 @@ func CreateSubsetIndex(s *subset, oifile string, ifile string, iformat string, i
 				}
 				break
 			}
+			str := subsetLine(buf)
 			// skip empty line
-			if n <= 1 {
+			if str == "" {
 				continue
 			}
 			// int from line
-			str := string(buf[:n-1])
 			curr_int, er := strconv.Atoi(str)
 			if er != nil {
 				err = er
@@ -185,7 +193,6 @@ func CreateSubsetNodeIndexes(s *subset, cofile string, ofile string, ifile strin
 
 		for {
 			buf, er := s.r.ReadLine()
-			n := len(buf)
 			if er != nil {
 				if er != io.EOF {
 					err = er
@@ -193,12 +200,12 @@ func CreateSubsetNodeIndexes(s *subset, cofile string, ofile string, ifile strin
 				}
 				break
 			}
+			str := subsetLine(buf)
 			// skip empty line
-			if n <= 1 {
+			if str == "" {
 				continue
 			}
 			// int from line
-			str := string(buf[:n-1])
 			curr_int, er := strconv.Atoi(str)
 			if er != nil {
 				err = er

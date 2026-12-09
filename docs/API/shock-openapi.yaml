@@ -280,6 +280,7 @@ paths:
         - optionally takes user/password via Basic Auth
         - `?download` - complete file download
         - `?download&index=size&part=1\[&part=2...\]\[chunksize=inbytes\]` - download portion of the file via the size virtual index. Chunksize defaults to 1MB (1048576 bytes).
+        - `?download&index=<name>&part=<n>\[&part=<a>-<b>...\]` - download records of an index. A range `a-b` needs a <= b (otherwise 400). For an uploaded index a range returns the records a..b one after the other (they may overlap, leave gaps or be unsorted), the same bytes as repeating `part=` for each record.
         
         
         ```
@@ -547,6 +548,10 @@ paths:
         curl -X PUT [ see Authentication ] http://<host>[:<port>]/node/<node_id>?index=<type> (deprecated)
         ```
         If an index already exists, you should receive an error message telling you that.  To overwrite the existing index, add the parameter `?force_rebuild=1` to your PUT request.
+
+        A line index has one record per line (`total_units` is the number of lines); a last line without a trailing newline is a record of its own.
+
+        The `subset_indices` file holds one record number per line, ascending and without repeats; lines may end in LF or CRLF, the last line needs no line ending, empty lines are ignored.
         
         To upload an index, query field `?upload` and form field `upload=` both have to be used.
         

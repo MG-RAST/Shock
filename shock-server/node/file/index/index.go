@@ -78,7 +78,7 @@ func (i *Idx) Part(part string, idxFilePath string, idxLength int64) (pos int64,
 		startend := strings.Split(part, "-")
 		start, startEr := strconv.ParseInt(startend[0], 10, 64)
 		end, endEr := strconv.ParseInt(startend[1], 10, 64)
-		if startEr != nil || endEr != nil || start <= 0 || start > int64(idxLength) || end <= 0 || end > int64(idxLength) {
+		if startEr != nil || endEr != nil || start <= 0 || start > int64(idxLength) || end <= 0 || end > int64(idxLength) || start > end {
 			err = errors.New(e.InvalidIndexRange)
 			return
 		}
@@ -130,7 +130,7 @@ func (i *Idx) Range(part string, idxFilePath string, idxLength int64) (recs [][]
 		startend := strings.Split(part, "-")
 		start, startEr := strconv.ParseInt(startend[0], 10, 64)
 		end, endEr := strconv.ParseInt(startend[1], 10, 64)
-		if startEr != nil || endEr != nil || start <= 0 || start > int64(idxLength) || end <= 0 || end > int64(idxLength) {
+		if startEr != nil || endEr != nil || start <= 0 || start > int64(idxLength) || end <= 0 || end > int64(idxLength) || start > end {
 			err = errors.New(e.InvalidIndexRange)
 			return
 		}
