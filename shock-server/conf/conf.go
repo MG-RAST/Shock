@@ -3,6 +3,7 @@ package conf
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"io/ioutil"
 	"math"
@@ -202,6 +203,7 @@ var (
 	// change behavior of system from cache to backend store
 	//IS_CACHE   bool   //
 	PATH_CACHE        string //   path to cache directory, default is PATH_DATA
+	HOST_MODE         string // [Cache] host_mode: HostModeMaster (default) or HostModeCache, see checkHostMode
 	MIN_REPLICA_COUNT int    // minimum number of Locations required before enabling delete of local file in DATA_PATH
 	NODE_MIGRATION    bool   // if true shock server will attempt to migrate data to remote Locations (see locations.yaml)
 	NODE_DATA_REMOVAL bool   // if true shock server will attempt to remove local if at least MIN_REPLICA_COUNT copies exist
@@ -392,7 +394,7 @@ func Print() {
 	fmt.Printf("##### Node migration #####\nnode_migration::\t%t\n\n", NODE_MIGRATION)
 	fmt.Printf("##### Node file deletion (after migration) #####\nnode_data_removal::\t%t\n\n", NODE_DATA_REMOVAL)
 	if PATH_CACHE != "" {
-		fmt.Printf("##### Cache #####\ncache_ttl:\t%s\ncache_high_watermark:\t%d%%\ncache_low_watermark:\t%d%%\n\n", CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK)
+		fmt.Printf("##### Cache #####\nhost_mode:\t%s\ncache_ttl:\t%s\ncache_high_watermark:\t%d%%\ncache_low_watermark:\t%d%%\n\n", HOST_MODE, CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK)
 	}
 	if AUTO_UPLOAD {
 		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, DEFAULT_LOCATION, UPLOAD_WORKERS)
@@ -492,6 +494,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 
 	// cache
 	c_store.AddString(&PATH_CACHE, "", "Cache", "cache_path", "", "cache directory path, default is nil, if this is set the system will function as a cache")
+	c_store.AddString(&HOST_MODE, HostModeMaster, "Cache", "host_mode", "", "master (default): data files fetched from a Shock location become regular files in the data directory; cache: they go to cache_path, with symlinks in the data directory (needs cache_path)")
 	c_store.AddString(&CACHE_TTL, "24H", "Cache", "cache_ttl", "", "TTL for cache items, e.g., 24H, 7D, 30M or a number of hours")
 	c_store.AddInt(&CACHE_HIGH_WATERMARK, 95, "Cache", "cache_high_watermark", "", "usage (percent) of the cache filesystem at which cached copies are evicted for space, least recently used first")
 	c_store.AddInt(&CACHE_LOW_WATERMARK, 90, "Cache", "cache_low_watermark", "", "usage (percent) of the cache filesystem at which eviction for space stops")
@@ -529,6 +532,13 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 		return
 	}
 	c_store.Parse()
+	// whether host_mode was given, in the config file or on the command line
+	hostModeGiven = c != nil && c.Has("Cache", "host_mode")
+	c_store.Fs.Visit(func(f *flag.Flag) {
+		if f.Name == "host_mode" {
+			hostModeGiven = true
+		}
+	})
 	return
 }
 
@@ -586,6 +596,10 @@ func ParseConfiguration() (err error) {
 		}
 	}
 
+	if err = checkHostMode(); err != nil {
+		return
+	}
+
 	if err = checkLocalPaths(); err != nil {
 		return
 	}
@@ -635,6 +649,40 @@ func pathsOverlap(a, b string) bool {
 		rb = b
 	}
 	return below(ra, rb) || below(rb, ra)
+}
+
+// Values of [Cache] host_mode.
+const (
+	HostModeMaster = "master"
+	HostModeCache  = "cache"
+)
+
+// hostModeGiven reports whether [Cache] host_mode was set in the config file
+// or on the command line; set by GetConfiguration.
+var hostModeGiven bool
+
+// HostModeNotice returns the line to log at startup if a cache_path is set
+// but host_mode is not given (it defaults to master), "" otherwise.
+func HostModeNotice() string {
+	if PATH_CACHE == "" || hostModeGiven {
+		return ""
+	}
+	return "[Cache] host_mode is not set: data files fetched from Shock locations are stored as regular files in the data directory (host_mode=master) and are not evicted; set host_mode=cache to keep them in cache_path"
+}
+
+// checkHostMode validates [Cache] host_mode: HostModeMaster or HostModeCache,
+// the latter only with a cache_path.
+func checkHostMode() error {
+	switch HOST_MODE {
+	case HostModeMaster:
+		return nil
+	case HostModeCache:
+		if PATH_CACHE == "" {
+			return fmt.Errorf("invalid [Cache] host_mode %q: needs [Cache] cache_path", HOST_MODE)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid [Cache] host_mode %q: use %q or %q", HOST_MODE, HostModeMaster, HostModeCache)
 }
 
 // checkCacheSettings validates the [Cache] settings used with a cache_path:

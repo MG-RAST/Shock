@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -181,17 +182,31 @@ func assertWaiting[T any](t *testing.T, ch chan T, what string) {
 }
 
 func TestDataOwner(t *testing.T) {
+	u, v := "0a1b2c3d-0000-4000-8000-0123456789ab", "0a1b2c3d-0000-4000-8000-0123456789ac"
 	for _, c := range []struct {
 		path, owner string
 		external    bool
 	}{
 		{"", "self00-node", false},
-		{dataPath("abcdef-src"), "abcdef-src", false},
-		{"/other/root//ab/cd/ef/abcdef-src/abcdef-src.data", "abcdef-src", false},
+		{dataPath(u), u, false},
+		{"/other/root//ab/cd/ef/" + u + "/" + u + ".data", u, false},
+		// legacy absolute paths under the data roots of the 2021 servers
+		{"/dpool/mgrast/shock/data/0a/1b/2c/" + u + "/" + u + ".data", u, false},
+		{"/boristore/shock/data/0a/1b/2c/" + u + "/" + u + ".data", u, false},
+		{"/" + u + "/" + u + ".data", u, false},
+		{"/x/" + strings.ToUpper(u) + "/" + strings.ToUpper(u) + ".data", strings.ToUpper(u), false},
 		{"/local/files/reads.fastq", "self00-node", true},
-		{"/x/abcdef-src.data", "self00-node", true},
-		{"/x/y/abcdef-src.data", "self00-node", true},
+		{"/x/" + u + ".data", "self00-node", true},
+		{"/x/y/" + u + ".data", "self00-node", true},
+		{u + "/" + u + ".data", "self00-node", true},         // no slash before the directory
+		{"/x/" + u + "/" + v + ".data", "self00-node", true}, // different uuids
+		{"/x/" + u + "/" + u + ".data/", "self00-node", true},
+		{"/x/" + u + "/" + u + ".data.bak", "self00-node", true},
+		{"/x/" + u + "/" + u + ".dat", "self00-node", true},
+		{"/x/" + u + "/./" + u + ".data", "self00-node", true}, // as stored, not cleaned
+		{"/x/abcdef-src/abcdef-src.data", "self00-node", true}, // not uuids
 		{"/x/abc/abc.data", "self00-node", true},
+		{"/x/g0f1e2a0-0000-4000-8000-000000000001/g0f1e2a0-0000-4000-8000-000000000001.data", "self00-node", true},
 	} {
 		owner, external := dataOwner(&Node{Id: "self00-node", File: file.File{Path: c.path}})
 		assert.Equal(t, c.owner, owner, c.path)
@@ -290,7 +305,7 @@ func TestCopyDataNoRestoreWithoutOwnFile(t *testing.T) {
 // locked and restored, not the source.
 func TestCopyDataLocksAndRestoresOwner(t *testing.T) {
 	s := useDelStore(t, http.StatusOK, delContent)
-	x, a := "c0f1e2-owner", "c0f1e2-owner-cpy"
+	x, a := "c0f1e200-0000-4000-8000-00000000d404", "c0f1e2-owner-cpy"
 	s.addNode(t, x, "")
 	s.addCopy(t, a, x)
 	t.Cleanup(func() { os.RemoveAll(uuid2CachePath(x)) })
@@ -312,7 +327,7 @@ func TestCopyDataLocksAndRestoresOwner(t *testing.T) {
 func TestCopyDataRetriesWhenOwnerChanges(t *testing.T) {
 	s := useDelStore(t, http.StatusOK, delContent)
 	noOpenData(t)
-	x, a := "c0f1e2-moved-own", "c0f1e2-moved-src"
+	x, a := "c0f1e200-0000-4000-8000-00000000d505", "c0f1e200-0000-4000-8000-00000000d5a5"
 	s.addNode(t, x, "")
 	s.addCopy(t, a, x)
 	writeRegular(t, x)
@@ -340,7 +355,7 @@ func TestCopyDataRetriesWhenOwnerChanges(t *testing.T) {
 func TestCopyDataOntoItself(t *testing.T) {
 	s := useDelStore(t, http.StatusOK, delContent)
 	noOpenData(t)
-	b, a := "c0f1e2-self", "c0f1e2-self-cpy"
+	b, a := "c0f1e200-0000-4000-8000-00000000d606", "c0f1e2-self-cpy"
 	n := &Node{Id: b, Indexes: Indexes{}}
 	mustOK(t, n.Mkdir())
 	t.Cleanup(func() { os.RemoveAll(n.Path()) })
@@ -666,7 +681,7 @@ func TestCopyOntoCopyWhileOwnerDeleted(t *testing.T) {
 func TestCopyDataSourceLookupError(t *testing.T) {
 	s := useDelStore(t, http.StatusOK, delContent)
 	noOpenData(t)
-	x, a := "c0f1e2-dberr-own", "c0f1e2-dberr-cpy"
+	x, a := "c0f1e200-0000-4000-8000-0000000db0e1", "c0f1e2-dberr-cpy"
 	s.addNode(t, x, "")
 	s.addCopy(t, a, x)
 	for _, failing := range []string{a, x} {

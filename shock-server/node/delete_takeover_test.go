@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -90,12 +91,17 @@ const delContent = "data shared with copy nodes"
 func md5Of(b string) string { return fmt.Sprintf("%x", md5.Sum([]byte(b))) }
 
 // useDelStore sets up the eviction configuration, an empty delStore and a
-// "remote" Shock location served by an HTTP server that answers status with
-// body for every node.
+// "remote" Shock location served by an HTTP server that answers status for
+// every node, with an export archive holding body as the node's data file
+// for status 200 (with body as it is otherwise). host_mode is cache, so a
+// download from "remote" lands in the cache dir with a link in the data dir.
 func useDelStore(t *testing.T, status int, body string) *delStore {
 	t.Helper()
 	useEvictionConf(t)
 	mustOK(t, os.MkdirAll(conf.PATH_CACHE, 0700))
+	prevMode := conf.HOST_MODE
+	t.Cleanup(func() { conf.HOST_MODE = prevMode })
+	conf.HOST_MODE = conf.HostModeCache
 	ms := &memStore{nodes: map[string]*Node{}}
 	s := &delStore{guardStore: &guardStore{memStore: ms}, failSave: map[string]error{}, saveScript: map[string][]error{}}
 	prev := store
@@ -103,6 +109,11 @@ func useDelStore(t *testing.T, status int, body string) *delStore {
 	t.Cleanup(func() { store = prev })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
+		if status == http.StatusOK {
+			id := path.Base(r.URL.Path)
+			w.Write(pullZip(t, pullEntry{name: id + ".data", body: body}))
+			return
+		}
 		w.Write([]byte(body))
 	}))
 	t.Cleanup(srv.Close)

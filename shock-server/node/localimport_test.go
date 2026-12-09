@@ -321,9 +321,10 @@ func TestKeepFileNonUUIDNameReads(t *testing.T) {
 func TestKeepFileRefusesDataFileNames(t *testing.T) {
 	base := importLayout(t)
 	n := newImportNode(t)
+	u := "0123abcd-0000-4000-8000-0123456789ab"
 	for _, rel := range []string{
-		"import/0123abcd-0000-4000-8000-0123456789ab.data",
-		"import/abcdef/abcdef.data",
+		"import/" + u + ".data",
+		"import/" + u + "/" + u + ".data",
 	} {
 		p := filepath.Join(base, rel)
 		mustOK(t, os.MkdirAll(filepath.Dir(p), 0o700))
@@ -332,7 +333,21 @@ func TestKeepFileRefusesDataFileNames(t *testing.T) {
 		assert.Equal(t, "", n.File.Path)
 	}
 	// copy_file of such a name is fine
-	assert.NoError(t, n.SetFileFromPath(filepath.Join(base, "import/abcdef/abcdef.data"), "copy_file"))
+	assert.NoError(t, n.SetFileFromPath(filepath.Join(base, "import/"+u+"/"+u+".data"), "copy_file"))
+
+	// <name>/<name>.data with a name that is not a uuid is not a Shock data
+	// file (dataOwner, the rule of the 2021 servers): kept in place and read
+	// through local_paths
+	k := newImportNode(t)
+	p := filepath.Join(base, "import/abcdef/abcdef.data")
+	mustOK(t, os.MkdirAll(filepath.Dir(p), 0o700))
+	mustOK(t, os.WriteFile(p, []byte("kept"), 0o600))
+	mustOK(t, k.SetFileFromPath(p, "keep_file"))
+	assert.True(t, k.keptFile())
+	assert.Equal(t, p, k.FilePath())
+	r, err := k.FileReader()
+	mustOK(t, err)
+	assert.Equal(t, "kept", readAllClose(t, r.(io.ReadCloser)))
 }
 
 // Copy nodes point file.path at the data file of another node: read through

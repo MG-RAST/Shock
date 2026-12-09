@@ -57,6 +57,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// ?export: the node directory as a zip for a peer server, admin only
+	if r.URL.Query().Has("export") {
+		exportNode(w, r, u, id)
+		return
+	}
+
 	// Load node by id
 	n, err := node.Load(id)
 	if err != nil {

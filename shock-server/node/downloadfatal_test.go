@@ -32,7 +32,7 @@ func TestDownloadsReturnTempFileErrors(t *testing.T) {
 		"S3":     func() (error, string) { return S3Download(fatalTestID, n, loc) },
 		"Azure":  func() (error, string) { return AzureDownload(fatalTestID, n, loc) },
 		"GCloud": func() (error, string) { return GCloudStoreDownload(fatalTestID, n, loc) },
-		"Shock":  func() (error, string) { return ShockDownload(fatalTestID, n, loc) },
+		"Shock":  func() (error, string) { return ShockImport(fatalTestID, n, loc) },
 	}
 	for name, dl := range downloads {
 		err, _ := dl()
@@ -40,7 +40,7 @@ func TestDownloadsReturnTempFileErrors(t *testing.T) {
 	}
 }
 
-func TestShockDownloadReturnsCopyError(t *testing.T) {
+func TestShockImportReturnsCopyError(t *testing.T) {
 	useCachePath(t, t.TempDir())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// promise more than is sent: the body read fails
@@ -50,8 +50,11 @@ func TestShockDownloadReturnsCopyError(t *testing.T) {
 	}))
 	defer srv.Close()
 	n := &Node{Id: fatalTestID}
-	err, _ := ShockDownload(fatalTestID, n, &conf.LocationConfig{ID: "x", URL: srv.URL})
+	n.File.Size, n.File.Checksum = 5, map[string]string{"md5": md5Of("short")}
+	t.Cleanup(func() { os.RemoveAll(uuid2Path(fatalTestID)) })
+	err, _ := ShockImport(fatalTestID, n, &conf.LocationConfig{ID: "x", URL: srv.URL})
 	assert.Error(t, err)
+	assert.NoFileExists(t, dataPath(fatalTestID))
 }
 
 func TestHandleDataFileReturnsErrors(t *testing.T) {

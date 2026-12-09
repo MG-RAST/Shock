@@ -380,6 +380,9 @@ func main() {
 	// init logging system
 	logger.Initialize()
 	logger.Info("Starting...")
+	if msg := conf.HostModeNotice(); msg != "" {
+		logger.Info(msg)
+	}
 
 	if conf.ANON_WRITE {
 		warnstr := "Warning: anonymous write is activated, only use for development !!!!"
