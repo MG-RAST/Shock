@@ -4,8 +4,9 @@
 cd devel
 
 
-# build the server from the
-docker build --force-rm --no-cache --rm -t mgrast/shock ..
+# build the development image (devel/Dockerfile: Go toolchain and source tree inside;
+# the top-level Dockerfile builds the runtime image, which has neither)
+docker build --force-rm --no-cache --rm -f Dockerfile -t mgrast/shock ..
 
 
 # start the server

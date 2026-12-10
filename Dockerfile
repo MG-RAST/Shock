@@ -37,12 +37,15 @@ ENV PYTHONUNBUFFERED=1
 RUN apk add --no-cache curl python3 py3-boto3 && \
     if [ ! -e /usr/bin/python ]; then ln -sf python3 /usr/bin/python ; fi
 
+# same place and PATH as in the former golang-based image, so "shock-server" still resolves by bare name
+ENV PATH=/go/bin:$PATH
 WORKDIR /go/bin
 COPY --from=builder /go/bin/shock-server /go/bin/shock-server
 
 # Put boto3 S3 scripts on PATH so exec.Command can find them by bare name
 COPY --from=builder /go/src/github.com/MG-RAST/Shock/shock-server/plug-ins/boto-s3-upload.py /go/src/github.com/MG-RAST/Shock/shock-server/plug-ins/boto-s3-download.py /usr/local/bin/
 
-RUN mkdir -p /var/log/shock /usr/local/shock/data /etc/shock.d/ /var/cache/shock && touch /etc/shock.d/shock-server.conf
+RUN chmod 755 /usr/local/bin/boto-s3-upload.py /usr/local/bin/boto-s3-download.py && \
+    mkdir -p /var/log/shock /usr/local/shock/data /etc/shock.d/ /var/cache/shock && touch /etc/shock.d/shock-server.conf
 
 CMD ["/go/bin/shock-server"]
