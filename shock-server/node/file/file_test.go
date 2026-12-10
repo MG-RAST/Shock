@@ -107,7 +107,8 @@ func TestMultiReaderAt(t *testing.T) {
 		r1 := file.NewTestReaderAt("file1.txt", data1)
 		r2 := file.NewTestReaderAt("file2.txt", data2)
 		r3 := file.NewTestReaderAt("file3.txt", data3)
-		mr := file.MultiReaderAt(r1, r2, r3)
+		mr, err := file.MultiReaderAt(r1, r2, r3)
+		assert.NoError(t, err)
 
 		allBytes, err := io.ReadAll(mr)
 		assert.NoError(t, err, "ReadAll should not error")
@@ -119,7 +120,8 @@ func TestMultiReaderAt(t *testing.T) {
 		r1 := file.NewTestReaderAt("file1.txt", data1)
 		r2 := file.NewTestReaderAt("file2.txt", data2)
 		r3 := file.NewTestReaderAt("file3.txt", data3)
-		mr := file.MultiReaderAt(r1, r2, r3)
+		mr, err := file.MultiReaderAt(r1, r2, r3)
+		assert.NoError(t, err)
 
 		// Read from the beginning
 		buffer := make([]byte, 10)
@@ -153,3 +155,137 @@ func TestMultiReaderAt(t *testing.T) {
 
 // Note: testReaderAt was moved to file.go as an exported function NewTestReaderAt.
 // Tests above use file.NewTestReaderAt directly.
+
+// statReader is a ReaderAt with a given Stat result that counts its Close calls.
+type statReader struct {
+	file.ReaderAt
+	fi     os.FileInfo
+	err    error
+	closed int
+}
+
+func (r *statReader) Stat() (os.FileInfo, error) { return r.fi, r.err }
+func (r *statReader) Close() error               { r.closed++; return nil }
+
+// closeCounter wraps a ReaderAt and counts its Close calls.
+type closeCounter struct {
+	file.ReaderAt
+	closed int
+}
+
+func (r *closeCounter) Close() error { r.closed++; return r.ReaderAt.Close() }
+
+// A MultiReaderAt can be a reader of another one (a virtual node with a
+// virtual source): it used to panic on the nil FileInfo of the inner one.
+func TestMultiReaderAtNested(t *testing.T) {
+	d1, d2, d3, d4 := []byte("first\n"), []byte(""), []byte("third part\n"), []byte("4\n")
+	all := string(d1) + string(d2) + string(d3) + string(d4)
+	newOuter := func(t *testing.T) (file.ReaderAt, []*closeCounter) {
+		t.Helper()
+		cs := []*closeCounter{}
+		for i, d := range [][]byte{d1, d2, d3, d4} {
+			cs = append(cs, &closeCounter{ReaderAt: file.NewTestReaderAt(string(rune('a'+i)), d)})
+		}
+		inner, err := file.MultiReaderAt(cs[0], cs[1])
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+		middle, err := file.MultiReaderAt(inner, cs[2])
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+		outer, err := file.MultiReaderAt(middle, cs[3])
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+		return outer, cs
+	}
+
+	outer, cs := newOuter(t)
+	fi, err := outer.Stat()
+	if assert.NoError(t, err) && assert.NotNil(t, fi) {
+		assert.Equal(t, int64(len(all)), fi.Size())
+	}
+	// every range, also past the end
+	for off := 0; off <= len(all)+1; off++ {
+		for l := 0; l <= len(all)+2-off; l++ {
+			p := make([]byte, l)
+			n, err := outer.ReadAt(p, int64(off))
+			want := ""
+			if off < len(all) {
+				want = all[off:]
+			}
+			if len(want) > l {
+				want = want[:l]
+			}
+			assert.Equal(t, want, string(p[:n]), "off %d len %d", off, l)
+			if n < l {
+				assert.Equal(t, io.EOF, err, "off %d len %d", off, l)
+			} else {
+				assert.True(t, err == nil || err == io.EOF, "off %d len %d: %v", off, l, err)
+			}
+		}
+	}
+	_, err = outer.ReadAt(make([]byte, 3), -1)
+	assert.Error(t, err, "negative offset")
+
+	// as io.SectionReader in the download handlers
+	b, err := io.ReadAll(io.NewSectionReader(outer, 3, 10))
+	assert.NoError(t, err)
+	assert.Equal(t, all[3:13], string(b))
+
+	// Close closes the readers at every depth
+	assert.NoError(t, outer.Close())
+	for i, c := range cs {
+		assert.Equal(t, 1, c.closed, "reader %d", i)
+	}
+
+	// Read, on a fresh one: Read consumes the readers
+	outer, cs = newOuter(t)
+	b, err = io.ReadAll(outer)
+	assert.NoError(t, err)
+	assert.Equal(t, all, string(b))
+	// the consumed readers are closed as well
+	assert.NoError(t, outer.Close())
+	for i, c := range cs {
+		assert.Equal(t, 1, c.closed, "reader %d", i)
+	}
+}
+
+// No readers (a virtual node without sources): an empty file instead of a panic.
+func TestMultiReaderAtEmpty(t *testing.T) {
+	mr, err := file.MultiReaderAt()
+	if !assert.NoError(t, err) {
+		return
+	}
+	fi, err := mr.Stat()
+	assert.NoError(t, err)
+	assert.Equal(t, int64(0), fi.Size())
+	n, err := mr.ReadAt(make([]byte, 4), 0)
+	assert.Equal(t, 0, n)
+	assert.Equal(t, io.EOF, err)
+	b, err := io.ReadAll(mr)
+	assert.NoError(t, err)
+	assert.Empty(t, b)
+	assert.NoError(t, mr.Close())
+
+	// nested
+	outer, err := file.MultiReaderAt(mr, file.NewTestReaderAt("x", []byte("xy")))
+	if assert.NoError(t, err) {
+		b, err = io.ReadAll(io.NewSectionReader(outer, 0, 2))
+		assert.NoError(t, err)
+		assert.Equal(t, "xy", string(b))
+	}
+}
+
+// A reader that cannot be stat'ed is an error, not a panic on a nil FileInfo.
+func TestMultiReaderAtStatError(t *testing.T) {
+	ok := file.NewTestReaderAt("ok", []byte("ok"))
+	for _, bad := range []*statReader{{err: os.ErrClosed}, {}} {
+		mr, err := file.MultiReaderAt(ok, bad)
+		assert.Error(t, err)
+		assert.Nil(t, mr)
+		// the caller closes the readers
+		assert.Equal(t, 0, bad.closed)
+	}
+}
