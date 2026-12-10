@@ -38,6 +38,12 @@ func CreateColumnIndex(c *column, column int, ofile string) (count int64, format
 		return
 	}
 	defer f.Close()
+	// the temp file is renamed to ofile at the end; remove it when the function fails before that
+	defer func() {
+		if err != nil {
+			os.Remove(tmpFilePath)
+		}
+	}()
 
 	format = "array"
 	eof := false     // identifies EOF

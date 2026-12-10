@@ -26,6 +26,11 @@ func columnIndex(t *testing.T, data string, column int) (int64, string, error) {
 	idxer := index.NewColumnIndexer(f)
 	out := filepath.Join(dir, "column.idx")
 	count, _, err := index.CreateColumnIndex(&idxer, column, out)
+	if err != nil {
+		// a failed build leaves no temp file behind
+		left, _ := filepath.Glob(filepath.Join(dir, "temp", "*"))
+		assert.Empty(t, left, "temp files left after a failed build")
+	}
 	return count, out, err
 }
 
