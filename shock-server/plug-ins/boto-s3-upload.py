@@ -6,7 +6,8 @@
 
 # folker@anl.gov
 
-import sys, getopt, boto3, hashlib, io, os
+import sys, getopt, boto3, botocore, hashlib, io, os
+from boto3.s3.transfer import TransferConfig
 import argparse
 
 def md5sum(src, length=io.DEFAULT_BUFFER_SIZE):
@@ -29,6 +30,9 @@ def main():
    parser.add_argument("-r","--region", default=None, help="AWS region")
    parser.add_argument("-s","--s3endpoint",  default="https://s3.it.anl.gov:18082")
    parser.add_argument("--verify-only", action="store_true", help="only verify object exists with HEAD request")
+   # the server computes the expected ETag of the object with the same numbers
+   parser.add_argument("--multipart-threshold", type=int, default=None, help="upload files of this many bytes and more in parts")
+   parser.add_argument("--multipart-chunksize", type=int, default=None, help="part size of a multipart upload")
    args = parser.parse_args()
 
    if args.verbose:
@@ -45,6 +49,10 @@ def main():
 
    if not args.verify_only and args.filepath is None:
       print ('we need a filepath for upload')
+      sys.exit(2)
+
+   if not args.verify_only and (args.multipart_threshold is None or args.multipart_chunksize is None):
+      print ('we need --multipart-threshold and --multipart-chunksize for upload', file=sys.stderr)
       sys.exit(2)
 
    # if passed use credentials to establish connection
@@ -66,7 +74,8 @@ def main():
          aws_secret_access_key=args.accesskey
       )
 
-   # verify-only mode: check if object exists and return size
+   # verify-only mode: check if object exists and return size and ETag;
+   # exit status 3: the store answered that there is no such object
    if args.verify_only:
       try:
          response = s3.head_object(Bucket=args.bucket, Key=args.objectname)
@@ -78,6 +87,13 @@ def main():
          else:
             print(size)
          sys.exit(0)
+      except botocore.exceptions.ClientError as e:
+         code = str(e.response.get('Error', {}).get('Code', ''))
+         if code in ('404', 'NoSuchKey', 'NotFound'):
+            print('Object not found:', str(e), file=sys.stderr)
+            sys.exit(3)
+         print('Error:', str(e), file=sys.stderr)
+         sys.exit(1)
       except Exception as e:
          print('Object not found or error:', str(e), file=sys.stderr)
          sys.exit(1)
@@ -89,15 +105,22 @@ def main():
 
    file_size = os.path.getsize(args.filepath)
 
+   # the part size given is kept: the server makes sure that the file has at
+   # most 10000 parts with it
+   config = TransferConfig(multipart_threshold=args.multipart_threshold, multipart_chunksize=args.multipart_chunksize)
    with open(args.filepath, 'rb') as f:
-      s3.upload_fileobj(f, args.bucket, args.objectname)
+      s3.upload_fileobj(f, args.bucket, args.objectname, Config=config)
 
-   # verify upload by checking size
+   # verify upload by checking size; the server checks the ETag
    try:
       response = s3.head_object(Bucket=args.bucket, Key=args.objectname)
       uploaded_size = response['ContentLength']
+      etag = (response.get('ETag') or '').strip('"')
       if uploaded_size == file_size:
-         print(uploaded_size)
+         if etag:
+            print(uploaded_size, etag)
+         else:
+            print(uploaded_size)
          sys.exit(0)
       else:
          print('Size mismatch: local=%d, remote=%d' % (file_size, uploaded_size), file=sys.stderr)

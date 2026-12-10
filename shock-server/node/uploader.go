@@ -1,6 +1,8 @@
 package node
 
 import (
+	"errors"
+	"io/fs"
 	"sync"
 	"time"
 
@@ -82,12 +84,41 @@ func forgetRelease(nodeId string) {
 }
 
 // release runs releaseLocalData on n and queues it again if the release was
-// refused for a transient reason (retry).
+// refused for a transient reason (retry). Otherwise the outcome is final:
+// finishUpload saves the ETag recorded by the release and clears the mark of
+// the recovery sweep. A node whose retries run out keeps the mark, so a later
+// sweep queues it again.
 func release(n *Node) (retry bool) {
-	if _, retry = releaseLocalData(n); retry {
+	released, retry := releaseLocalData(n)
+	if retry {
 		retryRelease(n.Id, "file or index lock, node in transit, or object not confirmed")
+		return true
 	}
-	return retry
+	finishUpload(n, released)
+	return false
+}
+
+// markUploadPending marks node for the recovery sweep when
+// auto_upload_release is on; the caller saves it.
+func (node *Node) markUploadPending() {
+	if conf.AUTO_UPLOAD_RELEASE {
+		now := time.Now()
+		node.UploadPending = &now
+	}
+}
+
+// finishUpload clears the mark of the recovery sweep of n after an attempt
+// whose outcome is final and saves n if that or changed (e.g. a recorded
+// ETag) asks for it. The caller holds the node lock. A failed save is logged:
+// the node stays marked and is queued again by a later sweep.
+func finishUpload(n *Node, changed bool) {
+	if n.UploadPending == nil && !changed {
+		return
+	}
+	n.UploadPending = nil
+	if err := n.Save(); err != nil {
+		logger.Errorf("(UploadManager) cannot save node %s after its upload: %s", n.Id, err.Error())
+	}
 }
 
 // InitUploader initializes the upload worker pool
@@ -121,6 +152,10 @@ func InitUploader() {
 	}
 
 	logger.Infof("(InitUploader) UploadManager started with %d workers, target location: %s", workers, conf.DEFAULT_LOCATION)
+
+	if conf.AUTO_UPLOAD_RELEASE {
+		startUploadSweep()
+	}
 }
 
 // QueueUpload adds a node ID to the upload queue (non-blocking); it reports
@@ -139,6 +174,9 @@ func QueueUpload(nodeId string) bool {
 		return false
 	}
 }
+
+// verified returns the first result of s3Verify.
+func verified(ok bool, _ string) bool { return ok }
 
 // worker processes uploads from the queue
 func (um *UploadManager) worker(id int) {
@@ -183,6 +221,7 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	// Check if file exists
 	if node.File.Size == 0 {
 		logger.Debug(2, "(UploadManager) Node %s has no file, skipping", nodeId)
+		finishUpload(node, false)
 		return
 	}
 
@@ -191,7 +230,7 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	// uploaded like any other
 	if node.storedAt(conf.DEFAULT_LOCATION) {
 		loc, ok := conf.LocationsMap[conf.DEFAULT_LOCATION]
-		if !ok || loc.Type != "S3" || s3Verify(nodeId, node, loc) {
+		if !ok || loc.Type != "S3" || verified(s3Verify(nodeId, node, loc)) {
 			logger.Debug(2, "(UploadManager) Node %s already stored at %s, skipping upload", nodeId, conf.DEFAULT_LOCATION)
 			retry = release(node)
 			return
@@ -213,13 +252,19 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	}
 
 	// Perform the upload
-	err, verified := s3Upload(nodeId, node, locationConfig)
+	// a failed or unconfirmed upload keeps the mark of the recovery sweep
+	// unless trying again cannot help: no local data file, or a store whose
+	// ETags do not tell the content (the file stays a local file)
+	err, uploaded := s3Upload(nodeId, node, locationConfig)
 	if err != nil {
 		logger.Errorf("(UploadManager) Failed to upload node %s to %s: %s", nodeId, conf.DEFAULT_LOCATION, err.Error())
+		if errors.Is(err, errS3Unverifiable) || errors.Is(err, fs.ErrNotExist) {
+			finishUpload(node, false)
+		}
 		return
 	}
 
-	if !verified {
+	if !uploaded {
 		logger.Errorf("(UploadManager) Upload verification failed for node %s", nodeId)
 		return
 	}
@@ -236,10 +281,12 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	if err != nil {
 		// the location exists (e.g. added with stored=false): mark it stored
 		logger.Debug(2, "(UploadManager) AddLocation for node %s returned: %s", nodeId, err.Error())
+		// an ETag recorded for an earlier object is not this one's
 		for i := range node.Locations {
 			if node.Locations[i].ID == conf.DEFAULT_LOCATION {
 				node.Locations[i].Stored = true
 				node.Locations[i].RequestedDate = &now
+				node.Locations[i].ETag = ""
 			}
 		}
 	}

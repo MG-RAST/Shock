@@ -54,8 +54,10 @@ func (node *Node) SetFile(file file.FormFile) (err error) {
 		CreatedOn:   time.Now(),
 	}
 
-	// Queue for auto-upload if enabled
+	// Queue for auto-upload if enabled; the caller saves the node with the
+	// mark of the recovery sweep
 	if conf.AUTO_UPLOAD && conf.DEFAULT_LOCATION != "" {
+		node.markUploadPending()
 		QueueUpload(node.Id)
 	}
 
@@ -246,8 +248,10 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 		CreatedOn:   time.Now(),
 	}
 
-	// Queue for auto-upload if enabled
+	// Queue for auto-upload if enabled; the caller saves the node with the
+	// mark of the recovery sweep
 	if conf.AUTO_UPLOAD && conf.DEFAULT_LOCATION != "" {
+		node.markUploadPending()
 		QueueUpload(node.Id)
 	}
 
@@ -390,6 +394,10 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 	err = os.RemoveAll(node.Path() + "/parts/")
 	if err != nil {
 		return
+	}
+	// saved with the node, queued below
+	if conf.AUTO_UPLOAD && conf.DEFAULT_LOCATION != "" {
+		node.markUploadPending()
 	}
 	err = node.Save()
 	if err != nil {

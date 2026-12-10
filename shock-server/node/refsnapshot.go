@@ -116,8 +116,10 @@ func buildRefSnapshot(ids []string) (*refSnapshot, error) {
 }
 
 // beginRefPass is cache.References: it reads the snapshot for ids and sets it
-// for the pass; end removes it.
+// for the pass; end removes it. It also starts the S3 checks of the pass
+// again (evictS3).
 func beginRefPass(ids []string) (end func(), err error) {
+	resetS3Checks()
 	s, err := buildRefSnapshot(ids)
 	if err != nil {
 		return nil, err

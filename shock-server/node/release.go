@@ -29,8 +29,8 @@ var s3Download = S3Download
 var releaseLink = os.Link
 
 // s3Verify confirms that the object of a node exists at an S3 location with
-// the node's size and, where the ETag tells, md5 (S3Verify, a HEAD request);
-// replaced in tests.
+// the node's size and content (S3Verify: a HEAD request, the ETag compared
+// with the one computed from the content); replaced in tests.
 var s3Verify = S3Verify
 
 // storedAt reports whether n has a location entry locID with stored=true.
@@ -95,9 +95,12 @@ func (n *Node) releaseRefusal() (why string, transient bool) {
 // The caller holds the node lock. Nothing is done (logged at Debug) unless
 // [Cache] auto_upload_release is on and releaseRefusal finds no reason
 // against it, or (logged at Info) unless s3Verify confirms right before the
-// move that the object at DEFAULT_LOCATION exists with the node's size (the
-// stored flag may also have been set through the locations API), or (logged
-// as error) if moving fails; the data file is then left in place. retry
+// move that the object at DEFAULT_LOCATION exists with the node's size and
+// content (the stored flag may also have been set through the locations
+// API), or (logged as error) if moving fails; the data file is then left in
+// place. After a release the ETag s3Verify confirmed is recorded in the
+// location entry of DEFAULT_LOCATION of n (not saved here; see release),
+// which the eviction guard compares with the object's (evictionS3Refusal). retry
 // reports a refusal for a transient reason (file or index lock, node in
 // transit, object not confirmed), see retryRelease. The node is marked in transit meanwhile, so
 // the cache reaper and downloads keep away.
@@ -118,8 +121,9 @@ func releaseLocalData(n *Node) (released bool, retry bool) {
 		return false, false
 	}
 	// may be a network error: transient
-	if !s3Verify(n.Id, n, loc) {
-		logger.Infof("(releaseLocalData) keeping the data file of %s: the object at %s could not be confirmed (S3Verify: exists with %d bytes and, where the ETag tells, the node's md5)", n.Id, conf.DEFAULT_LOCATION, n.File.Size)
+	verified, etag := s3Verify(n.Id, n, loc)
+	if !verified {
+		logger.Infof("(releaseLocalData) keeping the data file of %s: the object at %s could not be confirmed (S3Verify: exists with %d bytes and the ETag of the content)", n.Id, conf.DEFAULT_LOCATION, n.File.Size)
 		return false, true
 	}
 
@@ -139,7 +143,12 @@ func releaseLocalData(n *Node) (released bool, retry bool) {
 		return false, false
 	}
 	cache.Add(n.Id, size)
-	logger.Infof("(releaseLocalData) data file of %s released to the cache (stored at %s)", n.Id, conf.DEFAULT_LOCATION)
+	for i := range n.Locations {
+		if n.Locations[i].ID == conf.DEFAULT_LOCATION {
+			n.Locations[i].ETag = etag
+		}
+	}
+	logger.Infof("(releaseLocalData) data file of %s released to the cache (stored at %s, ETag %s)", n.Id, conf.DEFAULT_LOCATION, etag)
 	return true, false
 }
 

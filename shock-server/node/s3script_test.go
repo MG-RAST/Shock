@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -27,6 +28,7 @@ var s3pLocation = &conf.LocationConfig{ID: "s3", Type: "S3", Bucket: "b", Region
 // script wrote to stderr (its end, bounded), not only "exit status 1".
 func TestS3ScriptErrorCarriesStderr(t *testing.T) {
 	gs, _ := s3pEnv(t)
+	s3Head = S3Head
 	id := uid("s3p-stderr")
 	n := s3pNode(t, gs, id)
 	s3pFakeScripts(t, `head -c 3000 /dev/zero | tr '\0' x >&2
@@ -48,7 +50,8 @@ exit 1
 	// what S3Verify logs
 	_, runErr := exec.Command("boto-s3-upload.py", "--verify-only").Output()
 	assert.Contains(t, scriptErr(runErr).Error(), "Could not connect")
-	assert.False(t, S3Verify(id, n, s3pLocation))
+	ok, _ := S3Verify(id, n, s3pLocation)
+	assert.False(t, ok)
 }
 
 // TestS3ScriptsDoNotPrintCredentials: the boto3 scripts print neither the
@@ -68,51 +71,75 @@ func TestS3ScriptsDoNotPrintCredentials(t *testing.T) {
 // credentials of the location to the script as S3Download does (s3Env).
 func TestS3UploadAndVerifyEnvironment(t *testing.T) {
 	gs, _ := s3pEnv(t)
+	s3Head = S3Head
 	id := uid("s3p-env")
 	n := s3pNode(t, gs, id)
 	s3pFakeScripts(t, fmt.Sprintf(`[ "$AWS_ACCESS_KEY_ID" = AKIAEXAMPLE ] && [ "$AWS_SECRET_ACCESS_KEY" = s3cr3t ] || exit 9
-echo %d
-`, len(s3pContent)))
+echo %d %s
+`, len(s3pContent), md5Of(s3pContent)))
 
 	err, verified := S3Upload(id, n, s3pLocation)
 	assert.NoError(t, err)
 	assert.True(t, verified)
-	assert.True(t, S3Verify(id, n, s3pLocation))
+	ok, etag := S3Verify(id, n, s3pLocation)
+	assert.True(t, ok)
+	assert.Equal(t, md5Of(s3pContent), etag)
 }
 
+// TestS3Confirms: size and ETag must both match the expected ones; without an
+// ETag, or with one that is neither an md5 nor a multipart ETag, the object
+// is not confirmed (errS3Unverifiable); a multipart ETag is compared like an
+// md5 one, no longer accepted by its size.
 func TestS3Confirms(t *testing.T) {
 	md5sum := md5Of(s3pContent)
 	other := md5Of("something else")
+	multi := md5sum + "-3"
 	for _, c := range []struct {
-		name string
-		out  string
-		md5  string
-		want bool
+		name         string
+		out          string
+		expected     string
+		want         bool
+		unverifiable bool
 	}{
-		{"size only (old script)", "48\n", md5sum, true},
-		{"size and matching md5 ETag", "48 " + md5sum + "\n", md5sum, true},
-		{"matching md5 ETag in upper case", "48 " + strings.ToUpper(md5sum), md5sum, true},
-		{"md5 ETag of other content", "48 " + other + "\n", md5sum, false},
-		{"multipart ETag", "48 " + other + "-3\n", md5sum, true},
-		{"ETag that is no md5", "48 0x8D9\n", md5sum, true},
-		{"node without md5", "48 " + other + "\n", "", true},
-		{"other size", "47 " + md5sum + "\n", md5sum, false},
-		{"other size, size only", "47\n", md5sum, false},
-		{"no output", "", md5sum, false},
-		{"not a number", "None " + md5sum, md5sum, false},
+		{"size and matching md5 ETag", "48 " + md5sum + "\n", md5sum, true, false},
+		{"matching md5 ETag in upper case", "48 " + strings.ToUpper(md5sum), md5sum, true, false},
+		{"md5 ETag of other content", "48 " + other + "\n", md5sum, false, false},
+		{"matching multipart ETag", "48 " + multi + "\n", multi, true, false},
+		{"multipart ETag of other content", "48 " + other + "-3\n", multi, false, false},
+		{"multipart ETag of other part count", "48 " + md5sum + "-2\n", multi, false, false},
+		{"multipart ETag where an md5 is expected", "48 " + md5sum + "-1\n", md5sum, false, false},
+		{"size only (no ETag)", "48\n", md5sum, false, true},
+		{"ETag that is no md5 (SSE-KMS, Azure-like)", "48 0x8D9\n", md5sum, false, true},
+		{"other size", "47 " + md5sum + "\n", md5sum, false, false},
+		{"other size, size only", "47\n", md5sum, false, false},
+		{"no output", "", md5sum, false, false},
+		{"not a number", "None " + md5sum, md5sum, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			ok, why := s3Confirms(c.out, 48, c.md5)
-			assert.Equal(t, c.want, ok, why)
-			assert.Equal(t, c.want, why == "", "a reason exactly when not confirmed: %q", why)
+			err := s3Confirms(c.out, 48, func(string) (string, error) { return c.expected, nil })
+			assert.Equal(t, c.want, err == nil, "%v", err)
+			assert.Equal(t, c.unverifiable, errors.Is(err, errS3Unverifiable), "%v", err)
 		})
 	}
+
+	// the expected ETag is computed only once size and form are right
+	called := false
+	assert.Error(t, s3Confirms("47 "+md5sum, 48, func(string) (string, error) { called = true; return md5sum, nil }))
+	assert.Error(t, s3Confirms("48 0x8D9", 48, func(string) (string, error) { called = true; return md5sum, nil }))
+	assert.False(t, called)
+	err := s3Confirms("48 "+multi, 48, func(etag string) (string, error) {
+		assert.Equal(t, multi, etag)
+		return "", errors.New("no local file")
+	})
+	assert.ErrorContains(t, err, "no local file")
 }
 
 // TestS3VerifyUsesETag: S3Verify does not confirm an object of the right
-// size whose (single-part) ETag is not the node's md5.
+// size whose ETag is not the one of the content (for a node below the
+// multipart threshold: its md5), nor one without an ETag.
 func TestS3VerifyUsesETag(t *testing.T) {
 	gs, _ := s3pEnv(t)
+	s3Head = S3Head
 	id := uid("s3p-etag")
 	n := s3pNode(t, gs, id)
 	for _, c := range []struct {
@@ -122,12 +149,13 @@ func TestS3VerifyUsesETag(t *testing.T) {
 	}{
 		{"md5 of the node", " " + md5Of(s3pContent), true},
 		{"md5 of other content", " " + md5Of("something else"), false},
-		{"multipart", " " + md5Of("something else") + "-2", true},
-		{"none", "", true},
+		{"multipart", " " + md5Of("something else") + "-2", false},
+		{"none", "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fakeTool(t, "boto-s3-upload.py", fmt.Sprintf("echo '%d%s'\n", len(s3pContent), c.etag))
-			assert.Equal(t, c.want, S3Verify(id, n, s3pLocation))
+			ok, _ := S3Verify(id, n, s3pLocation)
+			assert.Equal(t, c.want, ok)
 		})
 	}
 }

@@ -44,6 +44,11 @@ type Node struct {
 	Parts        *PartsList        `bson:"parts" json:"parts"`
 	Locations    []Location        `bson:"locations" json:"locations"` // see below
 	Restore      bool              `bson:"restore" json:"restore"`     // has a restore request been observed
+	// UploadPending is when the data file was queued for the auto-upload with
+	// auto_upload_release, until the attempt that releases it or ends for
+	// good (markUploadPending, finishUpload); the recovery sweep queues the
+	// nodes still marked again (SweepUploads, sparse index upload_pending_1).
+	UploadPending *time.Time `bson:"upload_pending,omitempty" json:"-"`
 }
 
 // Location a data type to represent storage locations (defined in LocationConfig) and status of data in flight
@@ -51,6 +56,11 @@ type Location struct {
 	ID            string     `bson:"id" json:"id"`                                           // name of the location, if present data is verified to exist in said location
 	Stored        bool       `bson:"stored,omitempty" json:"stored,omitempty"`               //
 	RequestedDate *time.Time `bson:"requestedDate,omitempty" json:"requestedDate,omitempty"` // what is the date the data item was send on its way
+	// ETag of the object, recorded by this server when it released the data
+	// file after verifying the object against the content (releaseLocalData);
+	// the eviction guard compares it with the object's (evictionS3Refusal).
+	// Not part of the JSON: the locations API cannot set it.
+	ETag string `bson:"etag,omitempty" json:"-"`
 }
 
 type linkage struct {
