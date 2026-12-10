@@ -262,6 +262,10 @@ func parseOption(key string, value string) bson.M {
 		value = value[1:]
 		not = true
 	}
+	// "" (from "!") is matched as the empty string below; a lone "*" means the same as "**"
+	if value == "*" {
+		value = "**"
+	}
 
 	// Parsing query option into bson.M query object
 	opt := bson.M{}
@@ -316,7 +320,7 @@ func parseOption(key string, value string) bson.M {
 			}
 			opt = bson.M{"$and": []bson.M{lowerBound, upperBound}}
 		}
-	} else if string(value[0]) == "*" || string(value[len(value)-1]) == "*" {
+	} else if value != "" && (string(value[0]) == "*" || string(value[len(value)-1]) == "*") {
 		// value starts or ends with wildcard, or both
 		// Note: The $not operator could probably be used for some of these queries but
 		//       the $not operator does not support operations with the $regex operator

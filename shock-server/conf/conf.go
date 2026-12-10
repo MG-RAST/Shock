@@ -146,6 +146,8 @@ var (
 	GOMAXPROCS    string
 	MAX_REVISIONS int // max number of node revisions to keep; values < 0 mean keep all
 
+	DOWNLOAD_POST bool // allow GET /node/<id>?download_post (the server posts the node to post_url); default off
+
 	// Logs
 	LOG_PERF    bool // Indicates whether performance logs should be stored
 	LOG_ROTATE  bool // Indicates whether logs should be rotated daily
@@ -384,6 +386,7 @@ func getConfiguration(c *config.Config) (c_store *Config_store, err error) {
 	c_store.AddInt(&EXPIRE_WAIT, 60, "Runtime", "expire_wait", "", "")
 	c_store.AddString(&GOMAXPROCS, "", "Runtime", "GOMAXPROCS", "", "")
 	c_store.AddInt(&MAX_REVISIONS, 3, "Runtime", "max_revisions", "", "")
+	c_store.AddBool(&DOWNLOAD_POST, false, "Runtime", "download_post", "", "allow download_post: the server sends a node's file and attributes to the URL a client names; default off")
 
 	// Log
 	c_store.AddBool(&LOG_PERF, false, "Log", "perf_log", "", "")

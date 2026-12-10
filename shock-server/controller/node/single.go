@@ -573,6 +573,11 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 		// This is a request to post the node to another Shock server. The 'post_url' parameter is required.
 		// By default the post operation will include the data file and attributes (these options can be set
 		// with post_data=0/1 and post_attr=0/1).
+		if !conf.DOWNLOAD_POST {
+			err_msg := "download_post is disabled on this server ([Runtime] download_post=false)"
+			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
+			return responder.RespondWithError(ctx, http.StatusBadRequest, err_msg)
+		}
 		if n.Type == "subset" {
 			err_msg := "subset nodes do not currently support download_post operation"
 			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
@@ -607,11 +612,8 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 			}
 		}
 
-		var authToken string
-		if _, hasAuth := ctx.HttpRequest().Header["Authorization"]; hasAuth {
-			authToken = ctx.HttpRequest().Header.Get("Authorization")
-		}
-		client := sc.NewShockClient(post_url, authToken, false)
+		// the post is sent without credentials: the caller's Authorization header is not passed on to post_url
+		client := sc.NewShockClient(post_url, "", false)
 
 		var uploadPath string
 		if (post_opts["post_data"] == 1) && n.HasFile() && !n.HasFileLock() {
@@ -639,6 +641,13 @@ func (cr *NodeController) Read(id string, ctx context.Context) error {
 				logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
 				return responder.RespondWithError(ctx, http.StatusBadRequest, err_msg)
 			}
+		}
+
+		if uploadPath == "" && len(nodeAttr) == 0 {
+			// nothing to send: the client would post a request without a body
+			err_msg := "nothing to post: the node has no file to send (or post_data=0) and no attributes (or post_attr=0)"
+			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
+			return responder.RespondWithError(ctx, http.StatusBadRequest, err_msg)
 		}
 
 		node, err := client.PostFileWithAttributes(uploadPath, n.File.Name, nodeAttr)
