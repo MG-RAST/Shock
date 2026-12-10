@@ -72,3 +72,37 @@ func TestValidateCache(t *testing.T) {
 		}
 	}
 }
+
+// download_post is off unless the config file turns it on
+func TestDownloadPostDefault(t *testing.T) {
+	dir, err := ioutil.TempDir("", "conftest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	savedArgs, saved := os.Args, DOWNLOAD_POST
+	defer func() { os.Args, DOWNLOAD_POST = savedArgs, saved }()
+	os.Args = []string{"shock-server"} // getConfiguration parses the command line
+	for body, want := range map[string]bool{
+		"[Paths]\ndata=/srv/shock/data\n":  false,
+		"[Runtime]\nmax_revisions=3\n":     false,
+		"[Runtime]\ndownload_post=false\n": false,
+		"[Runtime]\ndownload_post=true\n":  true,
+	} {
+		p := filepath.Join(dir, "shock-server.conf")
+		if err := ioutil.WriteFile(p, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := config.ReadDefault(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		DOWNLOAD_POST = !want
+		if _, err := getConfiguration(c); err != nil {
+			t.Fatal(err)
+		}
+		if DOWNLOAD_POST != want {
+			t.Errorf("%q: download_post %v, want %v", body, DOWNLOAD_POST, want)
+		}
+	}
+}
