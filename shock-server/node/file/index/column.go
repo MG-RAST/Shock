@@ -38,6 +38,12 @@ func CreateColumnIndex(c *column, column int, ofile string) (count int64, format
 		return
 	}
 	defer f.Close()
+	// the temp file is renamed to ofile at the end; remove it when the function fails before that
+	defer func() {
+		if err != nil {
+			os.Remove(tmpFilePath)
+		}
+	}()
 
 	format = "array"
 	eof := false     // identifies EOF
@@ -72,7 +78,7 @@ func CreateColumnIndex(c *column, column int, ofile string) (count int64, format
 		}
 		// split line by columns and test if column value has changed
 		slices := bytes.Split(buf, []byte("\t"))
-		if len(slices) < column-1 {
+		if column < 1 || len(slices) < column {
 			return 0, format, errors.New("Specified column does not exist for all lines in file.")
 		}
 
