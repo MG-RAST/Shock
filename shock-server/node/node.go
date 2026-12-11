@@ -405,6 +405,10 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 		if _, err := dbFind(db.M{"id": db.M{"$in": node.File.VirtualParts}}, &nodes, "", nil); err != nil {
 			return nil, err
 		}
+		// as when the virtual node was made (addVirtualParts): every source must exist
+		if len(nodes) != len(node.File.VirtualParts) {
+			return nil, fmt.Errorf("virtual node %s: %d of its %d source nodes not found", node.Id, len(node.File.VirtualParts)-len(nodes), len(node.File.VirtualParts))
+		}
 		if len(nodes) > 0 {
 			for _, n := range nodes {
 				if r, err := n.FileReader(); err == nil {
@@ -417,7 +421,14 @@ func (node *Node) FileReader() (reader file.ReaderAt, err error) {
 				}
 			}
 		}
-		return file.MultiReaderAt(readers...), nil
+		mr, err := file.MultiReaderAt(readers...)
+		if err != nil {
+			for _, opened := range readers {
+				opened.Close()
+			}
+			return nil, err
+		}
+		return mr, nil
 	}
 	if node.keptFile() {
 		// a keep_file import: opened through local_paths on every read

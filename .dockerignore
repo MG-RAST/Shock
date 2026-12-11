@@ -1,0 +1,8 @@
+# Keep .git: the build reads the version from "git describe".
+**/node_modules
+clients/*/dist
+shock-server/shock-server
+.build
+.gowe-notes
+.claude
+*.tar

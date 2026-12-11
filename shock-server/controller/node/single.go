@@ -348,6 +348,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 						Format:      "dynamic",
 						CreatedOn:   time.Now(),
 					}
+					idxInfo = n.Indexes["size"]
 					// lock during save
 					err = locker.NodeLockMgr.LockNode(n.Id)
 					if err != nil {

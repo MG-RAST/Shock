@@ -2,6 +2,8 @@
 package file
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -80,25 +82,34 @@ type multifd struct {
 // that provides the ablity to use indexes with vitrual files.
 type multiReaderAt struct {
 	readers    []ReaderAt
+	all        []ReaderAt // all readers, for Close: Read drops the consumed ones from readers
 	boundaries []multifd
 	size       int64
 }
 
 // MultiReaderAt returns a ReaderAt that's the logical concatenation of
-// the provided input readers. BUG / KNOW-ISSUE: all file handles are opened
+// the provided input readers, which may be MultiReaderAts themselves. It
+// fails if a reader cannot be stat'ed; the readers are not closed then.
+// BUG / KNOW-ISSUE: all file handles are opened
 // initially. May not be suitiable for large numbers of files.
-func MultiReaderAt(readers ...ReaderAt) ReaderAt {
-	mr := &multiReaderAt{readers: readers}
+func MultiReaderAt(readers ...ReaderAt) (ReaderAt, error) {
+	mr := &multiReaderAt{readers: readers, all: readers}
 	b := []multifd{}
 	start := int64(0)
-	for _, r := range mr.readers {
-		fi, _ := r.Stat()
+	for i, r := range mr.readers {
+		fi, err := r.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if fi == nil {
+			return nil, fmt.Errorf("MultiReaderAt: reader %d has no file info", i)
+		}
 		b = append(b, multifd{start: start, end: start + fi.Size(), size: fi.Size()})
 		start = start + fi.Size()
 	}
 	mr.boundaries = b
-	mr.size = b[len(b)-1].end
-	return mr
+	mr.size = start
+	return mr, nil
 }
 
 // Read same as io.MultiReader
@@ -123,7 +134,10 @@ func (mr *multiReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
 	startF, endF := 0, 0
 	startPos, endPos, length := int64(0), int64(0), int64(len(p))
 
-	if off > mr.size {
+	if off < 0 {
+		return 0, errors.New("MultiReaderAt.ReadAt: negative offset")
+	}
+	if off > mr.size || len(mr.readers) == 0 {
 		return 0, io.EOF
 	}
 
@@ -198,15 +212,33 @@ func (mr *multiReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
 	return
 }
 
-// Required for the ReaderAt interface but non-implemented
+// Stat returns a FileInfo with the total size, so that a MultiReaderAt can be
+// a reader of another one (a virtual node with a virtual source).
 func (mr *multiReaderAt) Stat() (fi os.FileInfo, err error) {
+	return multiFileInfo{size: mr.size}, nil
+}
+
+// Close closes all readers and returns the first error.
+func (mr *multiReaderAt) Close() (err error) {
+	for _, r := range mr.all {
+		if cerr := r.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
 	return
 }
 
-// Required for the ReaderAt interface but non-implemented
-func (mr *multiReaderAt) Close() (err error) {
-	return
+// multiFileInfo is the os.FileInfo of a multiReaderAt.
+type multiFileInfo struct {
+	size int64
 }
+
+func (fi multiFileInfo) Name() string       { return "" }
+func (fi multiFileInfo) Size() int64        { return fi.size }
+func (fi multiFileInfo) Mode() os.FileMode  { return 0444 }
+func (fi multiFileInfo) ModTime() time.Time { return time.Time{} }
+func (fi multiFileInfo) IsDir() bool        { return false }
+func (fi multiFileInfo) Sys() interface{}   { return nil }
 
 // NewTestReaderAt creates a test implementation of ReaderAt for testing
 func NewTestReaderAt(name string, data []byte) ReaderAt {
