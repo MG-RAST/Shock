@@ -62,15 +62,17 @@ func uploadDone(nodeId string) {
 // uploadBusy reports whether nodeId is queued, being processed by a worker,
 // or waiting for a release retry (retryRelease).
 func uploadBusy(nodeId string) bool {
-	uploadsInFlight.Lock()
-	busy := uploadsInFlight.m[nodeId] > 0
-	uploadsInFlight.Unlock()
-	if busy {
+	// the timers first: a firing retry timer queues the node while it holds
+	// releaseTries, so the node is seen by one of the two checks
+	releaseTries.Lock()
+	waiting := releaseTries.timers[nodeId] != nil
+	releaseTries.Unlock()
+	if waiting {
 		return true
 	}
-	releaseTries.Lock()
-	defer releaseTries.Unlock()
-	return releaseTries.timers[nodeId] != nil
+	uploadsInFlight.Lock()
+	defer uploadsInFlight.Unlock()
+	return uploadsInFlight.m[nodeId] > 0
 }
 
 // lockUploadNode takes the node lock for processUpload; replaced in tests.

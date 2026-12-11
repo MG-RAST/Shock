@@ -80,13 +80,33 @@ func (n *Node) refetchLocation() (entry Location, lc *conf.LocationConfig) {
 // it.
 var evictS3 struct {
 	sync.Mutex
-	stopped string
+	stopped   string
+	objErrors int // object errors in a row (errS3ObjectError)
 }
+
+// maxS3ObjectErrors is how many checks in a row the store may refuse with a
+// client error before the S3 checks of the pass are stopped: a 403 or 400 for
+// every object is a problem of the store or the credentials, not of an object.
+const maxS3ObjectErrors = 5
 
 func resetS3Checks() {
 	evictS3.Lock()
 	evictS3.stopped = ""
+	evictS3.objErrors = 0
 	evictS3.Unlock()
+}
+
+// s3ObjectError counts an object error (answered=false) or ends the row of
+// them (answered=true); it reports whether the row reached maxS3ObjectErrors.
+func s3ObjectError(answered bool) bool {
+	evictS3.Lock()
+	defer evictS3.Unlock()
+	if answered {
+		evictS3.objErrors = 0
+		return false
+	}
+	evictS3.objErrors++
+	return evictS3.objErrors >= maxS3ObjectErrors
 }
 
 func s3ChecksStopped() string {
@@ -130,8 +150,16 @@ func evictionS3Refusal(n *Node) string {
 	if errors.Is(err, errS3ObjectError) {
 		// this object's failure (e.g. 403, 400): the pass goes on
 		why := fmt.Sprintf("cannot check the object at %s: %s", lc.ID, err.Error())
+		if s3ObjectError(false) {
+			stopS3Checks(fmt.Sprintf("%d checks in a row were refused by the store, the last: %s", maxS3ObjectErrors, err.Error()))
+			logger.Errorf("(CacheReaper) keeping the cached copy of %s: %s; %d checks in a row were refused, no more cached copies are checked against S3 or evicted for it in this pass", n.Id, why, maxS3ObjectErrors)
+			return why
+		}
 		logger.Errorf("(CacheReaper) keeping the cached copy of %s: %s", n.Id, why)
 		return why
+	}
+	if err == nil {
+		s3ObjectError(true)
 	}
 	if err != nil {
 		why := fmt.Sprintf("cannot check the object at %s: %s", lc.ID, err.Error())

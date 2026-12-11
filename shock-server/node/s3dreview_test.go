@@ -642,3 +642,47 @@ func TestS3dSetFileFromPathAndPartsSaveMark(t *testing.T) {
 		check("SetFileFromParts", id)
 	}
 }
+
+// When the store refuses every check (credentials, policy), the checks of the
+// pass stop after maxS3ObjectErrors in a row; an answer in between ends the row.
+func TestS3dEvictionManyObjectErrorsStopPass(t *testing.T) {
+	gs, b := s3pEnv(t)
+	var ids []string
+	for i := 0; i < maxS3ObjectErrors+2; i++ {
+		id := uid(fmt.Sprintf("s3d-objerrs-%d", i))
+		s3dReleased(t, gs, id)
+		ids = append(ids, id)
+	}
+	good := uid("s3d-objerrs-good")
+	s3dReleased(t, gs, good)
+	head := s3Head
+	s3Head = func(uuid string, loc *conf.LocationConfig) (string, bool, error) {
+		if uuid == good {
+			return head(uuid, loc)
+		}
+		b.mu.Lock()
+		b.heads = append(b.heads, uuid)
+		b.mu.Unlock()
+		return "", false, fmt.Errorf("%w: exit status 4: An error occurred (403) when calling the HeadObject operation: Forbidden", errS3ObjectError)
+	}
+
+	// a row of refusals, one short of the limit, then an answer: the checks go on
+	inPass(t, storeIDs(gs.memStore)...)
+	b.heads = nil
+	for _, id := range ids[:maxS3ObjectErrors-1] {
+		assert.Equal(t, cache.GuardSkip, s3dGuard(t, id))
+	}
+	assert.Equal(t, cache.GuardEvict, s3dGuard(t, good))
+	assert.Equal(t, cache.GuardSkip, s3dGuard(t, ids[0]))
+	assert.Equal(t, "", s3ChecksStopped(), "the answer ended the row")
+
+	// a new pass: the limit is reached, the remaining copies are kept without a check
+	inPass(t, storeIDs(gs.memStore)...)
+	b.heads = nil
+	for _, id := range ids {
+		assert.Equal(t, cache.GuardSkip, s3dGuard(t, id))
+		assert.True(t, cache.IsCachedCopy(id), "kept")
+	}
+	assert.NotEqual(t, "", s3ChecksStopped())
+	assert.Equal(t, ids[:maxS3ObjectErrors], b.heads, "no check after the limit")
+}
