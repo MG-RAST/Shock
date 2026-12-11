@@ -487,7 +487,7 @@ func (node *Node) deleteFiles() (err error) {
 		return
 	}
 	if len(copiedNodes) != 0 {
-		if _, _, err = node.handOverDataFile("DeleteFiles", dataFilePath, copiedNodes); err != nil {
+		if _, _, _, err = node.handOverDataFile("DeleteFiles", dataFilePath, copiedNodes); err != nil {
 			return
 		}
 	}
@@ -530,11 +530,12 @@ func usesDataOf(n *Node, id string) bool {
 // the node intact. If a revert fails, the file stays with the new owner and
 // the pin stays too; the node's data file is then missing and FMOpen refuses
 // to download into the pinned cache dir. pinned reports whether the cache dir
-// is pinned for the new owner.
-func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes) (newOwner string, pinned bool, err error) {
+// is pinned for the new owner. users is the number of copy nodes that still
+// used the data file when they were loaded again (0 if none does any more).
+func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes) (newOwner string, pinned bool, users int, err error) {
 	for _, c := range copies {
 		if err = locker.NodeLockMgr.LockNode(c.Id); err != nil {
-			return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s, which could not be locked: %s", fn, node.Id, c.Id, err.Error())
+			return "", false, 0, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s, which could not be locked: %s", fn, node.Id, c.Id, err.Error())
 		}
 		defer locker.NodeLockMgr.UnlockNode(c.Id)
 	}
@@ -549,7 +550,7 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 				logger.Debug(2, "(Node->%s) node %s, which used the data file of %s, is gone", fn, c.Id, node.Id)
 				continue
 			}
-			return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s, which could not be loaded again: %s", fn, node.Id, c.Id, lerr.Error())
+			return "", false, 0, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s, which could not be loaded again: %s", fn, node.Id, c.Id, lerr.Error())
 		}
 		if !usesDataOf(cur, node.Id) {
 			logger.Debug(2, "(Node->%s) node %s no longer uses the data file of %s (file.path %q)", fn, c.Id, node.Id, cur.File.Path)
@@ -563,7 +564,7 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 	}
 	if owner == nil {
 		logger.Infof("(Node->%s) data file of %s not handed over: none of the %d node(s) still using it has a file of its own", fn, node.Id, len(others))
-		return "", false, nil
+		return "", false, len(others), nil
 	}
 	copies = append(Nodes{owner}, others...)
 
@@ -572,7 +573,7 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 	pinnedHere := false
 	if cache.LinksInto(dataFilePath, node.Id) {
 		if pinnedHere, err = cache.Pin(node.Id); err != nil {
-			return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", fn, node.Id, copies[0].Id, err.Error())
+			return "", false, 0, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is a cached copy shared with node %s and the cache directory cannot be pinned: %s", fn, node.Id, copies[0].Id, err.Error())
 		}
 		pinned = true
 	}
@@ -591,7 +592,7 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 	} else if _, cerr := util.CopyFile(dataFilePath, newDataFilePath); cerr != nil {
 		os.Remove(newDataFilePath)
 		unpin()
-		return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s and could neither be moved (%s) nor copied (%s) there", fn, node.Id, copies[0].Id, rerr.Error(), cerr.Error())
+		return "", false, 0, fmt.Errorf("(Node->%s) node %s left unchanged: its data file is used by node %s and could neither be moved (%s) nor copied (%s) there", fn, node.Id, copies[0].Id, rerr.Error(), cerr.Error())
 	} else if pinned {
 		// the copy node got a regular file and does not depend on the cache dir
 		unpin()
@@ -640,14 +641,14 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 			if !restored {
 				// keep the file where it is now, and the pin with it
 				logger.Errorf("(Node->%s) leaving the data file of %s at %s (pinned: %v): the copy nodes could not all be restored", fn, node.Id, newDataFilePath, pinned)
-				return owner.Id, pinned, fmt.Errorf("(Node->%s) node %s not deleted: saving node %s after handing over the data file failed (%s) and the hand-over could not be fully undone; the data file stays at %s", fn, node.Id, copiedNode.Id, serr.Error(), newDataFilePath)
+				return owner.Id, pinned, len(copies), fmt.Errorf("(Node->%s) node %s not deleted: saving node %s after handing over the data file failed (%s) and the hand-over could not be fully undone; the data file stays at %s", fn, node.Id, copiedNode.Id, serr.Error(), newDataFilePath)
 			}
 			undoMove()
-			return "", false, fmt.Errorf("(Node->%s) node %s left unchanged: saving node %s after handing over the data file failed, hand-over undone: %s", fn, node.Id, copiedNode.Id, serr.Error())
+			return "", false, 0, fmt.Errorf("(Node->%s) node %s left unchanged: saving node %s after handing over the data file failed, hand-over undone: %s", fn, node.Id, copiedNode.Id, serr.Error())
 		}
 		done = append(done, savedPath{copiedNode, orig})
 	}
-	return owner.Id, pinned, nil
+	return owner.Id, pinned, len(copies), nil
 }
 
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
@@ -672,12 +673,45 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 // manager (RemoveOld drops it later): a request waiting for it gets it and
 // finds the node gone, and later lockers of the id wait for the same lock.
 func (node *Node) Delete() (deleted bool, err error) {
+	return node.delete(false)
+}
+
+// errNotExpired is returned by DeleteExpired for a node that no longer
+// exists or is no longer expired.
+var errNotExpired = errors.New("no longer expired")
+
+// DeleteExpired is Delete for the node reaper, which read node before: once
+// the node lock is taken, the node is loaded again, and if it is gone, has no
+// expiration or is not expired (its expiration was changed meanwhile),
+// nothing is done and an error wrapping errNotExpired is returned.
+func (node *Node) DeleteExpired() (deleted bool, err error) {
+	return node.delete(true)
+}
+
+func (node *Node) delete(expiredOnly bool) (deleted bool, err error) {
 	// lock node
 	err = locker.NodeLockMgr.LockNode(node.Id)
 	if err != nil {
 		return
 	}
 	defer locker.NodeLockMgr.UnlockNode(node.Id)
+
+	if expiredOnly {
+		cur, lerr := Load(node.Id)
+		if lerr != nil {
+			if db.IsNotFound(lerr) {
+				err = fmt.Errorf("(Node->Delete) node %s is gone: %w", node.Id, errNotExpired)
+			} else {
+				err = fmt.Errorf("(Node->Delete) node %s not deleted: cannot load it again to check its expiration: %s", node.Id, lerr.Error())
+			}
+			return
+		}
+		// as NodeReaper.getQuery
+		if cur.Expiration.IsZero() || !cur.Expiration.Before(time.Now()) {
+			err = fmt.Errorf("(Node->Delete) node %s not deleted, its expiration is now %s: %w", node.Id, cur.Expiration.Format(time.RFC3339), errNotExpired)
+			return
+		}
+	}
 
 	// check to make sure this node isn't referenced by a vnode
 	virtualNodes := Nodes{}
@@ -702,7 +736,9 @@ func (node *Node) Delete() (deleted bool, err error) {
 	if err != nil {
 		return
 	}
-	newOwner, pinned := "", false
+	// the nodes that use the data file: after a hand-over, those that still
+	// did when it loaded them again
+	newOwner, pinned, refs := "", false, len(copiedNodes)
 	if len(copiedNodes) != 0 {
 		// the data file may have been evicted from the cache: keep the node,
 		// since the copy nodes would lose their data. Only if the node owns
@@ -724,7 +760,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 			return
 		}
 		if dataFileExists(dataFilePath) {
-			if newOwner, pinned, err = node.handOverDataFile("Delete", dataFilePath, copiedNodes); err != nil {
+			if newOwner, pinned, refs, err = node.handOverDataFile("Delete", dataFilePath, copiedNodes); err != nil {
 				return
 			}
 		}
@@ -733,7 +769,7 @@ func (node *Node) Delete() (deleted bool, err error) {
 	// [Cache] delete_remote: the records of the remote deletes are written
 	// before the node record goes; never fails the delete
 	if conf.DELETE_REMOTE {
-		node.queueRemoteDeletes(len(copiedNodes), newOwner)
+		node.queueRemoteDeletes(refs, newOwner)
 	}
 
 	err = dbDelete(db.M{"id": node.Id})

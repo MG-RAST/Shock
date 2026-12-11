@@ -27,6 +27,7 @@ type rdelMem struct {
 	mu      sync.Mutex
 	recs    map[string]*remoteDelete
 	ensures int
+	addErr  map[string]error // fails add at a location
 }
 
 func rdelKey(id, loc string) string { return id + "|" + loc }
@@ -38,17 +39,25 @@ func (m *rdelMem) ensureIndexes() error {
 	return nil
 }
 
-func (m *rdelMem) add(id string, locs []string, now time.Time) error {
+func (m *rdelMem) add(id string, t remoteDeleteTarget, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, loc := range locs {
-		if r := m.recs[rdelKey(id, loc)]; r != nil {
-			r.NextTry = now
-			continue
-		}
-		m.recs[rdelKey(id, loc)] = &remoteDelete{NodeId: id, Location: loc, Queued: now, NextTry: now}
+	if err := m.addErr[t.Location]; err != nil {
+		return err
 	}
+	bucket, url := t.Bucket, t.URL
+	if r := m.recs[rdelKey(id, t.Location)]; r != nil {
+		r.NextTry, r.Bucket, r.URL = now, &bucket, &url
+		return nil
+	}
+	m.recs[rdelKey(id, t.Location)] = &remoteDelete{NodeId: id, Location: t.Location, Bucket: &bucket, URL: &url, Queued: now, NextTry: now}
 	return nil
+}
+
+// rdelTarget is the object at the configured location loc, addressed as now.
+func rdelTarget(loc string) remoteDeleteTarget {
+	bucket, url := s3Address(conf.LocationsMap[loc])
+	return remoteDeleteTarget{Location: loc, Bucket: bucket, URL: url}
 }
 
 func (m *rdelMem) due(now time.Time, limit int) (batch []remoteDelete, err error) {
@@ -128,7 +137,7 @@ func (s *rdelStore) Find(q db.M, results *Nodes, order string, page *Page) (int,
 // rdelT is the setup of a test: the auto_upload_release setup of s3pEnv
 // (bucket b, default location "s3"), a node store that deletes nodes (ds),
 // the records in memory (m), delete_remote on, a location "s3keep" with
-// KeepOnNodeDelete, and s3Delete deleting from b unless delErr is set.
+// KeepOnNodeDelete (bucket "archive"), and s3Delete deleting from b unless delErr is set.
 type rdelT struct {
 	gs      *guardStore
 	ds      *delStore
@@ -150,7 +159,7 @@ func rdelEnv(t *testing.T) *rdelT {
 		rdStore, s3Delete, conf.DELETE_REMOTE, remoteDeleteInterval, cacheInitialized = prevStore, prevDelete, prevOn, prevInterval, prevInit
 	})
 	rdStore, conf.DELETE_REMOTE = e.m, true
-	conf.LocationsMap["s3keep"] = &conf.LocationConfig{ID: "s3keep", Type: "S3", Persistent: true, KeepOnNodeDelete: true}
+	conf.LocationsMap["s3keep"] = &conf.LocationConfig{ID: "s3keep", Type: "S3", Persistent: true, KeepOnNodeDelete: true, Bucket: "archive"}
 	s3Delete = func(uuid string, lc *conf.LocationConfig) error {
 		e.mu.Lock()
 		e.deletes = append(e.deletes, uuid+"@"+lc.ID)
@@ -332,7 +341,7 @@ func TestRdelKeepOnNodeDelete(t *testing.T) {
 
 	// a record queued before the location got KeepOnNodeDelete is dropped
 	late := uid("rdel-keep-late")
-	mustOK(t, e.m.add(late, []string{"s3keep"}, time.Now()))
+	mustOK(t, e.m.add(late, rdelTarget("s3keep"), time.Now()))
 	done, err := RunRemoteDeletes(time.Now())
 	assert.NoError(t, err)
 	assert.Equal(t, 1, done)
@@ -472,7 +481,7 @@ func TestRdelRestart(t *testing.T) {
 	e := rdelEnv(t)
 	id := uid("rdel-restart")
 	e.b.objects[id] = s3pContent
-	mustOK(t, e.m.add(id, []string{"s3"}, time.Now().Add(-time.Hour)))
+	mustOK(t, e.m.add(id, rdelTarget("s3"), time.Now().Add(-time.Hour)))
 	ready := make(chan struct{})
 	cacheInitialized = func() <-chan struct{} { return ready }
 	remoteDeleteInterval = time.Hour
@@ -521,7 +530,7 @@ func TestRdelRecordKeptWhileDataInUse(t *testing.T) {
 	gone, user := uid("rdel-referenced"), uid("rdel-referrer")
 	e.b.objects[gone] = s3pContent
 	e.gs.memStore.Upsert(&Node{Id: user, Indexes: Indexes{}, File: fileWith(nil, dataPath(gone))})
-	mustOK(t, e.m.add(gone, []string{"s3"}, time.Now()))
+	mustOK(t, e.m.add(gone, rdelTarget("s3"), time.Now()))
 	done, err = RunRemoteDeletes(time.Now())
 	assert.NoError(t, err)
 	assert.Equal(t, 1, done)
@@ -530,7 +539,7 @@ func TestRdelRecordKeptWhileDataInUse(t *testing.T) {
 	// locked: next pass
 	busy := uid("rdel-busy")
 	e.b.objects[busy] = s3pContent
-	mustOK(t, e.m.add(busy, []string{"s3"}, time.Now()))
+	mustOK(t, e.m.add(busy, rdelTarget("s3"), time.Now()))
 	mustOK(t, locker.NodeLockMgr.LockNode(busy))
 	done, err = RunRemoteDeletes(time.Now())
 	locker.NodeLockMgr.UnlockNode(busy)

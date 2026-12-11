@@ -338,7 +338,12 @@ func (nr *NodeReaper) pass() {
 		logger.Debug(6, "Reaper->Checking for expired node: %s", n.Id)
 
 		// delete expired nodes
-		deleted, err := n.Delete()
+		deleted, err := n.DeleteExpired()
+		if errors.Is(err, errNotExpired) {
+			// gone, or its expiration changed since the query
+			logger.Debug(2, "(Reaper) %s", err.Error())
+			continue
+		}
 		if err != nil {
 			err_msg := "err:@node_ExpireNode: " + err.Error()
 			logger.Error(err_msg)

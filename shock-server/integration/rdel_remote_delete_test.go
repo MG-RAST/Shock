@@ -85,12 +85,13 @@ func rdelRecords(t *testing.T, id string) (recs []rdelRecord) {
 	return recs
 }
 
-// rdelQueue writes a record for id at location csn-s3, due at at.
+// rdelQueue writes a record for id at location csn-s3 (no bucket, no URL),
+// due at at.
 func rdelQueue(t *testing.T, e *csnEnv, id string, at time.Time) {
 	t.Helper()
 	ctx, cancel := db.Ctx()
 	defer cancel()
-	_, err := db.Collection("RemoteDeletes").InsertOne(ctx, bson.M{"node_id": id, "location": "csn-s3", "queued": at, "tries": 0, "next_try": at})
+	_, err := db.Collection("RemoteDeletes").InsertOne(ctx, bson.M{"node_id": id, "location": "csn-s3", "bucket": "", "url": "", "queued": at, "tries": 0, "next_try": at})
 	csnNoError(t, err)
 	e.ids = append(e.ids, id)
 }
@@ -117,8 +118,9 @@ func rdelProfile(t *testing.T) func() []bson.M {
 // node and location, the index next_try_1 for the worker); the worker's
 // pass deletes the object through the script and removes the record. Its
 // queries are bounded: the due records with a hint on next_try_1, a limit
-// and maxTimeMS (no sort stage in the plan), the reference check with a hint
-// on file.path_1, limit 1 and maxTimeMS.
+// and maxTimeMS, sorted on next_try without a sort stage in the plan (the
+// profiled command explained), the reference check with a hint on
+// file.path_1, limit 1 and maxTimeMS.
 func TestRdelQueueAndPassAgainstMongo(t *testing.T) {
 	e, runs, _ := rdelSetup(t)
 	id := e.insert("", true)
@@ -166,6 +168,14 @@ func TestRdelQueueAndPassAgainstMongo(t *testing.T) {
 	assert.True(t, ms > 50000 && ms <= 60000, "maxTimeMS %d", ms)
 	assert.Equal(t, int64(1), csnInt(csnDoc(cmd["hint"])["next_try"]), "hint %v", cmd["hint"])
 	assert.Equal(t, int64(100), csnInt(cmd["limit"]))
+	assert.Equal(t, int64(1), csnInt(csnDoc(cmd["sort"])["next_try"]), "sort %v", cmd["sort"])
+	// the due command as the code sent it, without the session fields
+	explained := bson.D{{Key: "find", Value: cmd["find"]}}
+	for k, v := range cmd {
+		if k != "find" && k != "lsid" && !strings.HasPrefix(k, "$") {
+			explained = append(explained, bson.E{Key: k, Value: v})
+		}
+	}
 	cmd = csnCommand(t, nodesProfiled(), "references", func(f map[string]any) bool {
 		re, _ := csnPathOp(f, "$regex").(string)
 		return strings.Contains(re, id)
@@ -179,13 +189,7 @@ func TestRdelQueueAndPassAgainstMongo(t *testing.T) {
 	ctx, cancel = db.Ctx()
 	defer cancel()
 	csnNoError(t, db.Database().RunCommand(ctx, bson.D{
-		{Key: "explain", Value: bson.D{
-			{Key: "find", Value: "RemoteDeletes"},
-			{Key: "filter", Value: bson.M{"next_try": bson.M{"$lte": time.Now()}}},
-			{Key: "sort", Value: bson.D{{Key: "next_try", Value: 1}}},
-			{Key: "hint", Value: bson.D{{Key: "next_try", Value: 1}}},
-			{Key: "limit", Value: 100},
-		}},
+		{Key: "explain", Value: explained},
 		{Key: "verbosity", Value: "queryPlanner"},
 	}).Decode(&res))
 	plan, err := bson.MarshalExtJSON(res["queryPlanner"], false, false)

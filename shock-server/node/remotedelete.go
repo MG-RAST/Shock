@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,20 +26,34 @@ import (
 // (startRemoteDeletes) deletes the object <node id>.data there and then the
 // record. Before it deletes an object it checks, holding the node lock of
 // the id, that no node with that id exists and that no node's file.path
-// names that id's data file; otherwise it drops the record and keeps the
-// object. So a node delete that failed after its records were written, or a
-// record left by a crash, never removes data that is still in use. A failed
+// names that id's data file, and that the location still has the bucket and
+// URL stored in the record and is not kept (remoteDeleteKeep); otherwise it
+// drops the record and keeps the object. So a node delete that failed after
+// its records were written, or a record left by a crash, never removes data
+// that is still in use. A failed
 // delete keeps the record (tries, last_error) and is tried again after a
 // backoff; the records survive a restart.
 
-// remoteDelete is a record of the collection RemoteDeletes.
+// remoteDelete is a record of the collection RemoteDeletes. Bucket and URL
+// are the location's bucket and endpoint when the record was written (see
+// s3Address); nil if the record has no such field.
 type remoteDelete struct {
 	NodeId    string    `bson:"node_id"`
 	Location  string    `bson:"location"`
+	Bucket    *string   `bson:"bucket"`
+	URL       *string   `bson:"url"`
 	Queued    time.Time `bson:"queued"`
 	Tries     int       `bson:"tries"`
 	LastError string    `bson:"last_error,omitempty"`
 	NextTry   time.Time `bson:"next_try"`
+}
+
+// remoteDeleteTarget is an object to delete: at location, addressed by
+// bucket and url (see s3Address).
+type remoteDeleteTarget struct {
+	Location string
+	Bucket   string
+	URL      string
 }
 
 // remoteDeleteStore keeps the records; replaced in tests.
@@ -46,9 +61,9 @@ type remoteDeleteStore interface {
 	// ensureIndexes creates the indexes of the collection (nothing if they
 	// exist).
 	ensureIndexes() error
-	// add queues the object of nodeId at each of locations, due at now (a
-	// record that exists keeps its queued time and tries).
-	add(nodeId string, locations []string, now time.Time) error
+	// add queues the object of nodeId at target, due at now (a record that
+	// exists keeps its queued time and tries).
+	add(nodeId string, target remoteDeleteTarget, now time.Time) error
 	// due returns at most limit records due at now, the longest due first.
 	due(now time.Time, limit int) ([]remoteDelete, error)
 	// remove removes a record.
@@ -59,6 +74,12 @@ type remoteDeleteStore interface {
 }
 
 var rdStore remoteDeleteStore = mongoRemoteDeletes{}
+
+// rdInfof and rdErrorf log the remote deletes; replaced in tests.
+var (
+	rdInfof  = logger.Infof
+	rdErrorf = logger.Errorf
+)
 
 // Settings of the worker; replaced in tests.
 var (
@@ -103,23 +124,18 @@ func rdKey(nodeId string, location string) db.M {
 	return db.M{"node_id": nodeId, "location": location}
 }
 
-func (mongoRemoteDeletes) add(nodeId string, locations []string, now time.Time) error {
+func (mongoRemoteDeletes) add(nodeId string, target remoteDeleteTarget, now time.Time) error {
 	c, err := remoteDeletesColl()
 	if err != nil {
 		return err
 	}
-	for _, loc := range locations {
-		ctx, cancel := db.Ctx()
-		_, err = c.UpdateOne(ctx, rdKey(nodeId, loc), db.M{
-			"$set":         db.M{"next_try": now},
-			"$setOnInsert": db.M{"queued": now, "tries": 0},
-		}, options.UpdateOne().SetUpsert(true))
-		cancel()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	_, err = c.UpdateOne(ctx, rdKey(nodeId, target.Location), db.M{
+		"$set":         db.M{"next_try": now, "bucket": target.Bucket, "url": target.URL},
+		"$setOnInsert": db.M{"queued": now, "tries": 0},
+	}, options.UpdateOne().SetUpsert(true))
+	return err
 }
 
 // dueRemoteDeletesCmd reads the first limit records due at now in next_try
@@ -173,18 +189,60 @@ func EnsureRemoteDeleteIndexes() error {
 	return rdStore.ensureIndexes()
 }
 
-// remoteDeleteTargets returns the IDs of the locations whose object
-// <id>.data is deleted with node n: those where n's locations list says
-// stored, configured with type S3 and without KeepOnNodeDelete. None if n
-// is a virtual node or its file.path names another node's data file (copy
-// or subset node, see dataOwner): it has no object of its own. why says
+// s3Address returns the bucket and the endpoint URL of an S3 location as
+// S3Upload and S3Delete hand them to their script: as the values of
+// --bucket= and --s3endpoint= after the argument string is split at white
+// space.
+func s3Address(lc *conf.LocationConfig) (bucket string, url string) {
+	arg := func(name string, v string) string {
+		return strings.TrimPrefix(strings.Fields("--" + name + "=" + v)[0], "--"+name+"=")
+	}
+	return arg("bucket", lc.Bucket), arg("s3endpoint", lc.URL)
+}
+
+// remoteDeleteKeep says why the objects at location lc are kept on node
+// delete: lc has KeepOnNodeDelete, or a location with KeepOnNodeDelete has
+// the same bucket and URL (see s3Address); "" if they are deleted.
+func remoteDeleteKeep(lc *conf.LocationConfig) string {
+	if lc.KeepOnNodeDelete {
+		return "KeepOnNodeDelete"
+	}
+	bucket, url := s3Address(lc)
+	ids := make([]string, 0, len(conf.LocationsMap))
+	for id := range conf.LocationsMap {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if o := conf.LocationsMap[id]; o != nil && o.KeepOnNodeDelete {
+			if b, u := s3Address(o); b == bucket && u == url {
+				return fmt.Sprintf("location %s has the same bucket and URL and KeepOnNodeDelete", id)
+			}
+		}
+	}
+	return ""
+}
+
+// rdAddr formats a bucket or URL of a record, nil as (none).
+func rdAddr(s *string) string {
+	if s == nil {
+		return "(none)"
+	}
+	return fmt.Sprintf("%q", *s)
+}
+
+// remoteDeleteTargets returns the objects <id>.data deleted with node n: at
+// the locations where n's locations list says stored, configured with type
+// S3 and not kept (see remoteDeleteKeep). None if n is a virtual node or its
+// file.path names another node's data file (copy or subset node, see
+// dataOwner); an object stored under such a node's own id is kept. why says
 // why there are none, "" if there are some or n is stored nowhere.
-func remoteDeleteTargets(n *Node) (locations []string, why string) {
+func remoteDeleteTargets(n *Node) (targets []remoteDeleteTarget, why string) {
 	if n.File.Virtual {
 		return nil, "virtual node, it has no object of its own"
 	}
 	if owner, _ := dataOwner(n); owner != n.Id {
-		return nil, fmt.Sprintf("its file.path names the data file of node %s (copy or subset node), it has no object of its own", owner)
+		return nil, fmt.Sprintf("its file.path names the data file of node %s (copy or subset node); an object under its own id is not deleted", owner)
 	}
 	seen := map[string]bool{}
 	for _, loc := range n.Locations {
@@ -195,31 +253,35 @@ func remoteDeleteTargets(n *Node) (locations []string, why string) {
 		lc, ok := conf.LocationsMap[loc.ID]
 		switch {
 		case !ok || lc == nil:
-			logger.Infof("(Node->Delete) keeping the object of %s at %s: location not configured", n.Id, loc.ID)
+			rdInfof("(Node->Delete) keeping the object of %s at %s: location not configured", n.Id, loc.ID)
 		case lc.Type != "S3":
-			logger.Infof("(Node->Delete) keeping the object of %s at %s: type %s, only S3 objects are deleted", n.Id, loc.ID, lc.Type)
-		case lc.KeepOnNodeDelete:
-			logger.Infof("(Node->Delete) keeping the object of %s at %s: KeepOnNodeDelete", n.Id, loc.ID)
+			rdInfof("(Node->Delete) keeping the object of %s at %s: type %s, only S3 objects are deleted", n.Id, loc.ID, lc.Type)
 		default:
-			locations = append(locations, loc.ID)
+			if keep := remoteDeleteKeep(lc); keep != "" {
+				rdInfof("(Node->Delete) keeping the object of %s at %s: %s", n.Id, loc.ID, keep)
+				continue
+			}
+			bucket, url := s3Address(lc)
+			targets = append(targets, remoteDeleteTarget{Location: loc.ID, Bucket: bucket, URL: url})
 		}
 	}
-	return locations, ""
+	return targets, ""
 }
 
 // queueRemoteDeletes writes the records for the objects of node (see
-// remoteDeleteTargets) before Delete removes the node record; refs other
-// nodes use its data file (newOwner took it over), then nothing is queued.
-// The caller holds the node lock; the node is loaded again under it, since
-// node may have been loaded before (by the request or the node reaper) and
-// an upload may have recorded a location since. Nothing here fails the
-// delete: an error is logged and the objects are left behind.
+// remoteDeleteTargets) before Delete removes the node record; refs nodes
+// still use its data file after the hand-over (newOwner took it over), then
+// nothing is queued. The caller holds the node lock; the node is loaded
+// again under it, since node may have been loaded before (by the request or
+// the node reaper) and an upload may have recorded a location since.
+// Nothing here fails the delete: an error is logged per location and that
+// object is left behind.
 func (node *Node) queueRemoteDeletes(refs int, newOwner string) {
 	if refs != 0 {
 		if newOwner != "" {
-			logger.Infof("(Node->Delete) keeping the remote objects of %s: its data file was handed over to node %s (%d node(s) use it)", node.Id, newOwner, refs)
+			rdInfof("(Node->Delete) keeping the remote objects of %s: its data file was handed over to node %s (%d node(s) use it)", node.Id, newOwner, refs)
 		} else {
-			logger.Infof("(Node->Delete) keeping the remote objects of %s: %d other node(s) refer to its data file", node.Id, refs)
+			rdInfof("(Node->Delete) keeping the remote objects of %s: %d other node(s) refer to its data file", node.Id, refs)
 		}
 		return
 	}
@@ -229,22 +291,26 @@ func (node *Node) queueRemoteDeletes(refs int, newOwner string) {
 			logger.Debug(2, "(Node->Delete) %s is gone already, no remote objects queued", node.Id)
 			return
 		}
-		logger.Errorf("(Node->Delete) cannot load %s again, queueing the remote deletes from the node as loaded before: %s", node.Id, err.Error())
+		rdErrorf("(Node->Delete) cannot load %s again, queueing the remote deletes from the node as loaded before: %s", node.Id, err.Error())
 		cur = node
 	}
-	locations, why := remoteDeleteTargets(cur)
+	targets, why := remoteDeleteTargets(cur)
 	if why != "" {
-		logger.Infof("(Node->Delete) keeping the remote objects of %s: %s", node.Id, why)
+		rdInfof("(Node->Delete) keeping the remote objects of %s: %s", node.Id, why)
 		return
 	}
-	if len(locations) == 0 {
-		return
+	now := time.Now()
+	queued := []string{}
+	for _, t := range targets {
+		if err = rdStore.add(node.Id, t, now); err != nil {
+			rdErrorf("(Node->Delete) cannot queue the delete of the object of %s at %s, it is left behind: %s", node.Id, t.Location, err.Error())
+			continue
+		}
+		queued = append(queued, t.Location)
 	}
-	if err = rdStore.add(node.Id, locations, time.Now()); err != nil {
-		logger.Errorf("(Node->Delete) cannot queue the delete of the objects of %s at %v, they are left behind: %s", node.Id, locations, err.Error())
-		return
+	if len(queued) != 0 {
+		rdInfof("(Node->Delete) queued the delete of the objects of %s at %v", node.Id, queued)
 	}
-	logger.Infof("(Node->Delete) queued the delete of the objects of %s at %v", node.Id, locations)
 }
 
 // remoteDeleteRefCmd finds one node whose file.path names the data file of
@@ -312,18 +378,18 @@ func processRemoteDelete(r remoteDelete, now time.Time) (done bool, stop bool) {
 	defer locker.NodeLockMgr.UnlockNode(r.NodeId)
 
 	drop := func(why string) (bool, bool) {
-		logger.Infof("(RemoteDelete) keeping the object of %s at %s, record dropped: %s", r.NodeId, r.Location, why)
+		rdInfof("(RemoteDelete) keeping the object of %s at %s, record dropped: %s", r.NodeId, r.Location, why)
 		if err := rdStore.remove(r.NodeId, r.Location); err != nil {
-			logger.Errorf("(RemoteDelete) cannot remove the record of %s at %s: %s", r.NodeId, r.Location, err.Error())
+			rdErrorf("(RemoteDelete) cannot remove the record of %s at %s: %s", r.NodeId, r.Location, err.Error())
 			return false, true
 		}
 		return true, false
 	}
 	fail := func(err error, stop bool) (bool, bool) {
 		next := now.Add(remoteDeleteBackoffAfter(r.Tries))
-		logger.Errorf("(RemoteDelete) the object of %s at %s was not deleted (try %d, next at %s): %s", r.NodeId, r.Location, r.Tries+1, next.Format(time.RFC3339), err.Error())
+		rdErrorf("(RemoteDelete) the object of %s at %s was not deleted (try %d, next at %s): %s", r.NodeId, r.Location, r.Tries+1, next.Format(time.RFC3339), err.Error())
 		if ferr := rdStore.failed(r.NodeId, r.Location, err.Error(), next); ferr != nil {
-			logger.Errorf("(RemoteDelete) cannot record the failure for %s at %s: %s", r.NodeId, r.Location, ferr.Error())
+			rdErrorf("(RemoteDelete) cannot record the failure for %s at %s: %s", r.NodeId, r.Location, ferr.Error())
 			return false, true
 		}
 		return false, stop
@@ -347,17 +413,22 @@ func processRemoteDelete(r remoteDelete, now time.Time) (done bool, stop bool) {
 		return drop("location not configured")
 	case lc.Type != "S3":
 		return drop("location type " + lc.Type + ", only S3 objects are deleted")
-	case lc.KeepOnNodeDelete:
-		return drop("KeepOnNodeDelete")
+	}
+	if keep := remoteDeleteKeep(lc); keep != "" {
+		return drop(keep)
+	}
+	// the location may point elsewhere now than when the record was written
+	if bucket, url := s3Address(lc); r.Bucket == nil || r.URL == nil || *r.Bucket != bucket || *r.URL != url {
+		return drop(fmt.Sprintf("the location now has bucket %q and URL %q, the record was written for bucket %s and URL %s", bucket, url, rdAddr(r.Bucket), rdAddr(r.URL)))
 	}
 	if err = s3Delete(r.NodeId, lc); err != nil {
 		// a refusal for this object: the pass goes on
 		return fail(err, !errors.Is(err, errS3ObjectError))
 	}
-	logger.Infof("(RemoteDelete) deleted the object of %s at %s", r.NodeId, r.Location)
+	rdInfof("(RemoteDelete) deleted the object of %s at %s", r.NodeId, r.Location)
 	if err = rdStore.remove(r.NodeId, r.Location); err != nil {
 		// deleted again (already absent) next time
-		logger.Errorf("(RemoteDelete) cannot remove the record of %s at %s: %s", r.NodeId, r.Location, err.Error())
+		rdErrorf("(RemoteDelete) cannot remove the record of %s at %s: %s", r.NodeId, r.Location, err.Error())
 		return false, true
 	}
 	return true, false
@@ -402,16 +473,16 @@ func startRemoteDeletes() (stop func()) {
 		for {
 			if !indexed {
 				if err := rdStore.ensureIndexes(); err != nil {
-					logger.Errorf("(RemoteDelete) cannot create the indexes of %s, pass skipped: %s", remoteDeletesCollection, err.Error())
+					rdErrorf("(RemoteDelete) cannot create the indexes of %s, pass skipped: %s", remoteDeletesCollection, err.Error())
 				} else {
 					indexed = true
 				}
 			}
 			if indexed {
 				if done, err := RunRemoteDeletes(time.Now()); err != nil {
-					logger.Errorf("(RemoteDelete) %d record(s) done; %s", done, err.Error())
+					rdErrorf("(RemoteDelete) %d record(s) done; %s", done, err.Error())
 				} else if done > 0 {
-					logger.Infof("(RemoteDelete) %d record(s) done", done)
+					rdInfof("(RemoteDelete) %d record(s) done", done)
 				}
 			}
 			select {
@@ -427,14 +498,39 @@ func startRemoteDeletes() (stop func()) {
 	}
 }
 
-// InitRemoteDeletes starts the remote delete worker if [Cache] delete_remote
-// is on.
-func InitRemoteDeletes() {
-	if !conf.DELETE_REMOTE {
-		return
+// logRemoteDeleteLocations logs one line per configured location of type
+// S3: whether the objects there are deleted or kept on node delete (see
+// remoteDeleteKeep).
+func logRemoteDeleteLocations() {
+	ids := make([]string, 0, len(conf.LocationsMap))
+	for id := range conf.LocationsMap {
+		ids = append(ids, id)
 	}
-	logger.Infof("(InitRemoteDeletes) deleting the objects of deleted nodes at their S3 locations in the background")
-	startRemoteDeletes()
+	sort.Strings(ids)
+	for _, id := range ids {
+		lc := conf.LocationsMap[id]
+		if lc == nil || lc.Type != "S3" {
+			continue
+		}
+		bucket, url := s3Address(lc)
+		if keep := remoteDeleteKeep(lc); keep != "" {
+			rdInfof("(InitRemoteDeletes) S3 location %s (bucket %q, URL %q): objects are kept on node delete (%s)", id, bucket, url, keep)
+		} else {
+			rdInfof("(InitRemoteDeletes) S3 location %s (bucket %q, URL %q): objects are deleted on node delete", id, bucket, url)
+		}
+	}
+}
+
+// InitRemoteDeletes starts the remote delete worker if [Cache] delete_remote
+// is on, after logging what happens at each S3 location; stop ends the
+// worker (see startRemoteDeletes), nil if it was not started.
+func InitRemoteDeletes() (stop func()) {
+	if !conf.DELETE_REMOTE {
+		return nil
+	}
+	rdInfof("(InitRemoteDeletes) deleting the objects of deleted nodes at their S3 locations in the background")
+	logRemoteDeleteLocations()
+	return startRemoteDeletes()
 }
 
 // s3DeleteTimeout bounds one run of boto-s3-delete.py (S3Delete); replaced
