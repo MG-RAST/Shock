@@ -664,6 +664,10 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 // once restores the file. The cache dir is removed only if the node owned it
 // (see ownsCacheDir).
 //
+// With [Cache] delete_remote the objects of the node at its S3 locations are
+// queued for deletion right before the node record is removed (see
+// queueRemoteDeletes); a background worker deletes them.
+//
 // The node lock is released when Delete returns. Its entry stays in the lock
 // manager (RemoveOld drops it later): a request waiting for it gets it and
 // finds the node gone, and later lockers of the id wait for the same lock.
@@ -724,6 +728,12 @@ func (node *Node) Delete() (deleted bool, err error) {
 				return
 			}
 		}
+	}
+
+	// [Cache] delete_remote: the records of the remote deletes are written
+	// before the node record goes; never fails the delete
+	if conf.DELETE_REMOTE {
+		node.queueRemoteDeletes(len(copiedNodes), newOwner)
 	}
 
 	err = dbDelete(db.M{"id": node.Id})

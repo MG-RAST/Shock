@@ -163,6 +163,34 @@ auto_upload_release = true
 - Remaining ways to lose data (not closed): the object is deleted or overwritten in S3 after the eviction (bucket lifecycle rules, another client, versioning off); a store that returns the ETag of a previous object version or serves stale HEAD answers; an MD5 collision; nodes whose refetch location is not of type S3 (Azure) are evicted on the stored flag alone, as without `auto_upload_release`; a crash between the release and its save leaves no recorded ETag (the fallback check above applies).
 - After an eviction, a read downloads the file again: downloads, index builds (also `bai`), `?index=bai` samtools requests, `download_post` and archive unpacking. `?export` of the node returns 404 until such a read has restored the file. A peer that pulls the node through a `Shock` location therefore fails meanwhile.
 
+### Deleting remote objects with the node (`delete_remote`)
+
+Without this setting, deleting a node (`DELETE /node/<id>`) or its expiry (the NodeReaper deletes expired nodes the same way) removes the node record, the node directory and its cached copy, but not its object `<id>.data` at a remote location; with `auto_upload` every deleted node leaves its object in the bucket. With
+
+```ini
+[Cache]
+delete_remote = true
+```
+
+the object of a deleted node is deleted at every location of type `S3` where the node's `locations` list says `stored: true`, unless that location sets `KeepOnNodeDelete: true` in `Locations.yaml` (for archive buckets and buckets shared with other services):
+
+```yaml
+ -  ID: "S3Archive"
+    Type: "S3"
+    ...
+    KeepOnNodeDelete: true
+```
+
+Off by default; with it off nothing changes. Locations of other types (Azure, Shock, TSM, ...) are never touched.
+
+- Order: right before the node record is removed, one record per object is written to the MongoDB collection `RemoteDeletes` (`node_id`, `location`, `queued`, `tries`, `last_error`, `next_try`; unique index on `node_id` and `location`, index on `next_try`). Then the node is deleted as before, and a background worker deletes the object with `boto-s3-delete.py` (same arguments and credentials handling as the upload script: credentials only in the environment; timeout 1 minute; exit 0 = deleted or no such object, 4 = the store refused the request for this object with a 4xx such as 403, 400 or `NoSuchBucket`, anything else = no answer) and then removes the record. A remote delete never blocks or fails the node delete; if the record cannot be written the node is deleted anyway and the object is left behind (logged as an error).
+- Safety check: before it deletes an object the worker takes the node lock of the id and checks that no node with that id exists and that no node's `file.path` names that id's data file (one query hinted on `file.path_1`, limit 1, time limit 5 minutes, as the copies query of a delete). If either holds, it drops the record and keeps the object (logged at info level). So a node delete that failed after its record was written, or a record left by a crash, never removes data that is still used.
+- Worker: starts with the server (after the cache has been initialized) and runs every minute; it reads at most 100 due records per pass (oldest `next_try` first, hinted on `next_try_1`, time limit 1 minute). A failed delete keeps the record, counts the try, records the error and is tried again after 5 minutes, doubling up to 24 hours, without a limit on the number of tries. A refusal for one object (exit 4) lets the pass go on; no answer (store unreachable, timeout, database error) ends the pass, so a pass waits at most one timeout. Records survive a restart and are processed by the first pass after it. Records written while `delete_remote` was on stay in the collection while it is off and are processed when it is turned on again; a record whose location is no longer configured, no longer of type S3, or now has `KeepOnNodeDelete` is dropped without deleting.
+- What is not deleted (logged at info level with the reason): the object of a copy, subset or virtual node (its `file.path` names another node's data file; it has no object of its own, even if its `locations` say stored), and the object of a node whose data file other nodes use when it is deleted. The object of a `keep_file` import is its own (copies of such a node read the kept path, not the object) and is deleted.
+- Hand-over: when a node whose data file copy nodes use is deleted, its data file is handed over to one of them (see above). The object stays under the deleted node's id. The new owner has no `locations` of its own (copies are not uploaded and do not inherit them), so it would never fetch that object: it reads the handed-over file, and its own id is what it would look up remotely. The object is therefore kept but no longer referenced by any node, also after the copy nodes are deleted; re-keying it to the new owner is not done.
+- Upload in progress: the upload worker holds the node lock from loading the node until it has saved the stored location, and a delete waits for that lock and then reads the node's locations again, so an object uploaded just before the delete is queued as well. A node deleted while its upload is only queued is not uploaded.
+- Existing orphans (objects of nodes deleted before this setting was on, or left behind by the cases above) are not cleaned up; there is no tool for that yet.
+
 ### MinIO as S3 Backend
 
 [MinIO](https://min.io/) is an S3-compatible object store that can be used as a local development and testing backend for Shock's S3 storage features. The repository includes a ready-to-use Docker Compose stack:
