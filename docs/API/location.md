@@ -68,11 +68,14 @@ Response:
     "cost": 0,
     "bucket": "mgrast",
     "region": "us-east-1",
+    "keep_on_node_delete": false,
     "recoverycommand": ""
   },
   "error": null
 }
 ```
+
+`keep_on_node_delete` is the location's `KeepOnNodeDelete` from Locations.yaml: with `[Cache] delete_remote = true`, the objects at this location are kept when their node is deleted or expires (see caching_and_data_migration.md). It is returned whether `delete_remote` is on or off.
 
 ### `GET /location/<location_id>/missing`
 

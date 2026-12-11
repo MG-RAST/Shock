@@ -43,9 +43,9 @@ WORKDIR /go/bin
 COPY --from=builder /go/bin/shock-server /go/bin/shock-server
 
 # Put boto3 S3 scripts on PATH so exec.Command can find them by bare name
-COPY --from=builder /go/src/github.com/MG-RAST/Shock/shock-server/plug-ins/boto-s3-upload.py /go/src/github.com/MG-RAST/Shock/shock-server/plug-ins/boto-s3-download.py /usr/local/bin/
+COPY --from=builder /go/src/github.com/MG-RAST/Shock/shock-server/plug-ins/boto-s3-upload.py /go/src/github.com/MG-RAST/Shock/shock-server/plug-ins/boto-s3-download.py /go/src/github.com/MG-RAST/Shock/shock-server/plug-ins/boto-s3-delete.py /usr/local/bin/
 
-RUN chmod 755 /usr/local/bin/boto-s3-upload.py /usr/local/bin/boto-s3-download.py && \
+RUN chmod 755 /usr/local/bin/boto-s3-upload.py /usr/local/bin/boto-s3-download.py /usr/local/bin/boto-s3-delete.py && \
     mkdir -p /var/log/shock /usr/local/shock/data /etc/shock.d/ /var/cache/shock && touch /etc/shock.d/shock-server.conf
 
 CMD ["/go/bin/shock-server"]

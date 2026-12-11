@@ -149,6 +149,7 @@ name=unique:true,dropDups:true,sparse:false
 | auto_upload_release | bool | false | After a verified auto-upload, turn the local data file into a cached copy in `cache_path` (evictable, fetched again from S3 on read). Needs `auto_upload=true`, a `default_location` of type S3 with `Persistent: true` and `cache_path`, else the server does not start. See caching_and_data_migration.md |
 | default_location | string | "" | Location ID (from Locations.yaml) used as the target for auto-upload |
 | upload_workers | int | 3 | Number of concurrent upload workers for auto-upload |
+| delete_remote | bool | false | When a node is deleted or expires, delete its object `<id>.data` in the background at every S3 location where it is stored, except locations with `KeepOnNodeDelete: true` (or with the bucket and URL of such a location) and nodes whose data file is shared (copy, subset and virtual nodes, nodes whose data file copy nodes use). Pending deletes are kept in the collection `RemoteDeletes`. See caching_and_data_migration.md |
 
 ### [Migrate]
 | Option | Type | Default | Description |
@@ -241,6 +242,7 @@ Locations:
 | MinPriority | Minimum node priority level for this location |
 | Tier | Storage tier (0=cache, 3=SSD, 5=disk, 10=tape archive) |
 | Cost | Cost per GB for this store (default=0) |
+| KeepOnNodeDelete | Keep the objects at this location when their node is deleted or expires, also with `[Cache] delete_remote = true` (default false). Also keeps the objects of any S3 location with the same bucket and URL. The key is case-sensitive; with `delete_remote` on, the startup log says per S3 location whether objects are deleted or kept |
 
 ### Type-Specific Fields
 
