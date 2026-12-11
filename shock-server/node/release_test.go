@@ -73,6 +73,9 @@ func s3pEnv(t *testing.T) (*guardStore, *s3pBucket) {
 	t.Cleanup(func() {
 		// first: no retry timer may queue into UploadQueue from here on
 		s3pStopRetries()
+		uploadsInFlight.Lock()
+		uploadsInFlight.m = map[string]int{}
+		uploadsInFlight.Unlock()
 		conf.AUTO_UPLOAD, conf.AUTO_UPLOAD_RELEASE, conf.DEFAULT_LOCATION = prevUp, prevRel, prevLoc
 		s3Upload, s3Download, releaseLink, store = prevUpload, prevDownload, prevLink, prevStore
 		s3Verify, UploadQueue, releaseRetryDelay, releaseAttempts, lockUploadNode = prevVerify, prevQueue, prevDelay, prevAttempts, prevLock
@@ -609,7 +612,7 @@ func releaseLocalDataOf(n *Node) error {
 	defer locker.NodeLockMgr.UnlockNode(n.Id)
 	c := copyNode(n)
 	c.Locations = []Location{{ID: "s3", Stored: true}}
-	if released, _ := releaseLocalData(c); released {
+	if released, _, _ := releaseLocalData(c); released {
 		return errors.New("released")
 	}
 	return nil

@@ -75,7 +75,10 @@ def main():
       )
 
    # verify-only mode: check if object exists and return size and ETag;
-   # exit status 3: the store answered that there is no such object
+   # exit status 3: the store answered that there is no such object;
+   # exit status 4: the store answered the request for this object with
+   # another client error (HTTP 4xx, e.g. 403, 400); 1: no answer (no
+   # connection, server error, throttled, ...)
    if args.verify_only:
       try:
          response = s3.head_object(Bucket=args.bucket, Key=args.objectname)
@@ -92,6 +95,10 @@ def main():
          if code in ('404', 'NoSuchKey', 'NotFound'):
             print('Object not found:', str(e), file=sys.stderr)
             sys.exit(3)
+         status = e.response.get('ResponseMetadata', {}).get('HTTPStatusCode') or 0
+         if 400 <= status < 500 and status not in (408, 429):
+            print('Error for this object:', str(e), file=sys.stderr)
+            sys.exit(4)
          print('Error:', str(e), file=sys.stderr)
          sys.exit(1)
       except Exception as e:

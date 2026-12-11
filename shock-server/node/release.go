@@ -102,36 +102,39 @@ func (n *Node) releaseRefusal() (why string, transient bool) {
 // location entry of DEFAULT_LOCATION of n (not saved here; see release),
 // which the eviction guard compares with the object's (evictionS3Refusal). retry
 // reports a refusal for a transient reason (file or index lock, node in
-// transit, object not confirmed), see retryRelease. The node is marked in transit meanwhile, so
+// transit, object not confirmed), see retryRelease. failed reports that
+// moving the file failed (e.g. no space in the cache, a failed copy): not
+// retried soon, but not final either, so the node keeps the mark of the
+// recovery sweep (release). The node is marked in transit meanwhile, so
 // the cache reaper and downloads keep away.
 //
 // See moveToCache for the move itself and why every intermediate state is
 // safe.
-func releaseLocalData(n *Node) (released bool, retry bool) {
+func releaseLocalData(n *Node) (released bool, retry bool, failed bool) {
 	if !conf.AUTO_UPLOAD_RELEASE {
-		return false, false
+		return false, false, false
 	}
 	if why, transient := n.releaseRefusal(); why != "" {
 		logger.Debug(2, "(releaseLocalData) keeping the data file of %s: %s", n.Id, why)
-		return false, transient
+		return false, transient, false
 	}
 	loc, ok := conf.LocationsMap[conf.DEFAULT_LOCATION]
 	if !ok || loc == nil || loc.Type != "S3" {
 		logger.Infof("(releaseLocalData) keeping the data file of %s: %s is not an S3 location", n.Id, conf.DEFAULT_LOCATION)
-		return false, false
+		return false, false, false
 	}
 	// may be a network error: transient
 	verified, etag := s3Verify(n.Id, n, loc)
 	if !verified {
 		logger.Infof("(releaseLocalData) keeping the data file of %s: the object at %s could not be confirmed (S3Verify: exists with %d bytes and the ETag of the content)", n.Id, conf.DEFAULT_LOCATION, n.File.Size)
-		return false, true
+		return false, true, false
 	}
 
 	TransitMapMutex.Lock()
 	if n.CheckTransit() {
 		TransitMapMutex.Unlock()
 		logger.Debug(2, "(releaseLocalData) keeping the data file of %s: node in transit", n.Id)
-		return false, true
+		return false, true, false
 	}
 	n.SetInTransit()
 	TransitMapMutex.Unlock()
@@ -140,7 +143,7 @@ func releaseLocalData(n *Node) (released bool, retry bool) {
 	size, err := moveToCache(n.Id, n.File.Checksum["md5"])
 	if err != nil {
 		logger.Errorf("(releaseLocalData) data file of %s not released: %s", n.Id, err.Error())
-		return false, false
+		return false, false, true
 	}
 	cache.Add(n.Id, size)
 	for i := range n.Locations {
@@ -149,7 +152,7 @@ func releaseLocalData(n *Node) (released bool, retry bool) {
 		}
 	}
 	logger.Infof("(releaseLocalData) data file of %s released to the cache (stored at %s, ETag %s)", n.Id, conf.DEFAULT_LOCATION, etag)
-	return true, false
+	return true, false, false
 }
 
 // moveToCache moves the regular file PATH_DATA/.../<id>/<id>.data to

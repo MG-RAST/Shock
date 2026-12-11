@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -112,9 +113,11 @@ func stopS3Checks(why string) {
 //     node's md5 if the object's ETag is an md5 (single-part), otherwise the
 //     ETag computed from the local cached copy (read once).
 //
-// A missing object or another size or ETag keeps the copy and is logged as
-// an error. A check without an answer also stops the S3 checks for the rest
-// of the pass (evictS3).
+// A missing object, another size or ETag, or a request for the object that
+// the store refuses with a client error (errS3ObjectError: e.g. 403 for this
+// key, 400 for an SSE-C object) keeps the copy and is logged as an error;
+// the pass goes on with the next candidate. A check without an answer also
+// stops the S3 checks for the rest of the pass (evictS3).
 func evictionS3Refusal(n *Node) string {
 	entry, lc := n.refetchLocation()
 	if lc == nil || lc.Type != "S3" {
@@ -124,6 +127,12 @@ func evictionS3Refusal(n *Node) string {
 		return "object in S3 not checked: " + why
 	}
 	out, found, err := s3Head(n.Id, lc)
+	if errors.Is(err, errS3ObjectError) {
+		// this object's failure (e.g. 403, 400): the pass goes on
+		why := fmt.Sprintf("cannot check the object at %s: %s", lc.ID, err.Error())
+		logger.Errorf("(CacheReaper) keeping the cached copy of %s: %s", n.Id, why)
+		return why
+	}
 	if err != nil {
 		why := fmt.Sprintf("cannot check the object at %s: %s", lc.ID, err.Error())
 		stopS3Checks(why)

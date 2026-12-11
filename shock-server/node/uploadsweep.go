@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -21,13 +23,15 @@ import (
 // queued) in the save that records its data file, and the mark is cleared by
 // the attempt that releases the file or ends for good (finishUpload). The
 // sweep queues the nodes still marked again: once in the background at
-// startup, for every node marked before the server started (whatever was in
-// the queue then is gone), then every sweepInterval for the nodes marked more
-// than sweepMinAge ago (not those still in the queue or retried now).
+// startup (once cache.Initialize has run), for every node marked before the
+// server started (whatever was in the queue then is gone), then every
+// sweepInterval for the nodes marked more than sweepMinAge ago and not
+// queued, processed or waiting for a retry now (uploadBusy).
 //
 // The query reads the sparse index upload_pending_1, which holds only the
-// marked nodes (ensureUploadPendingIndex creates it in the background, so a
-// first build on a large collection does not hold up the start). It reads
+// marked nodes (startUploadPendingIndex creates it in the background with its
+// own time limit, so a first build on a large collection does not hold up the
+// start; a sweep before it exists is skipped). It reads
 // sweepBatch nodes at a time in upload_pending order (id and mark only), each
 // batch with the time limit sweepMaxTime, and queues them only while the
 // queue holds fewer than sweepQueueLow entries, so a sweep feeds the queue as
@@ -106,21 +110,93 @@ func findPendingUploads(from, cutoff time.Time, limit int) (batch []pendingUploa
 	return batch, err
 }
 
-// ensureUploadPendingIndex creates the sparse index upload_pending_1 (nothing
-// if it exists); replaced in tests.
-var ensureUploadPendingIndex = func() error {
+// uploadPendingIndexName is the name MongoDB gives the index on
+// upload_pending.
+const uploadPendingIndexName = "upload_pending_1"
+
+// hasUploadPendingIndex reports whether listIndexes shows the index
+// upload_pending_1; replaced in tests.
+var hasUploadPendingIndex = func() (bool, error) {
 	if !onMongo() {
-		return nil
+		return true, nil
 	}
+	c, err := nodesCollection()
+	if err != nil {
+		return false, err
+	}
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	specs, err := c.Indexes().ListSpecifications(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, s := range specs {
+		if s.Name == uploadPendingIndexName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// createUploadPendingIndex creates the sparse index upload_pending_1 with
+// ctx (nothing if it exists); replaced in tests.
+var createUploadPendingIndex = func(ctx context.Context) error {
 	c, err := nodesCollection()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := db.Ctx()
-	defer cancel()
 	_, err = c.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: uploadPendingHint, Options: options.Index().SetSparse(true)})
 	return err
 }
+
+// uploadPendingIndexTimeout bounds the build of upload_pending_1. It has its
+// own context, not db.Ctx(): the first build on a large collection reads
+// every node and may take much longer than a database call.
+var uploadPendingIndexTimeout = 24 * time.Hour
+
+// indexBuild tells whether a build of upload_pending_1 started by
+// startUploadPendingIndex is running.
+var indexBuild struct {
+	sync.Mutex
+	running bool
+}
+
+// startUploadPendingIndex builds upload_pending_1 in the background unless
+// a build started here is running.
+func startUploadPendingIndex() {
+	indexBuild.Lock()
+	defer indexBuild.Unlock()
+	if indexBuild.running {
+		return
+	}
+	indexBuild.running = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), uploadPendingIndexTimeout)
+		defer cancel()
+		logger.Infof("(UploadSweep) building the index %s in the background", uploadPendingIndexName)
+		err := createUploadPendingIndex(ctx)
+		indexBuild.Lock()
+		indexBuild.running = false
+		indexBuild.Unlock()
+		if err != nil {
+			logger.Errorf("(UploadSweep) cannot create the index %s (the next sweep tries again): %s", uploadPendingIndexName, err.Error())
+			return
+		}
+		logger.Infof("(UploadSweep) index %s created", uploadPendingIndexName)
+	}()
+}
+
+// uploadPendingIndexBuilding reports whether a build started by
+// startUploadPendingIndex is running.
+func uploadPendingIndexBuilding() bool {
+	indexBuild.Lock()
+	defer indexBuild.Unlock()
+	return indexBuild.running
+}
+
+// ErrNoUploadPendingIndex is returned by SweepUploads while the index
+// upload_pending_1 does not exist or is being built.
+var ErrNoUploadPendingIndex = errors.New("the index " + uploadPendingIndexName + " does not exist yet (built in the background), sweep skipped")
 
 // errNoUploadQueue is returned by SweepUploads without an upload queue.
 var errNoUploadQueue = errors.New("no upload queue")
@@ -141,16 +217,27 @@ func waitQueueRoom() bool {
 }
 
 // SweepUploads queues the nodes marked for the auto-upload before cutoff
-// (see above), oldest mark first, and returns how many it queued. It creates
-// the index first. It stops at the first error (index not created, query
-// failed or timed out, no queue, queue full); the
+// (see above), oldest mark first, and returns how many it queued. Nodes
+// still queued, being processed or waiting for a release retry (uploadBusy)
+// are skipped. While listIndexes does not show the index upload_pending_1,
+// or a build of it started here is running, it reads nothing (no query
+// without the index) and returns ErrNoUploadPendingIndex; it starts the
+// build in the background if the index does not exist. It stops at the
+// first error (query failed or timed out, no queue, queue full); the
 // nodes not queued keep their mark for the next sweep. Nodes that share the
 // mark (to the millisecond) of the last node of a batch are read again by
 // the next batch and skipped; only if more than sweepBatch nodes share one
 // millisecond are the ones beyond the batch left to the next sweep.
 func SweepUploads(cutoff time.Time) (queued int, err error) {
-	if err = ensureUploadPendingIndex(); err != nil {
-		return 0, fmt.Errorf("cannot create the index upload_pending_1: %w", err)
+	exists, err := hasUploadPendingIndex()
+	if err != nil {
+		return 0, fmt.Errorf("cannot list the indexes: %w", err)
+	}
+	if !exists {
+		startUploadPendingIndex()
+	}
+	if !exists || uploadPendingIndexBuilding() {
+		return 0, ErrNoUploadPendingIndex
 	}
 	from := time.Time{}
 	seen := map[string]bool{} // queued, marked at from
@@ -165,13 +252,15 @@ func SweepUploads(cutoff time.Time) (queued int, err error) {
 				continue
 			}
 			fresh++
-			if !waitQueueRoom() {
-				return queued, errNoUploadQueue
+			if !uploadBusy(p.Id) {
+				if !waitQueueRoom() {
+					return queued, errNoUploadQueue
+				}
+				if !QueueUpload(p.Id) {
+					return queued, fmt.Errorf("upload queue full at node %s", p.Id)
+				}
+				queued++
 			}
-			if !QueueUpload(p.Id) {
-				return queued, fmt.Errorf("upload queue full at node %s", p.Id)
-			}
-			queued++
 			if !p.UploadPending.Equal(from) {
 				from, seen = p.UploadPending, map[string]bool{}
 			}
@@ -189,6 +278,10 @@ func SweepUploads(cutoff time.Time) (queued int, err error) {
 // runUploadSweep is one sweep of the nodes marked before cutoff.
 func runUploadSweep(cutoff time.Time) {
 	queued, err := SweepUploads(cutoff)
+	if errors.Is(err, ErrNoUploadPendingIndex) {
+		logger.Infof("(UploadSweep) %s", err.Error())
+		return
+	}
 	if err != nil {
 		logger.Errorf("(UploadSweep) sweep stopped after queueing %d nodes: %s", queued, err.Error())
 		return
@@ -198,10 +291,17 @@ func runUploadSweep(cutoff time.Time) {
 	}
 }
 
-// startUploadSweep runs the sweeps in the background (see above).
+// cacheInitialized is closed once cache.Initialize has run
+// (cache.Initialized); replaced in tests.
+var cacheInitialized = cache.Initialized
+
+// startUploadSweep runs the sweeps in the background (see above). The first
+// waits until cache.Initialize has run: a release before that registers its
+// copy with cache.Add in the CacheMap that Initialize then replaces.
 func startUploadSweep() {
 	start := time.Now()
 	go func() {
+		<-cacheInitialized()
 		cutoff := start
 		for {
 			runUploadSweep(cutoff)

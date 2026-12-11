@@ -361,37 +361,97 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	argString := fmt.Sprintf("boto-s3-upload.py --bucket=%s --region=%s --filepath=%s --objectname=%s --s3endpoint=%s --multipart-threshold=%d --multipart-chunksize=%d",
 		location.Bucket, location.Region, filepath, itemkey, location.URL, s3MultipartThreshold, s3PartSize(expectedSize))
 	args := strings.Fields(argString)
-	cmd := exec.Command(args[0], args[1:]...)
-	if kept != nil {
-		cmd.ExtraFiles = []*os.File{kept}
+
+	// run runs the script once and captures its output
+	run := func() ([]byte, error) {
+		cmd := exec.Command(args[0], args[1:]...)
+		if kept != nil {
+			cmd.ExtraFiles = []*os.File{kept}
+		}
+
+		// passing parameters to external program via ENV variables
+		cmd.Env = s3Env(location)
+
+		out, err := cmd.Output()
+		if err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				err = scriptErr(err)
+			} else {
+				// the script did not run at all (not found, interpreter
+				// missing); not wrapped: an fs.ErrNotExist here is not the
+				// data file's, which would end the node's upload for good
+				err = fmt.Errorf("cannot run %s: %s", args[0], err.Error())
+			}
+			logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
+		}
+		return out, err
+	}
+	out, err := run()
+	if err != nil {
+		return
 	}
 
-	// passing parameters to external program via ENV variables
-	cmd.Env = s3Env(location)
+	// without auto_upload_release the size confirms the upload, as before
+	if !conf.AUTO_UPLOAD_RELEASE {
+		// Parse the returned size
+		sizeStr := strings.TrimRight(string(out), "\r\n")
+		var uploadedSize int64
+		_, err = fmt.Sscanf(sizeStr, "%d", &uploadedSize)
+		if err != nil {
+			logger.Debug(1, "(%s) failed to parse size from output: %s", functionName, sizeStr)
+			return
+		}
 
-	// run and capture the output
-	out, err := cmd.Output()
-	if err != nil {
-		err = scriptErr(err)
-		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
+		// Verify by comparing sizes
+		if uploadedSize == expectedSize {
+			verified = true
+			logger.Infof("(%s) successfully uploaded %s to %s (size: %d)", functionName, uuid, location.ID, uploadedSize)
+		} else {
+			logger.Errorf("(%s) size mismatch for %s: expected %d, got %d", functionName, uuid, expectedSize, uploadedSize)
+		}
 		return
 	}
 
 	// Verify the size and the ETag ("<size> <etag>") against the uploaded
-	// file. A store whose ETags tell nothing about the content (e.g. SSE-KMS)
-	// gives an error wrapping errS3Unverifiable: trying again does not help.
-	cerr := s3Confirms(string(out), expectedSize, func(string) (string, error) {
+	// file (the expected ETag is computed once). An ETag of neither form
+	// (some non-AWS stores) or none gives an error wrapping
+	// errS3Unverifiable: trying again does not help. An ETag of the right
+	// form but another value (e.g. SSE-KMS, SSE-C) right after this upload: the
+	// file is uploaded once more, and if the ETag still does not match, the
+	// store does not give the content's ETag either (errS3Unverifiable).
+	var want string
+	var werr error
+	computed := false
+	expected := func(string) (string, error) {
+		if computed {
+			return want, werr
+		}
+		computed = true
 		var r io.ReaderAt = kept
 		if kept == nil {
 			f, oerr := os.Open(filepath)
 			if oerr != nil {
-				return "", oerr
+				werr = oerr
+				return "", werr
 			}
 			defer f.Close()
 			r = f
 		}
-		return s3ETag(io.NewSectionReader(r, 0, expectedSize), expectedSize)
-	})
+		want, werr = s3ETag(io.NewSectionReader(r, 0, expectedSize), expectedSize)
+		return want, werr
+	}
+	cerr := s3Confirms(string(out), expectedSize, expected)
+	if errors.Is(cerr, errS3ETagMismatch) {
+		logger.Infof("(%s) %s uploaded to %s but not confirmed (%s), uploading it once more", functionName, uuid, location.ID, cerr.Error())
+		if out, err = run(); err != nil {
+			return
+		}
+		cerr = s3Confirms(string(out), expectedSize, expected)
+		if errors.Is(cerr, errS3ETagMismatch) {
+			cerr = fmt.Errorf("%w: %w after two uploads (the store's ETag is not the one of the content, e.g. SSE-KMS)", errS3Unverifiable, cerr)
+		}
+	}
 	switch {
 	case cerr == nil:
 		verified = true
@@ -497,6 +557,15 @@ var s3HeadTimeout = time.Minute
 // the store answers that there is no such object.
 const s3NotFoundExit = 3
 
+// s3ObjectErrorExit is the exit status of boto-s3-upload.py --verify-only
+// when the store answers the request for the object with another client
+// error (HTTP 4xx, e.g. 403 or 400): a failure that belongs to the object,
+// not to the store.
+const s3ObjectErrorExit = 4
+
+// errS3ObjectError is wrapped by S3Head for s3ObjectErrorExit.
+var errS3ObjectError = errors.New("the store refused the request for the object")
+
 // s3Head asks an S3 location for the object of a node (S3Head); replaced in
 // tests.
 var s3Head = S3Head
@@ -504,9 +573,11 @@ var s3Head = S3Head
 // S3Head asks an S3 location for the object of node uuid with a HEAD request
 // (boto-s3-upload.py --verify-only) and returns what the script printed
 // ("<size> <etag>"). found is false, without an error, if the store answered
-// that there is no such object. err is set if there is no answer: the script
-// could not run, failed otherwise (no connection, access denied, ...) or did
-// not finish within s3HeadTimeout (it is killed then).
+// that there is no such object. err wraps errS3ObjectError if the store
+// answered the request with another client error (access denied, bad
+// request). Otherwise err is set if there is no answer: the script could not
+// run, failed otherwise (no connection, server error, ...) or did not finish
+// within s3HeadTimeout (it is killed then).
 func S3Head(uuid string, location *conf.LocationConfig) (out string, found bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), s3HeadTimeout)
 	defer cancel()
@@ -528,6 +599,9 @@ func S3Head(uuid string, location *conf.LocationConfig) (out string, found bool,
 	if errors.As(err, &exit) && exit.ExitCode() == s3NotFoundExit {
 		return "", false, nil
 	}
+	if errors.As(err, &exit) && exit.ExitCode() == s3ObjectErrorExit {
+		return "", false, fmt.Errorf("%w: %w", errS3ObjectError, scriptErr(err))
+	}
 	if err != nil {
 		return "", false, scriptErr(err)
 	}
@@ -537,7 +611,9 @@ func S3Head(uuid string, location *conf.LocationConfig) (out string, found bool,
 // S3Verify verifies that the object of node exists at an S3 location with
 // the node's size and content: its ETag must be the one computed from the
 // content (s3ExpectedETag; for a multipart object the local data file is read
-// for that). etag is the object's ETag when verified.
+// for that). etag is the object's ETag when verified. Without
+// auto_upload_release the check is the one from before it
+// (s3ConfirmsSize).
 func S3Verify(uuid string, node *Node, location *conf.LocationConfig) (verified bool, etag string) {
 	functionName := "S3Verify"
 
@@ -551,7 +627,11 @@ func S3Verify(uuid string, node *Node, location *conf.LocationConfig) (verified 
 		return false, ""
 	}
 
-	err = s3Confirms(out, node.File.Size, func(string) (string, error) { return node.s3ExpectedETag() })
+	if conf.AUTO_UPLOAD_RELEASE {
+		err = s3Confirms(out, node.File.Size, func(string) (string, error) { return node.s3ExpectedETag() })
+	} else {
+		err = s3ConfirmsSize(out, node.File.Size, node.File.Checksum["md5"])
+	}
 	if err != nil {
 		logger.Errorf("(%s) %s not confirmed in %s: %s", functionName, uuid, location.ID, err.Error())
 		return false, ""
@@ -567,6 +647,28 @@ var (
 	s3MD5ETag  = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 	s3ETagForm = regexp.MustCompile(`^[0-9a-fA-F]{32}(-[0-9]+)?$`)
 )
+
+// s3ConfirmsSize is the check of S3Verify without auto_upload_release, as
+// before it: out must show an object of size bytes; if the ETag is an md5
+// (single-part upload) and the node has an md5 md5sum, they must match. A
+// multipart ETag or none leave the check at the size; nothing is read.
+func s3ConfirmsSize(out string, size int64, md5sum string) error {
+	remoteSize, etag, err := s3ParseHead(out)
+	if err != nil {
+		return err
+	}
+	if remoteSize != size {
+		return fmt.Errorf("size mismatch: expected %d, got %d", size, remoteSize)
+	}
+	if md5sum != "" && s3MD5ETag.MatchString(etag) && !strings.EqualFold(etag, md5sum) {
+		return fmt.Errorf("md5 mismatch: expected %s, the ETag is %s", md5sum, etag)
+	}
+	return nil
+}
+
+// errS3ETagMismatch is wrapped by s3Confirms when the ETag has the form of
+// an md5 or a multipart ETag but is not the expected one.
+var errS3ETagMismatch = errors.New("ETag mismatch")
 
 // errS3Unverifiable is wrapped by s3Confirms when the object's ETag cannot
 // tell its content: no ETag, or one that is neither an md5 nor a multipart
@@ -593,7 +695,8 @@ func s3ParseHead(out string) (size int64, etag string, err error) {
 // against an object of size bytes whose ETag is expected(etag) (the ETag of
 // the output; expected is called only once the size matched and the ETag has
 // the form of an md5 or a multipart ETag). nil means confirmed. Without an
-// ETag, or with one of another form, the error wraps errS3Unverifiable.
+// ETag, or with one of another form, the error wraps errS3Unverifiable; an
+// ETag of that form but not the expected one gives errS3ETagMismatch.
 func s3Confirms(out string, size int64, expected func(etag string) (string, error)) error {
 	remoteSize, etag, err := s3ParseHead(out)
 	if err != nil {
@@ -613,7 +716,7 @@ func s3Confirms(out string, size int64, expected func(etag string) (string, erro
 		return fmt.Errorf("cannot compute the expected ETag: %w", err)
 	}
 	if !strings.EqualFold(etag, want) {
-		return fmt.Errorf("ETag mismatch: expected %s, got %s", want, etag)
+		return fmt.Errorf("%w: expected %s, got %s", errS3ETagMismatch, want, etag)
 	}
 	return nil
 }

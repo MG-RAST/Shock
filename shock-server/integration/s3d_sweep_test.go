@@ -55,7 +55,7 @@ func s3dIndex(t *testing.T) (spec *struct{ sparse bool }) {
 	return nil
 }
 
-// The sweep creates the sparse index upload_pending_1, queues exactly the
+// The sweep builds the sparse index upload_pending_1, queues exactly the
 // nodes marked before the cutoff, oldest mark first, with a find hinted on
 // that index, a batch limit and maxTimeMS (as the profiler records it), and
 // the plan takes bounds and order from the index (no SORT stage).
@@ -83,7 +83,7 @@ func TestS3dSweepAgainstMongo(t *testing.T) {
 	s3dInsert(t, nil)
 	profiled := csnProfile(t)
 
-	queued, err := node.SweepUploads(cutoff)
+	queued, err := s3dSweep(t, cutoff) // the index is built in the background
 	csnNoError(t, err)
 	assert.Equal(t, 2, queued)
 	var got []string

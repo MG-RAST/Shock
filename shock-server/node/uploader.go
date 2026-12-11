@@ -39,6 +39,40 @@ var releaseTries = struct {
 	timers map[string]*time.Timer
 }{m: map[string]int{}, timers: map[string]*time.Timer{}}
 
+// uploadsInFlight counts, per node id, the entries queued (QueueUpload) and
+// not yet processed by a worker (processUpload, also on every error path),
+// so the recovery sweep does not queue a node again that is still queued or
+// being processed (uploadBusy).
+var uploadsInFlight = struct {
+	sync.Mutex
+	m map[string]int
+}{m: map[string]int{}}
+
+// uploadDone counts one queued entry of nodeId as processed.
+func uploadDone(nodeId string) {
+	uploadsInFlight.Lock()
+	defer uploadsInFlight.Unlock()
+	if uploadsInFlight.m[nodeId] <= 1 {
+		delete(uploadsInFlight.m, nodeId)
+	} else {
+		uploadsInFlight.m[nodeId]--
+	}
+}
+
+// uploadBusy reports whether nodeId is queued, being processed by a worker,
+// or waiting for a release retry (retryRelease).
+func uploadBusy(nodeId string) bool {
+	uploadsInFlight.Lock()
+	busy := uploadsInFlight.m[nodeId] > 0
+	uploadsInFlight.Unlock()
+	if busy {
+		return true
+	}
+	releaseTries.Lock()
+	defer releaseTries.Unlock()
+	return releaseTries.timers[nodeId] != nil
+}
+
 // lockUploadNode takes the node lock for processUpload; replaced in tests.
 var lockUploadNode = func(id string) error { return locker.NodeLockMgr.LockNode(id) }
 
@@ -84,15 +118,19 @@ func forgetRelease(nodeId string) {
 }
 
 // release runs releaseLocalData on n and queues it again if the release was
-// refused for a transient reason (retry). Otherwise the outcome is final:
-// finishUpload saves the ETag recorded by the release and clears the mark of
-// the recovery sweep. A node whose retries run out keeps the mark, so a later
-// sweep queues it again.
+// refused for a transient reason (retry). If moving the file failed (no
+// space, copy failure) the node keeps the mark of the recovery sweep, which
+// queues it again later. Otherwise the outcome is final: finishUpload saves
+// the ETag recorded by the release and clears the mark. A node whose retries
+// run out keeps the mark, so a later sweep queues it again.
 func release(n *Node) (retry bool) {
-	released, retry := releaseLocalData(n)
+	released, retry, failed := releaseLocalData(n)
 	if retry {
 		retryRelease(n.Id, "file or index lock, node in transit, or object not confirmed")
 		return true
+	}
+	if failed {
+		return false
 	}
 	finishUpload(n, released)
 	return false
@@ -161,15 +199,21 @@ func InitUploader() {
 // QueueUpload adds a node ID to the upload queue (non-blocking); it reports
 // whether the node was queued
 func QueueUpload(nodeId string) bool {
-	if UploadQueue == nil {
+	q := UploadQueue
+	if q == nil {
 		return false
 	}
 
+	// counted before the send: a worker may take the entry at once
+	uploadsInFlight.Lock()
+	uploadsInFlight.m[nodeId]++
+	uploadsInFlight.Unlock()
 	select {
-	case UploadQueue <- nodeId:
+	case q <- nodeId:
 		logger.Debug(2, "(QueueUpload) Queued node %s for upload", nodeId)
 		return true
 	default:
+		uploadDone(nodeId)
 		logger.Errorf("(QueueUpload) Upload queue full, dropping node %s", nodeId)
 		return false
 	}
@@ -190,6 +234,7 @@ func (um *UploadManager) worker(id int) {
 // processUpload handles the actual upload of a node to S3
 func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	logger.Debug(2, "(UploadManager) Worker %d processing node %s", workerId, nodeId)
+	defer uploadDone(nodeId)
 
 	// an attempt that does not end in a retry is the node's last
 	retry := false

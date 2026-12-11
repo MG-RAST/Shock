@@ -92,7 +92,8 @@ func TestS3dMultipartETagVectors(t *testing.T) {
 // S3Upload tells the script the threshold and the part size it verifies the
 // ETag with (so they cannot drift apart), and confirms a multipart object
 // only with the ETag of the content; an ETag of another form is an error
-// wrapping errS3Unverifiable.
+// wrapping errS3Unverifiable, and so is another ETag of the right form after
+// the second upload (see TestS3dUploadETagMismatchIsFinal).
 func TestS3dUploadVerifiesMultipartETag(t *testing.T) {
 	gs, _ := s3pEnv(t)
 	s3dSmallParts(t)
@@ -116,9 +117,9 @@ echo 48 "$S3D_ETAG"
 		etag         string
 		unverifiable bool
 	}{
-		{"multipart ETag of other content", s3dMultipart(t, strings.ToUpper(s3pContent), 16), false},
-		{"other part size", s3dMultipart(t, s3pContent, 32), false},
-		{"md5 of the content (single part)", md5Of(s3pContent), false},
+		{"multipart ETag of other content", s3dMultipart(t, strings.ToUpper(s3pContent), 16), true},
+		{"other part size", s3dMultipart(t, s3pContent, 32), true},
+		{"md5 of the content (single part)", md5Of(s3pContent), true},
 		{"SSE-KMS-like ETag", "0x8D9ABC", true},
 	} {
 		t.Setenv("S3D_ETAG", c.etag)
@@ -535,11 +536,11 @@ func TestS3dSweepFeedsAsQueueDrains(t *testing.T) {
 func TestS3dSweepCommand(t *testing.T) {
 	s3pEnv(t)
 	UploadQueue = make(chan string, 10)
-	pb, pe := sweepBatch, ensureUploadPendingIndex
-	t.Cleanup(func() { sweepBatch, ensureUploadPendingIndex = pb, pe })
+	pb, pe := sweepBatch, hasUploadPendingIndex
+	t.Cleanup(func() { sweepBatch, hasUploadPendingIndex = pb, pe })
 	sweepBatch = 2
 	ensured := 0
-	ensureUploadPendingIndex = func() error { ensured++; return nil }
+	hasUploadPendingIndex = func() (bool, error) { ensured++; return true, nil }
 	t0 := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	cutoff := t0.Add(time.Hour)
 	// three marked nodes n1, n2, n3, a minute apart; the fake answers the
