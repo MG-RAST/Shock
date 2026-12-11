@@ -43,6 +43,19 @@ func (s *guardStore) Load(id string) (*Node, error) {
 }
 
 func (s *guardStore) Find(q db.M, results *Nodes, order string, page *Page) (int, error) {
+	// the filter of the upload sweep: upload_pending in [$gte, $lt)
+	if up, ok := q["upload_pending"].(db.M); ok {
+		from, cutoff := up["$gte"].(time.Time), up["$lt"].(time.Time)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		*results = Nodes{}
+		for _, n := range s.nodes {
+			if p := n.UploadPending; p != nil && !p.Before(from) && p.Before(cutoff) {
+				*results = append(*results, copyNode(n))
+			}
+		}
+		return len(*results), nil
+	}
 	// the filters of the copies query, the reference snapshot and the fresh
 	// check: file.path $regex (with $gt "") or $in, and id $ne
 	fp := q["file.path"].(db.M)

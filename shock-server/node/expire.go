@@ -1,8 +1,11 @@
 package node
 
 import (
+	"errors"
+	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
@@ -47,19 +50,148 @@ func evictionFetchable(t string) bool {
 // at the first location ID missing from the configuration; such a location
 // (or one without a configuration) before that entry makes n not refetchable.
 func (n *Node) refetchable() bool {
+	_, lc := n.refetchLocation()
+	return lc != nil
+}
+
+// refetchLocation returns the location entry that makes n refetchable and
+// its configuration (nil if n is not refetchable).
+func (n *Node) refetchLocation() (entry Location, lc *conf.LocationConfig) {
 	if n.File.Checksum["md5"] == "" {
-		return false
+		return Location{}, nil
 	}
 	for _, loc := range n.Locations {
-		lc, ok := conf.LocationsMap[loc.ID]
-		if !ok || lc == nil {
-			return false
+		c, ok := conf.LocationsMap[loc.ID]
+		if !ok || c == nil {
+			return Location{}, nil
 		}
-		if loc.Stored && lc.Persistent && evictionFetchable(lc.Type) {
-			return true
+		if loc.Stored && c.Persistent && evictionFetchable(c.Type) {
+			return loc, c
 		}
 	}
-	return false
+	return Location{}, nil
+}
+
+// evictS3 is the state of the S3 checks of the eviction guard in the current
+// cache reaper pass: why they were stopped ("" while they are made). After
+// the first check without an answer (store unreachable, timeout, script
+// failure) no more checks are made and no copy that needs one is evicted in
+// the pass. beginRefPass, run at the start of every pass that evicts, resets
+// it.
+var evictS3 struct {
+	sync.Mutex
+	stopped   string
+	objErrors int // object errors in a row (errS3ObjectError)
+}
+
+// maxS3ObjectErrors is how many checks in a row the store may refuse with a
+// client error before the S3 checks of the pass are stopped: a 403 or 400 for
+// every object is a problem of the store or the credentials, not of an object.
+const maxS3ObjectErrors = 5
+
+func resetS3Checks() {
+	evictS3.Lock()
+	evictS3.stopped = ""
+	evictS3.objErrors = 0
+	evictS3.Unlock()
+}
+
+// s3ObjectError counts an object error (answered=false) or ends the row of
+// them (answered=true); it reports whether the row reached maxS3ObjectErrors.
+func s3ObjectError(answered bool) bool {
+	evictS3.Lock()
+	defer evictS3.Unlock()
+	if answered {
+		evictS3.objErrors = 0
+		return false
+	}
+	evictS3.objErrors++
+	return evictS3.objErrors >= maxS3ObjectErrors
+}
+
+func s3ChecksStopped() string {
+	evictS3.Lock()
+	defer evictS3.Unlock()
+	return evictS3.stopped
+}
+
+func stopS3Checks(why string) {
+	evictS3.Lock()
+	evictS3.stopped = why
+	evictS3.Unlock()
+}
+
+// evictionS3Refusal returns why the cached copy of n must not be evicted
+// because its object in S3 is not confirmed, "" if it may be. It applies only
+// with auto_upload_release (cacheEvictionGuard) and only if the location n is
+// refetched from (refetchLocation) has type S3: one HEAD request
+// (s3Head, bounded by s3HeadTimeout) must show the object with the node's
+// size and the expected ETag:
+//   - the ETag recorded in the location entry when this server released the
+//     file after verifying the object against the content (releaseLocalData);
+//   - without one (released by an older version, or the save failed), the
+//     node's md5 if the object's ETag is an md5 (single-part), otherwise the
+//     ETag computed from the local cached copy (read once).
+//
+// A missing object, another size or ETag, or a request for the object that
+// the store refuses with a client error (errS3ObjectError: e.g. 403 for this
+// key, 400 for an SSE-C object) keeps the copy and is logged as an error;
+// the pass goes on with the next candidate. A check without an answer also
+// stops the S3 checks for the rest of the pass (evictS3).
+func evictionS3Refusal(n *Node) string {
+	entry, lc := n.refetchLocation()
+	if lc == nil || lc.Type != "S3" {
+		return ""
+	}
+	if why := s3ChecksStopped(); why != "" {
+		return "object in S3 not checked: " + why
+	}
+	out, found, err := s3Head(n.Id, lc)
+	if errors.Is(err, errS3ObjectError) {
+		// this object's failure (e.g. 403, 400): the pass goes on
+		why := fmt.Sprintf("cannot check the object at %s: %s", lc.ID, err.Error())
+		if s3ObjectError(false) {
+			stopS3Checks(fmt.Sprintf("%d checks in a row were refused by the store, the last: %s", maxS3ObjectErrors, err.Error()))
+			logger.Errorf("(CacheReaper) keeping the cached copy of %s: %s; %d checks in a row were refused, no more cached copies are checked against S3 or evicted for it in this pass", n.Id, why, maxS3ObjectErrors)
+			return why
+		}
+		logger.Errorf("(CacheReaper) keeping the cached copy of %s: %s", n.Id, why)
+		return why
+	}
+	if err == nil {
+		s3ObjectError(true)
+	}
+	if err != nil {
+		why := fmt.Sprintf("cannot check the object at %s: %s", lc.ID, err.Error())
+		stopS3Checks(why)
+		logger.Errorf("(CacheReaper) keeping the cached copy of %s: %s; no more cached copies are checked against S3 or evicted for it in this pass", n.Id, why)
+		return why
+	}
+	if !found {
+		why := fmt.Sprintf("no object at %s", lc.ID)
+		logger.Errorf("(CacheReaper) keeping the cached copy of %s: %s", n.Id, why)
+		return why
+	}
+	err = s3Confirms(out, n.File.Size, func(etag string) (string, error) {
+		switch {
+		case entry.ETag != "":
+			return entry.ETag, nil
+		case s3MD5ETag.MatchString(etag):
+			return n.File.Checksum["md5"], nil
+		}
+		f, oerr := n.OpenLocalData()
+		if oerr != nil {
+			return "", oerr
+		}
+		defer f.Close()
+		return s3ETag(f, n.File.Size)
+	})
+	if err != nil {
+		why := fmt.Sprintf("object at %s not confirmed: %s", lc.ID, err.Error())
+		logger.Errorf("(CacheReaper) keeping the cached copy of %s: %s", n.Id, why)
+		return why
+	}
+	return ""
 }
 
 // dataReferenceQuery matches the other nodes whose file.path names the data
@@ -92,7 +224,10 @@ var refFailed = cache.RefFailed
 //   - the node can be fetched again (refetchable);
 //   - no other node references the node's data file (copy/subset nodes;
 //     cacheReferenced, with the reference snapshot of the pass and, where it
-//     is not conclusive, an exact query made under the node lock).
+//     is not conclusive, an exact query made under the node lock);
+//   - with auto_upload_release only: the object in S3 the node would be
+//     fetched from again is confirmed (evictionS3Refusal), last, so that
+//     each candidate costs at most one HEAD request.
 //
 // Failed database calls (the node lookup, the reference check) are charged
 // to the time budget of the pass (cache.RefFailed). An id that is not in the
@@ -164,6 +299,11 @@ func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 	}
 	if referenced {
 		return decide(cache.GuardSkip, "data file referenced by another node")
+	}
+	if conf.AUTO_UPLOAD_RELEASE {
+		if why := evictionS3Refusal(n); why != "" {
+			return decide(cache.GuardSkip, why)
+		}
 	}
 	return decide(cache.GuardEvict, "")
 }

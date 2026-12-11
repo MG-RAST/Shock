@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -33,7 +34,17 @@ type s3pBucket struct {
 	downloads []string
 	uploadErr error
 	verified  bool
-	verifies  []string // ids s3Verify was asked about
+	verifies  []string          // ids s3Verify was asked about
+	heads     []string          // ids s3Head was asked about
+	etags     map[string]string // ETag s3Head reports instead of the md5 of the object
+	headErr   error             // s3Head fails with it (no answer)
+}
+
+// headCount returns how often s3Head was asked.
+func (b *s3pBucket) headCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.heads)
 }
 
 func (b *s3pBucket) uploadCount() int {
@@ -44,9 +55,9 @@ func (b *s3pBucket) uploadCount() int {
 
 // s3pEnv sets up the configuration of auto_upload_release (default_location
 // "s3", a persistent S3 location of useEvictionConf), a guardStore and the
-// bucket stand-in (s3Verify confirms an object with the node's size), no
-// upload queue and a short retry delay, and restores everything when the
-// test ends.
+// bucket stand-in (s3Verify confirms an object with the node's size; s3Head
+// reports its size and md5 as ETag, see s3pBucket), no upload queue and a
+// short retry delay, and restores everything when the test ends.
 func s3pEnv(t *testing.T) (*guardStore, *s3pBucket) {
 	t.Helper()
 	useEvictionConf(t)
@@ -54,6 +65,7 @@ func s3pEnv(t *testing.T) (*guardStore, *s3pBucket) {
 	prevUp, prevRel, prevLoc := conf.AUTO_UPLOAD, conf.AUTO_UPLOAD_RELEASE, conf.DEFAULT_LOCATION
 	prevUpload, prevDownload, prevLink, prevStore := s3Upload, s3Download, releaseLink, store
 	prevVerify, prevQueue, prevDelay, prevAttempts, prevLock := s3Verify, UploadQueue, releaseRetryDelay, releaseAttempts, lockUploadNode
+	prevHead, prevHeadTimeout := s3Head, s3HeadTimeout
 	cache.CacheMapLock.Lock()
 	prevMap := cache.CacheMap
 	cache.CacheMap = map[string]*cache.Item{}
@@ -61,9 +73,13 @@ func s3pEnv(t *testing.T) (*guardStore, *s3pBucket) {
 	t.Cleanup(func() {
 		// first: no retry timer may queue into UploadQueue from here on
 		s3pStopRetries()
+		uploadsInFlight.Lock()
+		uploadsInFlight.m = map[string]int{}
+		uploadsInFlight.Unlock()
 		conf.AUTO_UPLOAD, conf.AUTO_UPLOAD_RELEASE, conf.DEFAULT_LOCATION = prevUp, prevRel, prevLoc
 		s3Upload, s3Download, releaseLink, store = prevUpload, prevDownload, prevLink, prevStore
 		s3Verify, UploadQueue, releaseRetryDelay, releaseAttempts, lockUploadNode = prevVerify, prevQueue, prevDelay, prevAttempts, prevLock
+		s3Head, s3HeadTimeout = prevHead, prevHeadTimeout
 		cache.CacheMapLock.Lock()
 		cache.CacheMap = prevMap
 		cache.CacheMapLock.Unlock()
@@ -73,7 +89,7 @@ func s3pEnv(t *testing.T) (*guardStore, *s3pBucket) {
 
 	gs := &guardStore{memStore: &memStore{nodes: map[string]*Node{}}}
 	store = gs
-	b := &s3pBucket{objects: map[string]string{}, verified: true}
+	b := &s3pBucket{objects: map[string]string{}, verified: true, etags: map[string]string{}}
 	s3Upload = func(uuid string, n *Node, loc *conf.LocationConfig) (error, bool) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -110,12 +126,32 @@ func s3pEnv(t *testing.T) (*guardStore, *s3pBucket) {
 		defer os.Remove(tmp.Name())
 		return handleDataFile(tmp.Name(), uuid, "s3pDownload"), md5Of(body)
 	}
-	s3Verify = func(uuid string, n *Node, loc *conf.LocationConfig) bool {
+	s3Verify = func(uuid string, n *Node, loc *conf.LocationConfig) (bool, string) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.verifies = append(b.verifies, uuid)
 		body, ok := b.objects[uuid]
-		return ok && int64(len(body)) == n.File.Size
+		if !ok || int64(len(body)) != n.File.Size {
+			return false, ""
+		}
+		return true, md5Of(body)
+	}
+	s3Head = func(uuid string, loc *conf.LocationConfig) (string, bool, error) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.heads = append(b.heads, uuid)
+		if b.headErr != nil {
+			return "", false, b.headErr
+		}
+		body, ok := b.objects[uuid]
+		if !ok {
+			return "", false, nil
+		}
+		etag, set := b.etags[uuid]
+		if !set {
+			etag = md5Of(body)
+		}
+		return fmt.Sprintf("%d %s\n", len(body), etag), true, nil
 	}
 	return gs, b
 }
@@ -576,7 +612,7 @@ func releaseLocalDataOf(n *Node) error {
 	defer locker.NodeLockMgr.UnlockNode(n.Id)
 	c := copyNode(n)
 	c.Locations = []Location{{ID: "s3", Stored: true}}
-	if released, _ := releaseLocalData(c); released {
+	if released, _, _ := releaseLocalData(c); released {
 		return errors.New("released")
 	}
 	return nil
@@ -735,7 +771,7 @@ func TestS3pRetryGivesUp(t *testing.T) {
 	unconfirmed := uid("s3p-retry-unconfirmed")
 	s3pNode(t, gs, unconfirmed)
 	var checks int
-	s3Verify = func(string, *Node, *conf.LocationConfig) bool { checks++; return false }
+	s3Verify = func(string, *Node, *conf.LocationConfig) (bool, string) { checks++; return false, "" }
 	s3pProcess(unconfirmed)
 	for i := 1; i < releaseAttempts; i++ {
 		if !assert.True(t, s3pNext(t, unconfirmed), "attempt %d", i+1) {
@@ -763,7 +799,7 @@ func TestS3pRetryRecoversFromUnconfirmed(t *testing.T) {
 	id := uid("s3p-retry-blip")
 	s3pNode(t, gs, id)
 	verify := s3Verify
-	s3Verify = func(string, *Node, *conf.LocationConfig) bool { return false }
+	s3Verify = func(string, *Node, *conf.LocationConfig) (bool, string) { return false, "" }
 
 	s3pProcess(id)
 	s3pAssertKept(t, id)

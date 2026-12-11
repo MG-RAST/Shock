@@ -57,9 +57,22 @@ func CachePath(id string) (string, bool) {
 	return nodeDir(conf.PATH_CACHE, id)
 }
 
+// initDone is closed when Initialize has run for the first time
+// (Initialized).
+var (
+	initDone     = make(chan struct{})
+	initDoneOnce sync.Once
+)
+
+// Initialized returns a channel that is closed once Initialize has returned
+// for the first time (also with an error or without a cache_path). Until
+// then a cache.Add may be overwritten by the CacheMap Initialize builds.
+func Initialized() <-chan struct{} { return initDone }
+
 // Initialize find all *.data files for nodes and populate cache
 // only call if global --is-cache=true
 func Initialize() (err error) {
+	defer initDoneOnce.Do(func() { close(initDone) })
 
 	if conf.PATH_CACHE == "" { // no PATH_CACHE set will stop
 		logger.Infof("(cache) not initializing; not configured)")

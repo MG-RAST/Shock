@@ -253,3 +253,15 @@ func TestParseTTL(t *testing.T) {
 		})
 	}
 }
+
+// Initialized is closed once Initialize has returned (the recovery sweep of
+// auto_upload_release waits for it before it releases files into the cache).
+func TestInitializedAfterInitialize(t *testing.T) {
+	assert.NoError(t, cache.Initialize())
+	select {
+	case <-cache.Initialized():
+	default:
+		t.Fatal("Initialized not closed after Initialize")
+	}
+	assert.NoError(t, cache.Initialize(), "a second call does not close it again")
+}

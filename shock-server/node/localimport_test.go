@@ -496,7 +496,7 @@ func TestS3UploadKeptFile(t *testing.T) {
 	fakeTool(t, "boto-s3-upload.py", `for a in "$@"; do case "$a" in --filepath=*) f="${a#--filepath=}";; esac; done
 echo "$f" > "$FAKE_S3_OUT.arg"
 cat "$f" > "$FAKE_S3_OUT" || exit 1
-printf '%d\n' $(wc -c < "$FAKE_S3_OUT")
+printf '%d %s\n' $(wc -c < "$FAKE_S3_OUT") $(md5sum < "$FAKE_S3_OUT" | cut -d' ' -f1)
 `)
 	n := keepNode(t, s, base, "up.txt", "kept")
 	loc := &conf.LocationConfig{ID: "s3", Bucket: "b", Region: "r", URL: "http://s3"}
