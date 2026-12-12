@@ -101,8 +101,8 @@ func TestSamRefused(t *testing.T) {
 		"@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:ref\tLN:45\n" +
 			"secret1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
 		// without header, recognised by sam.Regex
-		"SECRET\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n" +
-			"SECRET\t0\tref\t5\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
+		"AB\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n" +
+			"AB\t0\tref\t5\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
 	} {
 		r := anonymize.NewReader(util.NewInMemoryFile("aln.sam", []byte(in)))
 		out, err := io.ReadAll(r)

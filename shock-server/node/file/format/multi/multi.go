@@ -15,11 +15,15 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/node/file/format/seq"
 )
 
-// the order matters as it determines the order for checking format.
-var validators = map[string]*regexp.Regexp{
-	"fasta": fasta.Regex,
-	"fastq": fastq.Regex,
-	"sam":   sam.Regex,
+// The formats are checked in this order: a fastq file whose first header is
+// "@", one capital letter and a blank (e.g. "@A 1") also matches sam.Regex.
+var validators = []struct {
+	format string
+	re     *regexp.Regexp
+}{
+	{"fasta", fasta.Regex},
+	{"fastq", fastq.Regex},
+	{"sam", sam.Regex},
 }
 
 var readers = map[string]func(f file.SectionReader) seq.ReadRewinder{
@@ -65,10 +69,10 @@ func (r *Reader) DetermineFormat() error {
 		return errors.New("Empty file or unable to read file content")
 	}
 
-	for format, re := range validators {
-		if re.Match(buf) {
-			r.format = format
-			r.r = readers[format](r.f)
+	for _, v := range validators {
+		if v.re.Match(buf) {
+			r.format = v.format
+			r.r = readers[v.format](r.f)
 			return nil
 		}
 	}

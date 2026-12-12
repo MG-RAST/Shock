@@ -260,3 +260,20 @@ func TestConcurrentReaders(t *testing.T) {
 		assert.Equal(t, io.EOF, got[k][500].Err, prefix)
 	}
 }
+
+// A fastq file whose first header is "@", one capital letter and a blank
+// also matches sam.Regex: it is fastq every time, whatever order a map
+// would give.
+func TestFastqThatLooksLikeSamIsFastq(t *testing.T) {
+	data := "@A 1\nACGT\n+\nIIII\n@B 2\nTTTT\n+\nIIII\n"
+	assert.True(t, sam.Regex.MatchString(data), "the input must match sam.Regex for this test to mean anything")
+	for i := 0; i < 100; i++ {
+		r := multi.NewReader(util.NewInMemoryFile("reads.fastq", []byte(data)))
+		if !assert.NoError(t, r.DetermineFormat()) {
+			return
+		}
+		if !assert.Equal(t, "fastq", r.FileFormat()) {
+			return
+		}
+	}
+}
