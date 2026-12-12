@@ -66,3 +66,42 @@ func TestReadIsSynchronous(t *testing.T) {
 		t.Fatalf("got %q, %v", out, err)
 	}
 }
+
+// eofStub returns its records, the last one together with io.EOF.
+type eofStub struct {
+	recs []*seq.Seq
+}
+
+func (s *eofStub) Read() (*seq.Seq, error) {
+	q := s.recs[0]
+	s.recs = s.recs[1:]
+	if len(s.recs) == 0 {
+		return q, io.EOF
+	}
+	return q, nil
+}
+
+func (s *eofStub) Format(q *seq.Seq, w io.Writer) (int, error) {
+	return w.Write([]byte(">" + string(q.ID) + "\n" + string(q.Seq) + "\n"))
+}
+
+// A record that comes with io.EOF is written only if it has content.
+func TestRecordWithEOF(t *testing.T) {
+	r := &Reader{r: &eofStub{recs: []*seq.Seq{
+		seq.New([]byte("a"), []byte("ACGT"), nil),
+		seq.New([]byte("b"), []byte("TT"), nil),
+	}}, counter: 1}
+	out, err := io.ReadAll(r)
+	if err != nil || string(out) != ">1\nACGT\n>2\nTT\n" {
+		t.Fatalf("got %q, %v", out, err)
+	}
+
+	r = &Reader{r: &eofStub{recs: []*seq.Seq{
+		seq.New([]byte("a"), []byte("ACGT"), nil),
+		{},
+	}}, counter: 1}
+	out, err = io.ReadAll(r)
+	if err != nil || string(out) != ">1\nACGT\n" {
+		t.Fatalf("empty record with io.EOF: got %q, %v", out, err)
+	}
+}

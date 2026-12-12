@@ -4,9 +4,11 @@ package anonymize
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strconv"
 
+	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/file/format/multi"
 	"github.com/MG-RAST/Shock/shock-server/node/file/format/seq"
@@ -49,6 +51,18 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 			if fi, serr := ra.Stat(); serr == nil && fi != nil && fi.Size() == 0 {
 				r.err = io.EOF
 			}
+		} else if sr, ok := r.f.(interface{ Size() int64 }); ok && sr.Size() == 0 {
+			// e.g. an *io.SectionReader of length 0
+			r.err = io.EOF
+		}
+		// the read names of SAM are inside the alignment line, which is
+		// written unchanged, so SAM cannot be anonymized
+		if m, ok := r.r.(*multi.Reader); ok && r.err == nil {
+			if derr := m.DetermineFormat(); derr != nil {
+				r.err = derr
+			} else if m.FileFormat() == "sam" {
+				r.err = errors.New(e.InvalidFileTypeForFilter)
+			}
 		}
 	}
 	for n < len(p) {
@@ -73,7 +87,7 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 func (r *Reader) next() {
 	sequence, err := r.r.Read()
 	// the fasta reader returns the last record together with io.EOF
-	if sequence != nil && (err == nil || err == io.EOF) {
+	if sequence != nil && (err == nil || (err == io.EOF && len(sequence.Seq) > 0)) {
 		sequence.ID = []byte(strconv.Itoa(r.counter))
 		buf := bytes.NewBuffer(nil)
 		if _, ferr := r.r.Format(sequence, buf); ferr != nil {

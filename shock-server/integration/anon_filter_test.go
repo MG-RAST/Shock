@@ -80,3 +80,19 @@ func TestAnonymizeFilterNotApplied(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, content, body)
 }
+
+// SAM cannot be anonymized (the read names are inside the alignment lines),
+// so the filter refuses it. The error of the filter does not reach the
+// client: the response is 200 with an empty body (request/streamer.go), and
+// no read name is sent.
+func TestAnonymizeFilterSamRefused(t *testing.T) {
+	content := []byte("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:ref\tLN:45\n" +
+		"secret1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n" +
+		"secret2\t0\tref\t5\t60\t4M\t*\t0\t0\tTTGG\tIIII\n")
+	nodeID := createNodeWithFile(t, user1Auth, "aln.sam", content)
+	cleanupNode(t, user1Auth, nodeID)
+
+	status, body := anonDownload(t, nodeID)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "", string(body))
+}

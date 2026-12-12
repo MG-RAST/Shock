@@ -70,7 +70,7 @@ func (self *Reader) Read() (sequence *seq.Seq, err error) {
 
 			break
 		} else {
-			return
+			return nil, err
 		}
 	}
 
@@ -141,8 +141,8 @@ func (self *Writer) Write(s *seq.Seq) (n int, err error) {
 	return Format(s, self.w)
 }
 
-//To-do: not finished
-//Format a single sequence into sam string
+// To-do: not finished
+// Format a single sequence into sam string
 func Format(s *seq.Seq, w io.Writer) (n int, err error) {
 	return w.Write([]byte(string(s.Seq) + "\n"))
 }

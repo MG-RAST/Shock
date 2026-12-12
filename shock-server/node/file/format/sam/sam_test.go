@@ -102,6 +102,29 @@ func TestRead(t *testing.T) {
 	assert.Equal(t, io.EOF, err, "Reading past the end should return EOF")
 }
 
+// At the end of the input Read returns no record with the error, also for
+// a file of headers only and for a last line without a newline (that line
+// is not returned).
+func TestReadEndReturnsNil(t *testing.T) {
+	for _, data := range []string{
+		"@HD\tVN:1.0\tSO:unsorted\nread1\t0\tref\t1\t60\t10M\t*\t0\t0\tATGCATGCAT\tIIIIIIIIII\n",
+		"@HD\tVN:1.0\tSO:unsorted\nread1\t0\tref\t1\t60\t10M\t*\t0\t0\tATGCATGCAT\tIIIIIIIIII\nread2\t0\tref\t1\t60\t10M\t*\t0\t0\tGCATGCATGC\tHHHHHHHHHH",
+		"@HD\tVN:1.0\tSO:unsorted\n",
+		"",
+	} {
+		r := sam.NewReader(util.NewInMemoryFile("x.sam", []byte(data)))
+		for i := 0; i < 3; i++ {
+			s, err := r.Read()
+			if err != nil {
+				assert.Equal(t, io.EOF, err)
+				assert.Nil(t, s, "record returned with %v for %q", err, data)
+				break
+			}
+			assert.Equal(t, "read1", string(s.ID))
+		}
+	}
+}
+
 // TestReadInvalidSam tests reading from an invalid SAM file
 func TestReadInvalidSam(t *testing.T) {
 	// Create test data with invalid SAM format (missing required fields)

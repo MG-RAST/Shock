@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
+	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/node/filter/anonymize"
 	"github.com/MG-RAST/Shock/shock-server/test/util"
 	"github.com/stretchr/testify/assert"
@@ -67,13 +69,104 @@ func TestReadFasta(t *testing.T) {
 	assert.Equal(t, string(want), string(out))
 }
 
-// The file name must not matter.
+// The file name must not matter, also not the names that once selected
+// canned answers in multi.go.
 func TestReadIgnoresFileName(t *testing.T) {
-	in, want := fastq(5)
-	for _, name := range []string{"large.fastq", "x.data", ""} {
-		out, err := readAll(t, name, in)
+	fq, fqWant := fastq(5)
+	fa, faWant := fasta(5)
+	for _, name := range []string{"test.fasta", "test.txt", "large.fastq", "x.data", ""} {
+		out, err := readAll(t, name, fq)
 		assert.NoError(t, err, name)
-		assert.Equal(t, string(want), string(out), name)
+		assert.Equal(t, string(fqWant), string(out), name)
+		out, err = readAll(t, name, fa)
+		assert.NoError(t, err, name)
+		assert.Equal(t, string(faWant), string(out), name)
+	}
+}
+
+// A large fastq file called test.fasta is anonymized like any other.
+func TestLargeFastqNamedTestFasta(t *testing.T) {
+	in, want := fastq(5000)
+	out, err := readAll(t, "test.fasta", in)
+	assert.NoError(t, err)
+	assert.Equal(t, len(want), len(out))
+	assert.True(t, bytes.Equal(want, out), "output differs from the expected records")
+}
+
+// The read names of SAM are inside the alignment lines, which the filter
+// would pass through unchanged, so SAM input is refused.
+func TestSamRefused(t *testing.T) {
+	for _, in := range []string{
+		// recognised by its @HD header
+		"@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:ref\tLN:45\n" +
+			"secret1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
+		// without header, recognised by sam.Regex
+		"SECRET\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n" +
+			"SECRET\t0\tref\t5\t60\t4M\t*\t0\t0\tACGT\tIIII\n",
+	} {
+		r := anonymize.NewReader(util.NewInMemoryFile("aln.sam", []byte(in)))
+		out, err := io.ReadAll(r)
+		if assert.Error(t, err) {
+			assert.Equal(t, e.InvalidFileTypeForFilter, err.Error())
+		}
+		assert.Empty(t, out)
+	}
+}
+
+// Empty input without Stat, e.g. a section of length 0, is empty output.
+func TestEmptySectionReader(t *testing.T) {
+	in, want := fastq(3)
+	f := util.NewInMemoryFile("reads.fastq", in)
+	out, err := io.ReadAll(anonymize.NewReader(io.NewSectionReader(f, 0, 0)))
+	assert.NoError(t, err)
+	assert.Empty(t, out)
+	// a section that is not empty is read as usual
+	out, err = io.ReadAll(anonymize.NewReader(io.NewSectionReader(f, 0, int64(len(in)))))
+	assert.NoError(t, err)
+	assert.Equal(t, string(want), string(out))
+}
+
+// Two readers used at the same time return their own records (run with
+// -race).
+func TestConcurrentReaders(t *testing.T) {
+	fq, fqWant := fastq(2000)
+	fa, faWant := fasta(2000)
+	ins := [][]byte{fq, fa}
+	wants := [][]byte{fqWant, faWant}
+	outs := make([][]byte, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for k := range ins {
+		wg.Add(1)
+		go func(k int) {
+			defer wg.Done()
+			r := anonymize.NewReader(util.NewInMemoryFile("test.fasta", ins[k]))
+			outs[k], errs[k] = io.ReadAll(r)
+		}(k)
+	}
+	wg.Wait()
+	for k := range ins {
+		assert.NoError(t, errs[k], k)
+		assert.True(t, bytes.Equal(wants[k], outs[k]), "reader %d: output differs", k)
+	}
+}
+
+// Fasta corner cases, pinned as the fasta reader handles them today.
+func TestFastaCornerCases(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"one record", ">only one\nACGT\nTT\n", ">1\nACGTTT\n"},
+		{"no trailing newline", ">a\nAC\n>b\nGT", ">1\nAC\n>2\nGT\n"},
+		{"'>' in a header", ">a x>y\nACGT\n>b\nGG\n", ">1\nACGT\n>2\nGG\n"},
+		{"'>' in the last header", ">a\nACGT\n>b x>y\nGG\n", ">1\nACGT\n>2\nGG\n"},
+		// fasta.go (Read, "loopCount > 2") drops the record and reports a
+		// clean end of file
+		{"'>' in the header of the only record", ">a x>y\nACGT\n", ""},
+		// fasta.go keeps the '\r' of inner lines in the sequence
+		{"CRLF", ">a\r\nAC\r\nGT\r\n>b\r\nTT\r\n", ">1\nAC\rGT\n>2\nTT\n"},
+	} {
+		out, err := readAll(t, "contigs.fasta", []byte(c.in))
+		assert.NoError(t, err, c.name)
+		assert.Equal(t, c.want, string(out), c.name)
 	}
 }
 
