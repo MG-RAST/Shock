@@ -152,6 +152,24 @@ func (node *Node) SetFileFromSubset(subsetIndices file.FormFile) (err error) {
 // resolved path, which FileReader opens the same way on every read.
 // File.Name is the base name of the requested path.
 func (node *Node) SetFileFromPath(path string, action string) (err error) {
+	finish, err := node.importFromPath(path, action)
+	if finish != nil {
+		finish(false)
+	}
+	return
+}
+
+// errMovedFileKept is wrapped into the error of a request whose move_file
+// import could not be moved back to its path after a later step failed: the
+// file was left in the node directory (see moveBackLocalImport).
+var errMovedFileKept = errors.New("the moved file could not be moved back to its path and was kept in the node directory")
+
+// importFromPath is SetFileFromPath. For move_file it returns finish, which
+// the caller must call once: finish(true) moves the data file back to its
+// original path (see moveBackLocalImport), finish(false) keeps it in the
+// node; both release the source directory. finish is nil for the other
+// actions and on error.
+func (node *Node) importFromPath(path string, action string) (finish func(moveBack bool) error, err error) {
 	if action != "copy_file" && action != "move_file" && action != "keep_file" {
 		err = errors.New("setting file from path requires action field equal to copy_file, move_file or keep_file")
 		return
@@ -161,7 +179,21 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 	if err != nil {
 		return
 	}
-	defer li.Close()
+	defer func() {
+		if err == nil && action == "move_file" {
+			// the source directory stays open for a move back
+			dataPath := node.ownDataPath()
+			finish = func(moveBack bool) error {
+				defer li.Close()
+				if !moveBack {
+					return nil
+				}
+				return moveBackLocalImport(li, dataPath)
+			}
+			return
+		}
+		li.Close()
+	}()
 
 	if action == "keep_file" {
 		if err = node.checkKeepFile(path, li.resolved); err != nil {
@@ -191,7 +223,7 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 	if action == "copy_file" {
 		tmpFile, err = os.CreateTemp(filepath.Join(conf.PATH_DATA, "temp"), "import-")
 		if err != nil {
-			return err
+			return
 		}
 		defer func() {
 			tmpFile.Close()
@@ -205,11 +237,11 @@ func (node *Node) SetFileFromPath(path string, action string) (err error) {
 	}
 
 	if _, err = io.Copy(dst, li.f); err != nil {
-		return err
+		return
 	}
 	if tmpFile != nil {
 		if err = tmpFile.Close(); err != nil {
-			return err
+			return
 		}
 	}
 
@@ -278,7 +310,9 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 	pReader, pWriter := io.Pipe()
 	defer pReader.Close()
 
-	cError := make(chan error)
+	// buffered: the send of the goroutine below never waits, also when this
+	// function returned early (decompressor setup failed) without reading it
+	cError := make(chan error, 1)
 	cKill := make(chan bool)
 
 	// goroutine to add file readers to pipe while reading pipe
@@ -419,6 +453,17 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 
 func (node *Node) Rmdir() (err error) {
 	return os.RemoveAll(node.Path())
+}
+
+// rmdirKeepData removes everything in the node directory except the node's
+// data file, which is kept with the directory.
+func (node *Node) rmdirKeepData() {
+	entries, _ := os.ReadDir(node.Path())
+	for _, entry := range entries {
+		if entry.Name() != node.Id+".data" {
+			os.RemoveAll(filepath.Join(node.Path(), entry.Name()))
+		}
+	}
 }
 
 func (node *Node) Mkdir() (err error) {

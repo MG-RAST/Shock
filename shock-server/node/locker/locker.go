@@ -180,12 +180,18 @@ func (l *NodeLocker) UnlockNode(id string) {
 	}
 }
 
+// copyOf returns a copy of the exported fields of n; l must be locked.
+func (n *NodeLock) copyOf() *NodeLock {
+	return &NodeLock{Id: n.Id, IsLocked: n.IsLocked, Updated: n.Updated}
+}
+
+// GetLocked returns copies, made under the mutex, of the locks that are held.
 func (l *NodeLocker) GetLocked() (nodes []*NodeLock) {
 	l.Lock()
 	defer l.Unlock()
 	for _, n := range l.nodes {
 		if n.IsLocked {
-			nodes = append(nodes, n)
+			nodes = append(nodes, n.copyOf())
 		}
 	}
 	return
@@ -243,20 +249,24 @@ func (f *FileLocker) GetAll() map[string]*LockInfo {
 	return all
 }
 
+// Get returns a copy, made under the mutex, of the file lock of id, or nil.
 func (f *FileLocker) Get(id string) *LockInfo {
 	f.Lock()
 	defer f.Unlock()
 	if info, ok := f.nodes[id]; ok {
-		return info
+		c := *info
+		return &c
 	}
 	return nil
 }
 
+// Add sets a new file lock for id and returns a copy of it.
 func (f *FileLocker) Add(id string) *LockInfo {
 	f.Lock()
 	defer f.Unlock()
 	f.nodes[id] = NewLockInfo()
-	return f.nodes[id]
+	c := *f.nodes[id]
+	return &c
 }
 
 func (f *FileLocker) Error(id string, err error) {
@@ -308,17 +318,21 @@ func (i *IndexLocker) GetAll() map[string]map[string]*LockInfo {
 	return all
 }
 
+// Get returns a copy, made under the mutex, of the lock of index name of
+// id, or nil.
 func (i *IndexLocker) Get(id string, name string) *LockInfo {
 	i.Lock()
 	defer i.Unlock()
 	if names, nok := i.nodes[id]; nok {
 		if info, iok := names[name]; iok {
-			return info
+			c := *info
+			return &c
 		}
 	}
 	return nil
 }
 
+// Add sets a new lock for index name of id and returns a copy of it.
 func (i *IndexLocker) Add(id string, name string) *LockInfo {
 	i.Lock()
 	defer i.Unlock()
@@ -326,7 +340,8 @@ func (i *IndexLocker) Add(id string, name string) *LockInfo {
 		i.nodes[id] = make(map[string]*LockInfo)
 	}
 	i.nodes[id][name] = NewLockInfo()
-	return i.nodes[id][name]
+	c := *i.nodes[id][name]
+	return &c
 }
 
 func (i *IndexLocker) Error(id string, name string, err error) {

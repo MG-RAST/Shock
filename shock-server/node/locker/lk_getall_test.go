@@ -83,3 +83,84 @@ func TestIndexLockerGetAllWhileLocksChange(t *testing.T) {
 		assert.Equal(t, l.Get("lk-node-kept", "record").Error, all["lk-node-kept"]["record"].Error)
 	}
 }
+
+// TestFileLockerGetAndAddWhileErrorSet encodes the results of Get and Add, as
+// a node response does with file.locked, while Error records errors on the
+// same lock. Run with -race: the results must not share state with the
+// locker.
+func TestFileLockerGetAndAddWhileErrorSet(t *testing.T) {
+	f := locker.NewFileLocker()
+	added := f.Add("lk-file-get")
+	got := f.Get("lk-file-get")
+	lkWhileChanging(func(i int) {
+		f.Error("lk-file-get", fmt.Errorf("assembly %d failed", i))
+	}, func() {
+		_, err := json.Marshal([]*locker.LockInfo{added, got, f.Get("lk-file-get")})
+		assert.NoError(t, err)
+	})
+
+	// a copy holds the state at the time of the call
+	assert.Empty(t, added.Error)
+	assert.Empty(t, got.Error)
+	assert.Equal(t, "assembly 499 failed", f.Get("lk-file-get").Error)
+	assert.Nil(t, f.Get("lk-file-missing"))
+}
+
+// TestIndexLockerGetAndAddWhileErrorSet encodes the results of Get and Add,
+// as a node response does with indexes.<name>.locked, while Error records
+// errors on the same lock. Run with -race: the results must not share state
+// with the locker.
+func TestIndexLockerGetAndAddWhileErrorSet(t *testing.T) {
+	l := locker.NewIndexLocker()
+	added := l.Add("lk-node-get", "record")
+	got := l.Get("lk-node-get", "record")
+	lkWhileChanging(func(i int) {
+		l.Error("lk-node-get", "record", fmt.Errorf("indexing %d failed", i))
+	}, func() {
+		_, err := json.Marshal([]*locker.LockInfo{added, got, l.Get("lk-node-get", "record")})
+		assert.NoError(t, err)
+	})
+
+	assert.Empty(t, added.Error)
+	assert.Empty(t, got.Error)
+	assert.Equal(t, "indexing 499 failed", l.Get("lk-node-get", "record").Error)
+	assert.Nil(t, l.Get("lk-node-get", "chunkrecord"))
+}
+
+// TestNodeLockerGetLockedWhileLocksChange encodes the result of GetLocked,
+// as GET /locked/node does, while node locks are taken and released. Run
+// with -race: the result must not share state with the locker.
+func TestNodeLockerGetLockedWhileLocksChange(t *testing.T) {
+	l := locker.NewNodeLocker()
+	mustLock := func(id string) {
+		if err := l.LockNode(id); err != nil {
+			t.Error(err)
+		}
+	}
+	mustLock("lk-node-held")
+	locked := l.GetLocked()
+	lkWhileChanging(func(i int) {
+		id := fmt.Sprintf("lk-node-%d", i%8)
+		mustLock(id)
+		l.UnlockNode(id)
+		if i%2 == 0 {
+			l.UnlockNode("lk-node-held")
+			mustLock("lk-node-held")
+		}
+	}, func() {
+		_, err := json.Marshal([][]*locker.NodeLock{locked, l.GetLocked()})
+		assert.NoError(t, err)
+	})
+
+	// copies keep the exported fields
+	if assert.Len(t, locked, 1) {
+		assert.Equal(t, "lk-node-held", locked[0].Id)
+		assert.True(t, locked[0].IsLocked)
+	}
+	locked = l.GetLocked()
+	if assert.Len(t, locked, 1) {
+		assert.Equal(t, "lk-node-held", locked[0].Id)
+	}
+	l.UnlockNode("lk-node-held")
+	assert.Empty(t, l.GetLocked())
+}

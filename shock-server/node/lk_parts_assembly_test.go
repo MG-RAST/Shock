@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -122,4 +123,60 @@ func TestSetFileFromPartsGzipAcrossParts(t *testing.T) {
 	n, err := s.Load(id)
 	mustOK(t, err)
 	assert.Equal(t, int64(len(want)), n.File.Size)
+}
+
+// lkPartsGoroutines counts the goroutines started by SetFileFromParts that
+// are still running.
+func lkPartsGoroutines() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	count := 0
+	for _, g := range bytes.Split(buf, []byte("\n\n")) {
+		if bytes.Contains(g, []byte("node.SetFileFromParts.func")) {
+			count++
+		}
+	}
+	return count
+}
+
+// TestSetFileFromPartsShortCompressedPart checks that assembling a gzip or
+// bzip2 parts node whose single part is empty or too short for the stream
+// header returns with the error recorded on the file lock and leaves no
+// goroutine running. Each case runs several times, since the goroutine may
+// finish before the setup error is seen.
+func TestSetFileFromPartsShortCompressedPart(t *testing.T) {
+	useLogger()
+	for _, compress := range []string{"gzip", "bzip2"} {
+		for _, part := range [][]byte{{}, {0x1f, 0x8b, 8}} {
+			t.Run(fmt.Sprintf("%s-%d-bytes", compress, len(part)), func(t *testing.T) {
+				id := uid(fmt.Sprintf("lk-parts-short-%s-%d", compress, len(part)))
+				t.Cleanup(func() { os.RemoveAll(getPath(id)) })
+				lkWriteParts(t, id, part)
+				locker.FileLockMgr.Add(id)
+				t.Cleanup(func() { locker.FileLockMgr.Remove(id) })
+
+				before := lkPartsGoroutines()
+				for i := 0; i < 20; i++ {
+					if !lkAssemble(id, compress, 1) {
+						t.Fatal("SetFileFromParts did not return")
+					}
+				}
+				deadline := time.Now().Add(2 * time.Second)
+				for lkPartsGoroutines() > before && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				assert.Equal(t, before, lkPartsGoroutines(), "no goroutine of SetFileFromParts left")
+				if info := locker.FileLockMgr.Get(id); assert.NotNil(t, info, "the file lock is kept") {
+					assert.NotEmpty(t, info.Error, "the error is recorded on the file lock")
+				}
+			})
+		}
+	}
 }

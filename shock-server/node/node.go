@@ -281,7 +281,12 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 	err = node.Update(params, files, false)
 	if err != nil {
 		err = fmt.Errorf("(node.Update) %w", err)
-		node.Rmdir()
+		if errors.Is(err, errMovedFileKept) {
+			// a move_file source that could not be moved back stays
+			node.rmdirKeepData()
+		} else {
+			node.Rmdir()
+		}
 	}
 
 	return

@@ -107,6 +107,8 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		err = errors.New("parts file and upload or upload_url parameters are incompatible")
 	} else if (node.Type == "parts") && (isRegularUpload || isUrlUpload) {
 		err = errors.New("parts node and upload or upload_url parameters are incompatible")
+	} else if (node.Type == "parts" || hasPartsFile) && isPathUpload {
+		err = errors.New("parts node or parts file and path parameter are incompatible")
 	} else if isPartialUpload && hasPartsFile {
 		err = errors.New("can not upload parts file when creating parts node")
 	}
@@ -482,11 +484,21 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 
 	// import the file of a path upload once all other parameters are valid
 	if isPathUpload {
-		// SetFileFromPath checks the path against local_paths and opens it
-		err = node.SetFileFromPath(params["path"], params["action"])
+		// importFromPath checks the path against local_paths and opens it
+		var finish func(moveBack bool) error
+		finish, err = node.importFromPath(params["path"], params["action"])
 		if err != nil {
 			err = fmt.Errorf("(node.SetFileFromPath) %s", err.Error())
 			return
+		}
+		if finish != nil {
+			// a moved file goes back to its path if a later step (the save)
+			// fails; runs before the node lock is released
+			defer func() {
+				if finish(err != nil) != nil {
+					err = fmt.Errorf("%s; %w", err.Error(), errMovedFileKept)
+				}
+			}()
 		}
 	}
 

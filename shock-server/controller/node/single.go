@@ -339,6 +339,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					// again under its lock so that a change saved meanwhile
 					// is kept, and saved only if the entry is still missing
 					ln, lerr := node.LockAndLoad(n.Id)
+					if db.IsNotFound(lerr) {
+						// deleted while the read waited for the lock
+						logger.Error("err@node_Read: (LockAndLoad) id=" + id + ": " + e.NodeNotFound)
+						responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
+						return
+					}
 					if lerr != nil {
 						err_msg := "err@node_Read: (LockAndLoad) id=" + n.Id + ": " + lerr.Error()
 						logger.Error(err_msg)
