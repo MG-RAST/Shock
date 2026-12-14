@@ -10,7 +10,6 @@ import (
 	"path"
 	"reflect"
 	"strconv"
-	"strings"
 	"time"
 
 	sc "github.com/MG-RAST/Shock/clients/shock-go"
@@ -296,6 +295,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				if _, ok := query["region"]; ok {
 					//retrieve alingments overlapped with specified region
 					region = query.Get("region")
+				}
+				if region != "" && !request.ValidSamtoolsRegion(region) {
+					err_msg := "invalid region: expected <reference name>[:<start>[-<end>]] or *"
+					logger.Error("err@node_Read: (index/bai) id=" + id + ": " + err_msg)
+					responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+					return
 				}
 				queries := r.URL.Query()
 				argv, err := request.ParseSamtoolsArgs(queries)
@@ -735,17 +740,18 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 // Uploaded entries may repeat and overlap, so each one costs memory until the response is written.
 const maxUploadedIndexEntries = 1000000
 
-// idxPartEntries counts the index entries named by part parameters ("7" or "3-9").
+// idxPartEntries counts the index entries named by part parameters ("7" or "3-9"),
+// parsed as the index reader parses them (index.PartBounds).
 // A malformed part counts as one; the index reader rejects it later.
 func idxPartEntries(parts []string) (total int64) {
 	for _, p := range parts {
 		n := int64(1)
-		if a, b, isRange := strings.Cut(p, "-"); isRange {
-			start, e1 := strconv.ParseInt(a, 10, 64)
-			end, e2 := strconv.ParseInt(b, 10, 64)
-			if e1 == nil && e2 == nil && start > 0 && end >= start {
-				n = end - start + 1
-			}
+		if start, end, isRange, err := index.PartBounds(p); isRange && err == nil && start > 0 && end >= start {
+			n = end - start + 1
+		}
+		// keep the sum from overflowing
+		if n > maxUploadedIndexEntries {
+			n = maxUploadedIndexEntries + 1
 		}
 		if total += n; total > maxUploadedIndexEntries {
 			return total

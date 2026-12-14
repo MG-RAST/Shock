@@ -3,16 +3,22 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
-	"github.com/MG-RAST/Shock/shock-server/db"
 	"io"
 	"os"
 	"strconv"
 )
 
 type partsFile []string
+
+// MaxPartsCount is the largest part count of a new parts node and the largest
+// part number that can be uploaded to a parts=unknown node. A node created
+// with a larger count before this limit keeps accepting part numbers up to its
+// own count.
+const MaxPartsCount = 1000000
 
 type PartsList struct {
 	Count       int         `bson:"count" json:"count"`
@@ -27,6 +33,9 @@ func (node *Node) initParts(partsCount string, compressionFormat string) (err er
 	count, cerr := strconv.Atoi(partsCount)
 	if partsCount != "unknown" && cerr != nil {
 		return cerr
+	}
+	if partsCount != "unknown" && (count < 1 || count > MaxPartsCount) {
+		return fmt.Errorf("parts value must be between 1 and %d", MaxPartsCount)
 	}
 	if err = os.MkdirAll(fmt.Sprintf("%s/parts", node.Path()), 0700); err != nil {
 		return err
@@ -82,7 +91,7 @@ func (node *Node) addVirtualParts(ids []string) (err error) {
 }
 
 func (node *Node) addPart(n int, file *file.FormFile) (err error) {
-	if n < 0 {
+	if n < 0 || (node.Parts.VarLen && n >= MaxPartsCount && n >= node.Parts.Count) {
 		return errors.New("part number out of range: " + strconv.Itoa(n+1))
 	}
 	if n >= node.Parts.Count && !node.Parts.VarLen {

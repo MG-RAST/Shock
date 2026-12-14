@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"regexp"
 )
 
 // MultiStreamer if for taking multiple files and creating one stream through an archive format: zip, tar, etc.
@@ -158,18 +159,42 @@ func (m *MultiStreamer) MultiStream() (err error) {
 	return
 }
 
-func (s *Streamer) StreamSamtools(filePath string, region string, args ...string) (err error) {
-	//involking samtools in command line:
-	//samtools view [-c] [-H] [-f INT] ... filname.bam [region]
+// samtoolsRegion matches a samtools region: a reference name made of the
+// characters the SAM format allows in RNAME, not starting with "-", "*" or
+// "=", optionally followed by ":start" or ":start-end" (digits, commas allowed).
+var samtoolsRegion = regexp.MustCompile(`^[0-9A-Za-z!#$%&+./:;?@^_|~][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*(:[0-9][0-9,]*(-[0-9][0-9,]*)?)?$`)
 
+// ValidSamtoolsRegion reports whether region is accepted as the region of a
+// samtools view call: exactly "*" (the unmapped reads) or a region matching
+// samtoolsRegion.
+func ValidSamtoolsRegion(region string) bool {
+	return region == "*" || samtoolsRegion.MatchString(region)
+}
+
+// samtoolsViewArgs returns the arguments of samtools for StreamSamtools: the
+// options, then "--" so that the file path and the region are never read as
+// options.
+func samtoolsViewArgs(filePath string, region string, args []string) []string {
 	argv := []string{}
 	argv = append(argv, "view")
 	argv = append(argv, args...)
-	argv = append(argv, filePath)
+	argv = append(argv, "--", filePath)
 
 	if region != "" {
 		argv = append(argv, region)
 	}
+	return argv
+}
+
+func (s *Streamer) StreamSamtools(filePath string, region string, args ...string) (err error) {
+	//involking samtools in command line:
+	//samtools view [-c] [-H] [-f INT] ... -- filname.bam [region]
+
+	if region != "" && !ValidSamtoolsRegion(region) {
+		err = fmt.Errorf("(request.StreamSamtools) invalid region: %q", region)
+		return
+	}
+	argv := samtoolsViewArgs(filePath, region, args)
 
 	index.LoadBamIndex(filePath)
 
@@ -207,8 +232,8 @@ func (s *Streamer) StreamSamtools(filePath string, region string, args ...string
 	return
 }
 
-//helper function to translate args in URL query to samtools args
-//manual: http://samtools.sourceforge.net/samtools.shtml
+// helper function to translate args in URL query to samtools args
+// manual: http://samtools.sourceforge.net/samtools.shtml
 func ParseSamtoolsArgs(query url.Values) (argv []string, err error) {
 	var (
 		filter_options = map[string]string{

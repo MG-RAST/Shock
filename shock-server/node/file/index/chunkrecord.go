@@ -48,6 +48,12 @@ func (i *chunkRecord) Create(file string) (count int64, format string, err error
 			return
 		}
 		defer f.Close()
+		// the temporary index file is removed if the index is not created
+		defer func() {
+			if err != nil {
+				os.Remove(tmpFilePath)
+			}
+		}()
 
 		format = "array"
 		eof := false
@@ -65,6 +71,11 @@ func (i *chunkRecord) Create(file string) (count int64, format string, err error
 					return
 				}
 				eof = true
+			}
+			// a chunk must advance the position, or the loop would not end
+			if !eof && n <= 0 {
+				err = fmt.Errorf("chunkrecord index: no chunk found after offset %d", curr)
+				return
 			}
 
 			// Calculating position in byte array

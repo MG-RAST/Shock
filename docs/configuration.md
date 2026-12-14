@@ -86,6 +86,8 @@ Changes from the parser used before Shock switched to go-ini:
 | expire_wait | int | 60 | Wait time for reaper in minutes |
 | GOMAXPROCS | string | "" | Number of CPU cores to use (empty uses Go default) |
 | max_revisions | int | 3 | Maximum number of node revisions to keep (values < 0 mean keep all) |
+| max_unpack_entries | int | 100000 | Most entries an archive unpacked into nodes (`POST /node` with `unpack_node`) may have. Every entry counts: files, directories, hidden files and links (the last two are skipped). An archive with more entries is refused with 400 and nothing is created. 0 means no limit; negative values stop the server at startup |
+| max_unpack_bytes | int | 1099511627776 (1 TiB) | Most bytes one archive unpack may write, counted on the uncompressed data actually written (not on the sizes in the archive headers). When the limit is passed the unpack stops, the files written so far are removed, no node is created and the request gets 400. 0 means no limit; negative values stop the server at startup |
 
 ### [Log]
 | Option | Type | Default | Description |

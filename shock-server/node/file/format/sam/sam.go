@@ -97,8 +97,12 @@ func (self *Reader) GetReadOffset() (n int, err error) {
 	return
 }
 
+// ErrSeekChunkUnsupported is returned by SeekChunk: SAM files have no
+// chunkrecord index.
+var ErrSeekChunkUnsupported = errors.New("chunkrecord index is not supported for SAM files")
+
 func (self *Reader) SeekChunk(offSet int64, lastIndex bool) (n int64, err error) {
-	return
+	return 0, ErrSeekChunkUnsupported
 }
 
 // Rewind the reader.
