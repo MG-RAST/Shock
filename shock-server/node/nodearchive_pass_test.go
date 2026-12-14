@@ -198,11 +198,11 @@ func TestNaArchiveUploadTimeout(t *testing.T) {
 
 	begin := time.Now()
 	_, err := RunNodeArchives(now)
-	assert.Error(t, err)
+	assert.NoError(t, err, "a timeout of one object does not end the pass")
 	assert.Less(t, time.Since(begin), 10*time.Second, "the script was killed")
 	r, _ := e.m.rec(id)
 	assert.Equal(t, 1, r.Tries)
-	assert.Contains(t, r.LastError, "not finished within 200ms")
+	assert.Contains(t, r.LastError, "not finished within the time limit (200ms)")
 	assert.NotContains(t, r.LastError, "data file")
 	assert.True(t, r.NextTry.Equal(now.Add(archiveBackoff)), "next try %s", r.NextTry)
 	assert.NotNil(t, r.DirtySince, "still marked")

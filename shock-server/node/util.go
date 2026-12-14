@@ -440,7 +440,7 @@ func s3UploadFile(label string, itemkey string, filepath string, kept *os.File, 
 
 		out, err := cmd.Output()
 		if timeout > 0 && ctx.Err() != nil {
-			err = fmt.Errorf("upload of %s not finished within %s", itemkey, timeout)
+			err = fmt.Errorf("upload of %s: %w (%s)", itemkey, errArchiveScriptTimeout, timeout)
 			logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
 			return nil, err
 		}
@@ -750,6 +750,10 @@ var errS3ETagMismatch = errors.New("ETag mismatch")
 // tell its content: no ETag, or one that is neither an md5 nor a multipart
 // ETag (e.g. SSE-KMS or SSE-C encryption).
 var errS3Unverifiable = errors.New("the store's ETag does not tell the content")
+
+// errArchiveScriptTimeout: a run of the upload script for a node archive did
+// not end within archiveScriptTimeout and was stopped.
+var errArchiveScriptTimeout = errors.New("not finished within the time limit")
 
 // s3ParseHead splits the output of boto-s3-upload.py ("<size> <etag>", or
 // only "<size>") into size and ETag.

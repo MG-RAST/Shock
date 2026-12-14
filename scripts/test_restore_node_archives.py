@@ -126,6 +126,16 @@ class RestoreTest(unittest.TestCase):
         finally:
             rna.MAX_ENTRIES = old
 
+    def test_too_many_bytes(self):
+        make_zip(self.zip, [("idx/a.idx", b"x" * 600, 0o100600), ("idx/b.idx", b"y" * 600, 0o100600)])
+        with self.assertRaises(ValueError):
+            rna.unpack(self.zip, self.data, ID, max_bytes=1000)
+        self.assertFalse(os.path.exists(os.path.join(rna.node_dir(self.data, ID), "idx")))
+        self.assertEqual(rna.unpack(self.zip, self.data, ID, max_bytes=1200)[0], 2)
+
+    def test_id_with_newline(self):
+        self.assertIsNone(rna.node_id_of(ID + "\n.node.zip"))
+
     def test_list_keys(self):
         class Paginator:
             def paginate(self, Bucket):

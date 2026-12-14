@@ -508,6 +508,34 @@ func buildNodeArchive(id string) (path string, sum string, size int64, err error
 	return f.Name(), fmt.Sprintf("%x", h.Sum(nil)), n.n, nil
 }
 
+// archiveWouldLose returns the files that node has by its record (archiveFiles)
+// but that are missing locally, could not be restored from its uploaded
+// archive with the sha256 sum, and may be in that archive: an archive built
+// now would lose them. Files that the archive is known not to hold are not
+// returned (there is nothing to lose).
+func archiveWouldLose(node *Node, sum string) (lost []string) {
+	expected := node.archiveFiles()
+	missing := missingFiles(expected)
+	if len(missing) == 0 {
+		return nil
+	}
+	restoreArchiveFiles(node.Id, expected, missing...)
+	missing = missingFiles(missing)
+	if len(missing) == 0 {
+		return nil
+	}
+	restoreMu.Lock()
+	known, seen := restoredArchives[node.Id]
+	restoreMu.Unlock()
+	for _, p := range missing {
+		if seen && known.sha256 == sum && !known.names[archiveEntryName(node.Id, p)] {
+			continue
+		}
+		lost = append(lost, p)
+	}
+	return lost
+}
+
 // processNodeArchive handles record r at now with the default location lc
 // (see above). stop reports a failure that may also hit the next records
 // (database error, upload failed): the pass ends there. done reports that
@@ -523,6 +551,18 @@ func processNodeArchive(r nodeArchive, lc *conf.LocationConfig, now time.Time) (
 			return false, true
 		}
 		return false, stop
+	}
+
+	// Files of the node that are missing locally are restored from the
+	// uploaded archive first (no node lock held); an archive built without
+	// them must not replace the one that still holds them.
+	bucket, url := s3Address(lc)
+	if r.UploadedAt != nil && r.Location == lc.ID && r.Bucket == bucket && r.URL == url {
+		if n, lerr := Load(id); lerr == nil {
+			if lost := archiveWouldLose(n, r.Sha256); len(lost) > 0 {
+				return fail(fmt.Errorf("%s missing locally and not restored from the uploaded archive, which is not replaced by one without them", strings.Join(lost, ", ")), false)
+			}
+		}
 	}
 
 	if err := lockArchiveNode(id); err != nil {
@@ -548,7 +588,6 @@ func processNodeArchive(r nodeArchive, lc *conf.LocationConfig, now time.Time) (
 	}
 	defer os.Remove(path)
 
-	bucket, url := s3Address(lc)
 	if r.UploadedAt != nil && r.Sha256 == sum && r.Location == lc.ID && r.Bucket == bucket && r.URL == url {
 		if _, err = arStore.archived(id, r.Saves, nil); err != nil {
 			naErrorf("(NodeArchive) cannot clear the mark of node %s: %s", id, err.Error())
@@ -559,7 +598,10 @@ func processNodeArchive(r nodeArchive, lc *conf.LocationConfig, now time.Time) (
 	}
 	etag, err := s3UploadArchive(archiveObjectName(id), path, lc)
 	if err != nil {
-		return fail(err, true)
+		// A failure of this object alone (not confirmed, not finished in
+		// time) does not end the pass for the other nodes; any other one
+		// does (the store may be unreachable).
+		return fail(err, !errors.Is(err, errS3Unverifiable) && !errors.Is(err, errArchiveScriptTimeout))
 	}
 	uploaded := time.Now()
 	return recordNodeArchive(id, r.Saves, &nodeArchive{Id: id, Location: lc.ID, Bucket: bucket, URL: url,
@@ -798,6 +840,13 @@ func InitNodeArchives() (stop func()) {
 			logger.Infof("(InitNodeArchives) default location %q is not configured with type S3, node archives are not uploaded", conf.DEFAULT_LOCATION)
 		}
 		return nil
+	}
+	// temporary files of a run that was stopped while it built or restored one
+	for _, pattern := range []string{"node-archive-*.zip", "node-restore-*.zip"} {
+		old, _ := filepath.Glob(filepath.Join(conf.PATH_DATA, "temp", pattern))
+		for _, f := range old {
+			os.Remove(f)
+		}
 	}
 	archiveWake = make(chan string, archiveWakeSize)
 	naInfof("(InitNodeArchives) uploading the node archives <id>.node.zip to %s in the background", conf.DEFAULT_LOCATION)

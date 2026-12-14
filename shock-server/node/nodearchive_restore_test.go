@@ -39,14 +39,18 @@ type na2R struct {
 func na2Env(t *testing.T) *na2R {
 	t.Helper()
 	r := &na2R{naT: naEnv(t)}
-	prevDownload := s3DownloadArchive
+	prevDownload, prevRetry := s3DownloadArchive, restoreRetryAfter
+	// no pause after a restore that left files missing, unless a test sets one
+	restoreRetryAfter = 0
 	restoreMu.Lock()
 	restoredArchives = map[string]restoredArchive{}
+	restoreNotBefore = map[string]time.Time{}
 	restoreMu.Unlock()
 	t.Cleanup(func() {
-		s3DownloadArchive = prevDownload
+		s3DownloadArchive, restoreRetryAfter = prevDownload, prevRetry
 		restoreMu.Lock()
 		restoredArchives = map[string]restoredArchive{}
+		restoreNotBefore = map[string]time.Time{}
 		restoreMu.Unlock()
 	})
 	s3DownloadArchive = func(name string, path string, lc *conf.LocationConfig) (string, error) {
@@ -330,7 +334,16 @@ func TestNaRestoreEntryNames(t *testing.T) {
 	}))
 	n.IndexFile("ok")
 
+	// a read restores only the files the node has
 	dir := id[0:2] + "/" + id[2:4] + "/" + id[4:6] + "/" + id + "/"
+	assert.Equal(t, []string{dir + "idx/esc", dir + "idx/ok.idx"}, na2Files(t, conf.PATH_DATA))
+
+	// unpacked without that selection, the names alone decide
+	body, _ := r.b.object(id + ".node.zip")
+	zipPath := filepath.Join(t.TempDir(), "a.zip")
+	mustOK(t, os.WriteFile(zipPath, body, 0600))
+	_, _, err := unpackNodeArchive(id, zipPath, nil)
+	mustOK(t, err)
 	want := []string{dir + id + ".subset.idx", dir + "idx/esc", dir + "idx/" + id + ".subset.idx", dir + "idx/ok.idx", dir + "idx/sub/n.idx"}
 	sort.Strings(want)
 	assert.Equal(t, want, na2Files(t, conf.PATH_DATA))
@@ -355,7 +368,7 @@ func TestNaRestoreLimits(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "many.zip")
 	mustOK(t, os.WriteFile(path, na2Zip(t, entries), 0600))
-	restored, _, err := unpackNodeArchive(id, path)
+	restored, _, err := unpackNodeArchive(id, path, nil)
 	assert.ErrorContains(t, err, "more than 10000, nothing unpacked")
 	assert.Zero(t, restored)
 	_, err = os.Lstat(filepath.Join(getIndexPath(id), "00000.idx"))
@@ -365,7 +378,7 @@ func TestNaRestoreLimits(t *testing.T) {
 	t.Cleanup(func() { conf.MAX_UNPACK_BYTES = prev })
 	conf.MAX_UNPACK_BYTES = 10
 	mustOK(t, os.WriteFile(path, na2Zip(t, map[string]string{"idx/a.idx": "123456", "idx/b.idx": "789012", "idx/c.idx": "3"}), 0600))
-	restored, _, err = unpackNodeArchive(id, path)
+	restored, _, err = unpackNodeArchive(id, path, nil)
 	assert.ErrorContains(t, err, "limit max_unpack_bytes")
 	assert.Equal(t, 1, restored)
 	assert.Equal(t, []string{"a.idx"}, na2Files(t, getIndexPath(id)), "b refused, c not reached, no temporary file left")
@@ -458,7 +471,7 @@ func TestNaRestoreNotAgainForFilesNotInArchive(t *testing.T) {
 	n.IndexFile("line")
 	assert.Equal(t, 1, r.downloadCount())
 	if assert.Len(t, r.logged(), 1) {
-		assert.Contains(t, r.logged()[0], "not in the archive")
+		assert.Contains(t, r.logged()[0], "not in it")
 	}
 	n.IndexFile("line")
 	assert.Equal(t, 1, r.downloadCount(), "the archive does not hold it")
@@ -536,4 +549,140 @@ func TestNaRestoreEntryPoints(t *testing.T) {
 	_, err = os.Stat(filepath.Join(s.IndexPath(), "record.idx"))
 	assert.NoError(t, err)
 	assert.Equal(t, 5, r.downloadCount())
+}
+
+// With node archives off nothing is restored and nothing is looked up.
+func TestNaRestoreOffWithNodeArchivesOff(t *testing.T) {
+	r := na2Env(t)
+	id := uid("na2-off")
+	n := na2Indexed(t, id)
+	na2Upload(t)
+	mustOK(t, os.RemoveAll(n.IndexPath()))
+	conf.AUTO_UPLOAD_NODE_DIR = false
+	_, _, err := index.New().Part("1", n.IndexFile("record"), 2)
+	assert.EqualError(t, err, e.IndexNoFile)
+	assert.Zero(t, r.downloadCount())
+	conf.AUTO_UPLOAD_NODE_DIR = true
+	_, _, err = index.New().Part("1", n.IndexFile("record"), 2)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, r.downloadCount())
+}
+
+// After a restore that did not bring the file back (here: the download
+// fails), none is tried for the node for restoreRetryAfter; then again.
+func TestNaRestorePausesAfterFailure(t *testing.T) {
+	r := na2Env(t)
+	restoreRetryAfter = time.Hour
+	id := uid("na2-pause")
+	n := na2Indexed(t, id)
+	na2Upload(t)
+	mustOK(t, os.RemoveAll(n.IndexPath()))
+	body, _ := r.b.object(id + ".node.zip")
+	r.b.mu.Lock()
+	delete(r.b.objects, id+".node.zip")
+	r.b.mu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		_, _, err := index.New().Part("1", n.IndexFile("record"), 2)
+		assert.EqualError(t, err, e.IndexNoFile)
+	}
+	assert.Equal(t, 1, r.downloadCount(), "one attempt, then a pause")
+
+	r.b.mu.Lock()
+	r.b.objects[id+".node.zip"] = body
+	r.b.mu.Unlock()
+	_, _, err := index.New().Part("1", n.IndexFile("record"), 2)
+	assert.EqualError(t, err, e.IndexNoFile, "still paused")
+	restoreMu.Lock()
+	restoreNotBefore[id] = time.Now().Add(-time.Second)
+	restoreMu.Unlock()
+	_, _, err = index.New().Part("1", n.IndexFile("record"), 2)
+	assert.NoError(t, err, "after the pause")
+	assert.Equal(t, 2, r.downloadCount())
+	restoreMu.Lock()
+	_, paused := restoreNotBefore[id]
+	restoreMu.Unlock()
+	assert.False(t, paused, "a restore that brought the file back ends the pause")
+}
+
+// An index deleted since the upload does not come back with a restore of
+// another file of the node.
+func TestNaRestoreOnlyFilesTheNodeHas(t *testing.T) {
+	r := na2Env(t)
+	id := uid("na2-deleted-index")
+	n := na2Indexed(t, id)
+	naWrite(t, id, "idx/other.idx", string(na2Entries([2]int64{0, 13})))
+	n.Indexes["other"] = &IdxInfo{Type: "other", TotalUnits: 1, Format: "array"}
+	mustOK(t, n.Save())
+	na2Upload(t)
+	// the index other is deleted (file and entry); record.idx is lost
+	delete(n.Indexes, "other")
+	mustOK(t, n.Save())
+	mustOK(t, os.RemoveAll(n.IndexPath()))
+
+	_, _, err := index.New().Part("1", n.IndexFile("record"), 2)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, r.downloadCount())
+	_, err = os.Lstat(filepath.Join(n.IndexPath(), "other.idx"))
+	assert.True(t, errors.Is(err, fs.ErrNotExist), "the deleted index is not restored")
+}
+
+// The pass does not replace an uploaded archive by one built without files
+// that the node has, are missing locally and could not be restored: the
+// node stays marked. Once they are restored, the pass goes on.
+func TestNaPassKeepsArchiveWithFilesMissingLocally(t *testing.T) {
+	r := na2Env(t)
+	restoreRetryAfter = time.Hour
+	id := uid("na2-keep-archive")
+	n := na2Indexed(t, id)
+	na2Upload(t)
+	before, _ := r.b.object(id + ".node.zip")
+	uploads := len(r.b.uploads)
+	mustOK(t, os.RemoveAll(n.IndexPath()))
+	failing := s3DownloadArchive
+	s3DownloadArchive = func(string, string, *conf.LocationConfig) (string, error) {
+		return "", errors.New("exit status 1: the store does not answer")
+	}
+
+	n.Attributes = map[string]interface{}{"changed": true}
+	mustOK(t, n.Save())
+	done, err := RunNodeArchives(time.Now().Add(2 * time.Minute))
+	assert.NoError(t, err)
+	assert.Zero(t, done)
+	assert.Equal(t, uploads, len(r.b.uploads), "nothing uploaded")
+	now, _ := r.b.object(id + ".node.zip")
+	assert.Equal(t, before, now, "the archive with the index is still the object")
+	rec, _ := r.m.rec(id)
+	assert.NotNil(t, rec.DirtySince, "still marked")
+	assert.Contains(t, rec.LastError, "record.idx")
+	assert.Contains(t, rec.LastError, "not replaced")
+
+	// the store answers again: the pass restores the file and uploads
+	s3DownloadArchive = failing
+	restoreMu.Lock()
+	delete(restoreNotBefore, id)
+	restoreMu.Unlock()
+	done, err = RunNodeArchives(time.Now().Add(48 * time.Hour))
+	assert.NoError(t, err)
+	assert.Equal(t, 1, done)
+	_, err = os.Stat(filepath.Join(n.IndexPath(), "record.idx"))
+	assert.NoError(t, err, "restored by the pass")
+	na2Names(t, r, id, "idx/record.idx")
+}
+
+// na2Names checks that the uploaded archive of id has an entry name.
+func na2Names(t *testing.T, r *na2R, id string, name string) {
+	t.Helper()
+	body, ok := r.b.object(id + ".node.zip")
+	if !assert.True(t, ok) {
+		return
+	}
+	zr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+	mustOK(t, err)
+	for _, f := range zr.File {
+		if f.Name == name {
+			return
+		}
+	}
+	t.Errorf("the archive of %s has no entry %s", id, name)
 }

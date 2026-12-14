@@ -32,6 +32,8 @@ import zipfile
 
 SUFFIX = ".node.zip"
 MAX_ENTRIES = 10000
+# default of --max-bytes: the most bytes unpacked from one archive
+MAX_BYTES = 64 * 1024 ** 3
 # the node ids shock-server reloads (shock-server/reload.go, dirExp)
 ID_RE = re.compile(r"^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$", re.I)
 
@@ -41,7 +43,7 @@ def node_id_of(key):
     if not key.endswith(SUFFIX):
         return None
     node_id = key[: -len(SUFFIX)]
-    return node_id if ID_RE.match(node_id) else None
+    return node_id if ID_RE.fullmatch(node_id) else None
 
 
 def node_dir(data_dir, node_id):
@@ -82,7 +84,7 @@ def _make_dirs(base, parts):
     return True
 
 
-def unpack(zip_path, data_dir, node_id, overwrite=False):
+def unpack(zip_path, data_dir, node_id, overwrite=False, max_bytes=MAX_BYTES):
     """Unpack the node archive at zip_path into the directory of node_id.
     Returns (written, kept, skipped): files written, existing files kept, and
     the names of entries that are not unpacked."""
@@ -91,6 +93,10 @@ def unpack(zip_path, data_dir, node_id, overwrite=False):
         infos = zf.infolist()
         if len(infos) > MAX_ENTRIES:
             raise ValueError("%d entries, more than %d" % (len(infos), MAX_ENTRIES))
+        # zipfile never reads more of an entry than its recorded size
+        total = sum(i.file_size for i in infos)
+        if max_bytes and total > max_bytes:
+            raise ValueError("%d bytes unpacked, more than %d (--max-bytes)" % (total, max_bytes))
         base = node_dir(data_dir, node_id)
         rel = os.path.relpath(base, data_dir).split(os.sep)
         if not os.path.isdir(data_dir) or not _make_dirs(data_dir, rel):
@@ -154,10 +160,11 @@ def main(argv=None):
     p.add_argument("-s", "--s3endpoint", default="https://s3.it.anl.gov:18082", help="endpoint URL of the location")
     p.add_argument("--id", default=None, help="restore only this node")
     p.add_argument("--dry-run", action="store_true", help="list the node archives, download nothing")
+    p.add_argument("--max-bytes", type=int, default=MAX_BYTES, help="the most bytes unpacked from one archive, 0 for no limit (default: 64 GiB)")
     p.add_argument("--overwrite", action="store_true", help="replace files that exist in the data directory")
     args = p.parse_args(argv)
 
-    if args.id and not ID_RE.match(args.id):
+    if args.id and not ID_RE.fullmatch(args.id):
         print("not a node id: %s" % args.id, file=sys.stderr)
         return 2
     if not args.dry_run and not os.path.isdir(args.data_dir):
@@ -178,7 +185,7 @@ def main(argv=None):
         try:
             with os.fdopen(fd, "wb") as f:
                 s3.download_fileobj(args.bucket, key, f)
-            w, k, skipped = unpack(tmp, args.data_dir, node_id, args.overwrite)
+            w, k, skipped = unpack(tmp, args.data_dir, node_id, args.overwrite, args.max_bytes)
             nodes += 1
             files += w
             kept += k

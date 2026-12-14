@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/logger"
@@ -41,14 +42,23 @@ const archiveRestoreMaxEntries = 10000
 // empty when that is reached.
 const restoredMax = 10000
 
+// restoreDownloadTimeout bounds the download of a node archive for a
+// restore: the request that needs the file waits for it.
+var restoreDownloadTimeout = 2 * time.Minute
+
+// restoreRetryAfter is how long no restore is tried again for a node after
+// one that did not bring back all the files asked for (no archive, failed
+// download, not the recorded archive, file not in it).
+var restoreRetryAfter = 5 * time.Minute
+
 // s3DownloadArchive downloads a node archive into path (s3DownloadObject,
-// bounded by archiveScriptTimeout); replaced in tests.
+// bounded by restoreDownloadTimeout); replaced in tests.
 var s3DownloadArchive = func(name string, path string, lc *conf.LocationConfig) (string, error) {
-	return s3DownloadObject(name, path, lc, archiveScriptTimeout)
+	return s3DownloadObject(name, path, lc, restoreDownloadTimeout)
 }
 
 var (
-	// restoreMu guards restoring and restoredArchives.
+	// restoreMu guards restoring, restoredArchives and restoreNotBefore.
 	restoreMu sync.Mutex
 	// restoring holds, per node id, a channel closed when the running
 	// restore of the node ends.
@@ -57,6 +67,9 @@ var (
 	// downloaded last for the node: its sha256 and the names of its entries.
 	// An archive is not downloaded again for files it does not hold.
 	restoredArchives = map[string]restoredArchive{}
+	// restoreNotBefore holds, per node id, the time before which no restore
+	// is tried again (restoreRetryAfter).
+	restoreNotBefore = map[string]time.Time{}
 )
 
 type restoredArchive struct {
@@ -93,27 +106,49 @@ func archiveEntryName(id string, p string) string {
 }
 
 // restoreArchiveFiles restores the files of paths (in the node directory of
-// node id) that are missing from the node archive of id, if there is one
-// (see above). One restore per node runs at a time: a caller that finds one
-// running waits for it to end and then returns without downloading again,
-// whether its files are back or not. A failure is logged; the caller then
-// opens its file as before.
-func restoreArchiveFiles(id string, paths ...string) {
-	if len(missingFiles(paths)) == 0 {
+// node id) that are missing from the node archive of id, if node archives
+// are on and there is one (see above). Only files of allowed are unpacked:
+// the files the node has now, so that a file deleted since the upload (a
+// deleted index) does not come back. One restore per node runs at a time: a
+// caller that finds one running waits for it to end and then looks again.
+// After a restore that did not bring back all of paths, none is tried for
+// the node for restoreRetryAfter. A failure is logged; the caller then opens
+// its file as before.
+func restoreArchiveFiles(id string, allowed []string, paths ...string) {
+	if len(missingFiles(paths)) == 0 || !archiveEnabled() {
 		return
 	}
-	restoreMu.Lock()
-	if ch, busy := restoring[id]; busy {
+	var ch chan struct{}
+	for {
+		restoreMu.Lock()
+		if until, wait := restoreNotBefore[id]; wait && time.Now().Before(until) {
+			restoreMu.Unlock()
+			return
+		}
+		running, busy := restoring[id]
+		if !busy {
+			ch = make(chan struct{})
+			restoring[id] = ch
+			restoreMu.Unlock()
+			break
+		}
 		restoreMu.Unlock()
-		<-ch
-		return
+		<-running
+		if len(missingFiles(paths)) == 0 {
+			return
+		}
 	}
-	ch := make(chan struct{})
-	restoring[id] = ch
-	restoreMu.Unlock()
 	defer func() {
 		restoreMu.Lock()
 		delete(restoring, id)
+		if len(missingFiles(paths)) > 0 {
+			if len(restoreNotBefore) >= restoredMax {
+				restoreNotBefore = map[string]time.Time{}
+			}
+			restoreNotBefore[id] = time.Now().Add(restoreRetryAfter)
+		} else {
+			delete(restoreNotBefore, id)
+		}
 		restoreMu.Unlock()
 		close(ch)
 	}()
@@ -122,7 +157,14 @@ func restoreArchiveFiles(id string, paths ...string) {
 	if len(missing) == 0 {
 		return
 	}
-	restored, unpacked, err := restoreNodeArchive(id, missing)
+	want := map[string]bool{}
+	for _, p := range allowed {
+		want[p] = true
+	}
+	for _, p := range paths {
+		want[p] = true
+	}
+	restored, unpacked, err := restoreNodeArchive(id, missing, want)
 	if err != nil {
 		naErrorf("(NodeArchive) node %s: %s missing locally, not restored from the archive %s: %s", id, strings.Join(missing, ", "), archiveObjectName(id), err.Error())
 		return
@@ -131,7 +173,7 @@ func restoreArchiveFiles(id string, paths ...string) {
 		naInfof("(NodeArchive) node %s: restored %d file(s) from the archive %s", id, restored, archiveObjectName(id))
 	}
 	if still := missingFiles(missing); unpacked && len(still) > 0 {
-		naErrorf("(NodeArchive) node %s: %s missing locally and not in the archive %s", id, strings.Join(still, ", "), archiveObjectName(id))
+		naErrorf("(NodeArchive) node %s: %s missing locally and not restored from the archive %s (not in it, or its place in the node directory cannot be used)", id, strings.Join(still, ", "), archiveObjectName(id))
 	}
 }
 
@@ -144,7 +186,7 @@ func restoreArchiveFiles(id string, paths ...string) {
 // PATH_DATA/temp, removed in any case; an archive whose size or sha256 is not
 // the one of the record is an error and nothing is unpacked. unpacked
 // reports that the archive was downloaded and read.
-func restoreNodeArchive(id string, missing []string) (restored int, unpacked bool, err error) {
+func restoreNodeArchive(id string, missing []string, want map[string]bool) (restored int, unpacked bool, err error) {
 	r, err := arStore.get(id)
 	if err != nil {
 		return 0, false, fmt.Errorf("cannot read the record: %w", err)
@@ -195,7 +237,7 @@ func restoreNodeArchive(id string, missing []string) (restored int, unpacked boo
 	if err = checkArchiveFile(path, r.Size, r.Sha256); err != nil {
 		return 0, false, err
 	}
-	restored, names, err := unpackNodeArchive(id, path)
+	restored, names, err := unpackNodeArchive(id, path, want)
 	if names != nil {
 		restoreMu.Lock()
 		if len(restoredArchives) >= restoredMax {
@@ -298,8 +340,9 @@ func restoreTarget(id string, name string) (target string, ok bool, err error) {
 // unpacked); the bytes written are limited to [Runtime] max_unpack_bytes
 // (none if 0): the entry that passes it is removed and the unpacking stops
 // with an error. restored counts the files written; names lists the names
-// of all entries (nil if the archive could not be read).
-func unpackNodeArchive(id string, path string) (restored int, names map[string]bool, err error) {
+// of all entries (nil if the archive could not be read). With want not nil,
+// only the entries whose target is in want are unpacked.
+func unpackNodeArchive(id string, path string, want map[string]bool) (restored int, names map[string]bool, err error) {
 	zr, err := zip.OpenReader(path)
 	if errors.Is(err, zip.ErrInsecurePath) && zr != nil {
 		// (GODEBUG zipinsecurepath=0) such names are skipped below
@@ -325,7 +368,7 @@ func unpackNodeArchive(id string, path string) (restored int, names map[string]b
 		if terr != nil {
 			return restored, names, fmt.Errorf("%s: %w", f.Name, terr)
 		}
-		if !ok {
+		if !ok || (want != nil && !want[target]) {
 			continue
 		}
 		budget := int64(-1)
@@ -408,6 +451,23 @@ func (node *Node) indexFilePaths() (paths []string) {
 	return paths
 }
 
+// archiveFiles returns the paths of the files that the node archive of the
+// node holds for it as the node is now: the files of its indexes
+// (hasIndexFile), the bai index next to its own data file, and the subset
+// index of a subset node.
+func (node *Node) archiveFiles() (paths []string) {
+	paths = node.indexFilePaths()
+	if _, ok := node.Indexes["bai"]; ok {
+		if owner, external := dataOwner(node); !external && owner == node.Id {
+			paths = append(paths, getIndexPath(node.Id)+"/"+node.Id+".data.bai")
+		}
+	}
+	if node.Type == "subset" {
+		paths = append(paths, subsetIndexPath(node.Id))
+	}
+	return paths
+}
+
 // IndexFile returns the path of the file of index name of the node,
 // <idx>/<name>.idx. If the file is missing and the node has the index
 // (hasIndexFile), it is restored from the node archive first
@@ -415,7 +475,7 @@ func (node *Node) indexFilePaths() (paths []string) {
 func (node *Node) IndexFile(name string) string {
 	p := node.IndexPath() + "/" + name + ".idx"
 	if node.hasIndexFile(name) {
-		restoreArchiveFiles(node.Id, p)
+		restoreArchiveFiles(node.Id, node.archiveFiles(), p)
 	}
 	return p
 }
@@ -425,7 +485,7 @@ func (node *Node) IndexFile(name string) string {
 func (node *Node) SubsetIndexFile() string {
 	p := subsetIndexPath(node.Id)
 	if node.Type == "subset" {
-		restoreArchiveFiles(node.Id, p)
+		restoreArchiveFiles(node.Id, node.archiveFiles(), p)
 	}
 	return p
 }
@@ -433,7 +493,7 @@ func (node *Node) SubsetIndexFile() string {
 // EnsureIndexFiles restores the missing files of the node's indexes
 // (hasIndexFile) from the node archive, in one restore.
 func (node *Node) EnsureIndexFiles() {
-	restoreArchiveFiles(node.Id, node.indexFilePaths()...)
+	restoreArchiveFiles(node.Id, node.archiveFiles(), node.indexFilePaths()...)
 }
 
 // EnsureBamIndex restores a missing bai index of the node from the node
@@ -448,7 +508,12 @@ func (node *Node) EnsureBamIndex() {
 	if external {
 		return
 	}
-	restoreArchiveFiles(owner, getIndexPath(owner)+"/"+owner+".data.bai")
+	p := getIndexPath(owner) + "/" + owner + ".data.bai"
+	var allowed []string
+	if owner == node.Id {
+		allowed = node.archiveFiles()
+	}
+	restoreArchiveFiles(owner, allowed, p)
 }
 
 // restoreSourceFiles restores, without holding any node lock, the missing
@@ -473,5 +538,5 @@ func restoreSourceFiles(id string, isCopy bool, copyIndexes bool, parentIndex st
 	if parentIndex != "" && src.hasIndexFile(parentIndex) {
 		paths = append(paths, src.IndexPath()+"/"+parentIndex+".idx")
 	}
-	restoreArchiveFiles(src.Id, paths...)
+	restoreArchiveFiles(src.Id, src.archiveFiles(), paths...)
 }
