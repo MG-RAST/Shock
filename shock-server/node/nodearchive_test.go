@@ -973,11 +973,26 @@ func TestNaDeleteArchiveNotQueued(t *testing.T) {
 	r, e, _ := naRdelEnv(t)
 	notUploaded := uid("na-del-none")
 	naNode(t, notUploaded, false)
+	// no upload recorded, node archives off: nothing can be there
+	conf.AUTO_UPLOAD_NODE_DIR = false
 	_, err := deleteNode(t, notUploaded)
 	assert.NoError(t, err)
 	assert.Zero(t, r.m.count())
 	_, ok := e.m.rec(notUploaded)
 	assert.False(t, ok)
+	conf.AUTO_UPLOAD_NODE_DIR = true
+
+	// no upload recorded, node archives on: the object may exist all the same
+	// (the record is new after a reload), so it is queued at the default location
+	noRecord := uid("na-del-norec")
+	naNode(t, noRecord, false)
+	_, err = deleteNode(t, noRecord)
+	assert.NoError(t, err)
+	if rec, queued := r.m.get(noRecord, "s3"); assert.True(t, queued, "queued without an upload record") {
+		assert.Contains(t, fmt.Sprint(rec), archiveObjectName(noRecord))
+		mustOK(t, r.m.remove(noRecord, "s3"))
+	}
+	assert.Zero(t, r.m.count())
 
 	off, kept := uid("na-del-off"), uid("na-del-kept")
 	naNode(t, off, false)
@@ -1021,7 +1036,8 @@ func TestNaRemoteDeleteKeepsReferencedDataOnly(t *testing.T) {
 }
 
 // A node deleted while its archive is uploaded: the pass finds the record
-// gone and queues the uploaded object for deletion itself.
+// gone and queues the uploaded object for deletion itself, also when the
+// record that the delete queued was handled before the upload ended.
 func TestNaDeleteDuringUploadQueuesArchive(t *testing.T) {
 	r, e, _ := naRdelEnv(t)
 	id := uid("na-del-during")
@@ -1031,7 +1047,11 @@ func TestNaDeleteDuringUploadQueuesArchive(t *testing.T) {
 		deleted, err := deleteNode(t, id)
 		mustOK(t, err)
 		assert.True(t, deleted)
-		assert.Zero(t, r.m.count(), "nothing uploaded yet when the node is deleted")
+		// the delete queues the object although no upload is recorded; the
+		// delete worker may handle that record before the upload ends
+		_, queued := r.m.get(id, "s3")
+		assert.True(t, queued, "queued by the delete")
+		mustOK(t, r.m.remove(id, "s3"))
 	}
 	done, err := RunNodeArchives(time.Now().Add(2 * time.Minute))
 	assert.NoError(t, err)

@@ -67,6 +67,14 @@ func reloadDB() (err error) {
 	if err = node.Initialize(); err != nil {
 		return fmt.Errorf("creating node indexes (check [Mongodb] attribute_indexes): %w", err)
 	}
+	// the workers were started before the drop and read their collections
+	// through these indexes (hinted queries)
+	if err = node.EnsureRemoteDeleteIndexes(); err != nil {
+		return fmt.Errorf("creating the RemoteDeletes indexes: %w", err)
+	}
+	if err = node.EnsureNodeArchiveIndexes(); err != nil {
+		return fmt.Errorf("creating the NodeArchives indexes: %w", err)
+	}
 	if err = user.Initialize(); err != nil {
 		return err
 	}

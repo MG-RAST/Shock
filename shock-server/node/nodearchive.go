@@ -864,9 +864,13 @@ func MarkAllNodeArchives(now time.Time) (marked int, err error) {
 }
 
 // queueArchiveDeletes queues the delete of the node archive object of node
-// (queueArchiveDelete) if its record shows an uploaded archive. Delete calls
-// it with delete_remote on, holding the node lock, before the node record is
-// removed. Nothing here fails the delete.
+// (queueArchiveDelete): where its record shows an uploaded archive, or,
+// without such a record, at the default location while node archives are on.
+// The record may be missing although the object exists (a database reloaded
+// from the sidecars, an upload whose record could not be written); deleting
+// an object that does not exist is not an error. Delete calls it with
+// delete_remote on, holding the node lock, before the node record is removed.
+// Nothing here fails the delete.
 func (node *Node) queueArchiveDeletes() {
 	r, err := arStore.get(node.Id)
 	if err != nil {
@@ -874,7 +878,12 @@ func (node *Node) queueArchiveDeletes() {
 		return
 	}
 	if r == nil || r.UploadedAt == nil {
-		return
+		lc, on := archiveLocation()
+		if !on {
+			return
+		}
+		bucket, url := s3Address(lc)
+		r = &nodeArchive{Id: node.Id, Location: lc.ID, Bucket: bucket, URL: url}
 	}
 	queueArchiveDelete(node.Id, r)
 }
