@@ -236,6 +236,8 @@ paths:
         # create (empty) parts nodes for N parts (part uploads may be done in parallel and out of order)
         # note: file_name is an optional parameter for files uploaded in parts. The file name will default to the node id if it is not set.
         # use PUT to upload part
+        # note: N must be between 1 and 1000000 (400 otherwise); with parts=unknown the largest part number is 1000000.
+        # All parts are listed in the node document, which MongoDB limits to 16 MB, and node revisions (max_revisions) can hold copies of that list: in practice a parts node holds about 60000 uploaded parts with short part file names (about 120 GiB in 2 MiB parts).
         curl -X POST -F "parts=N" -F "file_name=<file_name>" http://<host>[:<port>]/node
           
         # create (empty) parts nodes for unknown numer of parts (part uploads may be done in parallel and out of order)
@@ -389,6 +391,7 @@ paths:
         
         
          #upload parts into a part node (part node has to be created with a POST call)
+         #part numbers run from 1 to N (the parts count of the node); on a parts=unknown node from 1 to 1000000
         curl -X PUT -F "1=@<file_part_1>" http://<host>[:<port>]/node/<node_id>
         curl -X PUT -F "2=@<file_part_2>" http://<host>[:<port>]/node/<node_id>
         

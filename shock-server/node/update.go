@@ -175,6 +175,10 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 					err = errors.New("parts value cannot be less than 1")
 					return
 				}
+				if n > MaxPartsCount {
+					err = fmt.Errorf("parts value cannot be greater than %d", MaxPartsCount)
+					return
+				}
 				if err = node.initParts(params["parts"], compressionFormat); err != nil {
 					err = fmt.Errorf("(node.initParts() %s", err.Error())
 					return
@@ -461,6 +465,11 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 			// check all part numbers before adding any
 			for key := range files {
 				keyn, errf := strconv.Atoi(key)
+				// a fixed count is checked below (it was limited when the node was created)
+				if errf == nil && node.Parts.VarLen && keyn > MaxPartsCount && keyn > node.Parts.Count {
+					err = fmt.Errorf("part number out of range: %s (the largest part number is %d)", key, MaxPartsCount)
+					return
+				}
 				if errf == nil && (keyn < 1 || (keyn > node.Parts.Count && !node.Parts.VarLen)) {
 					err = fmt.Errorf("part number out of range: %s", key)
 					return
