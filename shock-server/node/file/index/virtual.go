@@ -3,8 +3,6 @@ package index
 import (
 	"errors"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
-	"strconv"
-	"strings"
 )
 
 type partFunc func(string, *vIndex) (int64, int64, error)
@@ -48,11 +46,9 @@ func (v *vIndex) Part(p string, q string, r int64) (pos int64, length int64, err
 }
 
 func SizePart(part string, v *vIndex) (pos int64, length int64, err error) {
-	if strings.Contains(part, "-") {
-		startend := strings.Split(part, "-")
-		start, startEr := strconv.ParseInt(startend[0], 10, 64)
-		end, endEr := strconv.ParseInt(startend[1], 10, 64)
-		if startEr != nil || endEr != nil || start <= 0 || (start-1)*v.ChunkSize > v.size || end <= 0 || (end-1)*v.ChunkSize > v.size || start > end {
+	start, end, isRange, perr := PartBounds(part)
+	if isRange {
+		if perr != nil || start <= 0 || (start-1)*v.ChunkSize > v.size || end <= 0 || (end-1)*v.ChunkSize > v.size || start > end {
 			err = errors.New(e.InvalidIndexRange)
 			return
 		}
@@ -64,8 +60,8 @@ func SizePart(part string, v *vIndex) (pos int64, length int64, err error) {
 			length = fullReads + v.ChunkSize
 		}
 	} else {
-		p, er := strconv.ParseInt(part, 10, 64)
-		if er != nil || p <= 0 || (p-1)*v.ChunkSize > v.size {
+		p := start
+		if perr != nil || p <= 0 || (p-1)*v.ChunkSize > v.size {
 			err = errors.New(e.IndexOutBounds)
 			return
 		}

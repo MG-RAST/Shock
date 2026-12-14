@@ -12,10 +12,11 @@ import (
 )
 
 // indexerFunc Constructor function of Indexer objects
-//   example call: (f, n.Type, n.Subset.Index.Format, n.IndexPath()+"/"+n.Subset.Parent.IndexName+".idx")
-//   nType: node type
-//   snFormat: "sn=subset node" index format, e.g. matrix, array
-//   snIndexPath: subset node index file location
+//
+//	example call: (f, n.Type, n.Subset.Index.Format, n.IndexPath()+"/"+n.Subset.Parent.IndexName+".idx")
+//	nType: node type
+//	snFormat: "sn=subset node" index format, e.g. matrix, array
+//	snIndexPath: subset node index file location
 type indexerFunc func(*os.File, string, string, string) Indexer
 
 var (
@@ -64,6 +65,31 @@ func (i *Idx) GetLength() int64 {
 	return int64(i.Length)
 }
 
+// PartBounds parses a part parameter: a single 1-based entry number ("7") or
+// an inclusive range of entry numbers ("3-9"). It returns the first and the
+// last entry (equal for a single entry) and whether part is a range. A part
+// with more than one "-", or with a value that is not a number, is an error.
+// The bounds are not checked against an index length.
+func PartBounds(part string) (start int64, end int64, isRange bool, err error) {
+	a, b, isRange := strings.Cut(part, "-")
+	if !isRange {
+		start, err = strconv.ParseInt(part, 10, 64)
+		if err != nil {
+			return 0, 0, false, errors.New(e.IndexOutBounds)
+		}
+		return start, start, false, nil
+	}
+	if strings.Contains(b, "-") {
+		return 0, 0, true, errors.New(e.InvalidIndexRange)
+	}
+	start, startEr := strconv.ParseInt(a, 10, 64)
+	end, endEr := strconv.ParseInt(b, 10, 64)
+	if startEr != nil || endEr != nil {
+		return 0, 0, true, errors.New(e.InvalidIndexRange)
+	}
+	return start, end, true, nil
+}
+
 func (i *Idx) Part(part string, idxFilePath string, idxLength int64) (pos int64, length int64, err error) {
 	// this function is for returning a single pos and length for a given range
 	// used for non-subset indices where the records are contiguous for the data file
@@ -74,11 +100,9 @@ func (i *Idx) Part(part string, idxFilePath string, idxLength int64) (pos int64,
 	}
 	defer f.Close()
 
-	if strings.Contains(part, "-") {
-		startend := strings.Split(part, "-")
-		start, startEr := strconv.ParseInt(startend[0], 10, 64)
-		end, endEr := strconv.ParseInt(startend[1], 10, 64)
-		if startEr != nil || endEr != nil || start <= 0 || start > int64(idxLength) || end <= 0 || end > int64(idxLength) || start > end {
+	start, end, isRange, perr := PartBounds(part)
+	if isRange {
+		if perr != nil || start <= 0 || start > int64(idxLength) || end <= 0 || end > int64(idxLength) || start > end {
 			err = errors.New(e.InvalidIndexRange)
 			return
 		}
@@ -98,8 +122,8 @@ func (i *Idx) Part(part string, idxFilePath string, idxLength int64) (pos int64,
 		pos = srec[0]
 		length = (erec[0] - srec[0]) + erec[1]
 	} else {
-		p, er := strconv.ParseInt(part, 10, 64)
-		if er != nil || p <= 0 || p > int64(idxLength) {
+		p := start
+		if perr != nil || p <= 0 || p > int64(idxLength) {
 			err = errors.New(e.IndexOutBounds)
 			return
 		}
@@ -126,11 +150,9 @@ func (i *Idx) Range(part string, idxFilePath string, idxLength int64) (recs [][]
 	}
 	defer f.Close()
 
-	if strings.Contains(part, "-") {
-		startend := strings.Split(part, "-")
-		start, startEr := strconv.ParseInt(startend[0], 10, 64)
-		end, endEr := strconv.ParseInt(startend[1], 10, 64)
-		if startEr != nil || endEr != nil || start <= 0 || start > int64(idxLength) || end <= 0 || end > int64(idxLength) || start > end {
+	start, end, isRange, perr := PartBounds(part)
+	if isRange {
+		if perr != nil || start <= 0 || start > int64(idxLength) || end <= 0 || end > int64(idxLength) || start > end {
 			err = errors.New(e.InvalidIndexRange)
 			return
 		}
@@ -176,8 +198,8 @@ func (i *Idx) Range(part string, idxFilePath string, idxLength int64) (recs [][]
 			curLen = nextLen
 		}
 	} else {
-		p, er := strconv.ParseInt(part, 10, 64)
-		if er != nil || p <= 0 || p > int64(idxLength) {
+		p := start
+		if perr != nil || p <= 0 || p > int64(idxLength) {
 			err = errors.New(e.IndexOutBounds)
 			return
 		}

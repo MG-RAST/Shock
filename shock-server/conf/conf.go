@@ -164,6 +164,10 @@ var (
 	GOMAXPROCS    string
 	MAX_REVISIONS int // max number of node revisions to keep; values < 0 mean keep all
 
+	// limits of one archive unpack (unpack_node); 0 means no limit
+	MAX_UNPACK_ENTRIES int // archive entries
+	MAX_UNPACK_BYTES   int // uncompressed bytes written
+
 	// Logs
 	LOG_PERF    bool // Indicates whether performance logs should be stored
 	LOG_ROTATE  bool // Indicates whether logs should be rotated daily
@@ -457,6 +461,8 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddInt(&EXPIRE_WAIT, 60, "Runtime", "expire_wait", "", "")
 	c_store.AddString(&GOMAXPROCS, "", "Runtime", "GOMAXPROCS", "", "")
 	c_store.AddInt(&MAX_REVISIONS, 3, "Runtime", "max_revisions", "", "")
+	c_store.AddInt(&MAX_UNPACK_ENTRIES, 100000, "Runtime", "max_unpack_entries", "", "most entries (files, directories and others) an archive unpacked into nodes (unpack_node) may have; 0 means no limit")
+	c_store.AddInt(&MAX_UNPACK_BYTES, 1<<40, "Runtime", "max_unpack_bytes", "", "most uncompressed bytes one archive unpack (unpack_node) may write; 0 means no limit")
 
 	// Log
 	c_store.AddBool(&LOG_PERF, false, "Log", "perf_log", "", "")
@@ -623,6 +629,10 @@ func ParseConfiguration() (err error) {
 
 	if err = checkLocalPaths(); err != nil {
 		return
+	}
+
+	if MAX_UNPACK_ENTRIES < 0 || MAX_UNPACK_BYTES < 0 {
+		return errors.New("invalid [Runtime] max_unpack_entries or max_unpack_bytes: must be 0 (no limit) or positive")
 	}
 
 	return
