@@ -209,6 +209,11 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		// would leave the source file in the node directory, which the caller
 		// removes
 	} else if isCopyUpload {
+		// the source's files that are copied below and missing locally are
+		// restored from its node archive before any node is locked
+		wantIndexes, _ := parseCopyFlag(params, "copy_indexes")
+		restoreSourceFiles(params["copy_data"], true, wantIndexes, "")
+
 		// the owner of the source data file stays locked until node is saved
 		var n *Node
 		var unlockSrc func()
@@ -310,6 +315,10 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 				err = errors.New("parent_index is a required parameter for creating a subset node.")
 				return
 			}
+
+			// a parent index file missing locally is restored from the
+			// parent's node archive before any node is locked
+			restoreSourceFiles(params["parent_node"], false, false, params["parent_index"])
 
 			// the owner of the parent data file stays locked until node is saved
 			var n *Node

@@ -285,31 +285,9 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 	tmpfile.Close()
 	defer os.Remove(tmpfile.Name()) // gone already once moved into place
 
-	baseArgString := fmt.Sprintf("boto-s3-download.py --bucket=%s --region=%s --tmpfile=%s --s3endpoint=%s",
-		location.Bucket, location.Region, tmpfile.Name(), location.URL)
-	argString := fmt.Sprintf("%s --object=%s",
-		baseArgString, itemkey)
-	args := strings.Fields(argString)
-	cmd := exec.Command(args[0], args[1:]...)
-
-	// passing parameters to external program via ENV variables, see https://boto3.amazonaws.com/v1/documentation/api/latest/guide/configuration.html
-	// this is more secure than cmd-line
-	cmd.Env = s3Env(location)
-
-	// run and capture the output
-	out, err := cmd.Output()
-	if err != nil {
-		err = scriptErr(err)
-		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
-		//fmt.Printf("(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err.Error())
+	if md5sum, err = s3DownloadObject(itemkey, tmpfile.Name(), location, 0); err != nil {
 		return
 	}
-
-	//md5sum = fmt.Sprintf("%s", string(out))
-
-	md5sum = string(out)
-	md5sum = strings.TrimRight(md5sum, "\r\n")
-	//fmt.Printf("node: %s DONE \n", itemkey)
 
 	// move the bits into place
 	err = handleDataFile(tmpfile.Name(), uuid, functionName)
@@ -320,6 +298,49 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 
 	// IDX not implemented
 	return
+}
+
+// s3DownloadObject downloads the object name of an S3 location into the
+// existing file path with boto-s3-download.py and returns the md5 (hex) of
+// the downloaded file as the script printed it. With timeout > 0 the script
+// is killed after timeout and err is set; with 0 it runs as long as it takes.
+func s3DownloadObject(name string, path string, location *conf.LocationConfig, timeout time.Duration) (md5sum string, err error) {
+	functionName := "S3Download"
+
+	baseArgString := fmt.Sprintf("boto-s3-download.py --bucket=%s --region=%s --tmpfile=%s --s3endpoint=%s",
+		location.Bucket, location.Region, path, location.URL)
+	argString := fmt.Sprintf("%s --object=%s",
+		baseArgString, name)
+	args := strings.Fields(argString)
+	ctx, cancel := context.Background(), context.CancelFunc(func() {})
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	if timeout > 0 {
+		// a child of the script may keep stdout open after the kill
+		cmd.WaitDelay = time.Second
+	}
+
+	// passing parameters to external program via ENV variables, see https://boto3.amazonaws.com/v1/documentation/api/latest/guide/configuration.html
+	// this is more secure than cmd-line
+	cmd.Env = s3Env(location)
+
+	// run and capture the output
+	out, err := cmd.Output()
+	if timeout > 0 && ctx.Err() != nil {
+		err = fmt.Errorf("download of %s not finished within %s", name, timeout)
+		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
+		return "", err
+	}
+	if err != nil {
+		err = scriptErr(err)
+		logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
+		return "", err
+	}
+
+	return strings.TrimRight(string(out), "\r\n"), nil
 }
 
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
@@ -358,7 +379,7 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	}
 	expectedSize := fileInfo.Size()
 
-	err, verified, _ = s3UploadFile(uuid, itemkey, filepath, kept, expectedSize, location)
+	err, verified, _ = s3UploadFile(uuid, itemkey, filepath, kept, expectedSize, location, true, 0)
 	return
 }
 
@@ -366,13 +387,14 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 // location with boto-s3-upload.py and confirms it as S3Upload confirms a data
 // file (s3UploadFile). etag is the object's ETag as the store reported it
 // after the upload ("" if it gave none). err is set if the upload failed or
-// was not confirmed.
+// was not confirmed, or if a run of the script did not end within
+// archiveScriptTimeout (it is killed then).
 func S3UploadObject(name string, path string, location *conf.LocationConfig) (etag string, err error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
-	err, verified, out := s3UploadFile(name, name, path, nil, fi.Size(), location)
+	err, verified, out := s3UploadFile(name, name, path, nil, fi.Size(), location, false, archiveScriptTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -386,8 +408,11 @@ func S3UploadObject(name string, path string, location *conf.LocationConfig) (et
 // s3UploadFile uploads filepath (or kept, handed to the script as file
 // descriptor 3, if not nil) of expectedSize bytes as object itemkey with
 // boto-s3-upload.py and confirms the upload; label names the upload in the
-// log. out is what the script printed for the confirmed upload.
-func s3UploadFile(label string, itemkey string, filepath string, kept *os.File, expectedSize int64, location *conf.LocationConfig) (err error, verified bool, out string) {
+// log, dataFile says that it is the data file of a node. With timeout > 0
+// every run of the script is killed after timeout and err is set; with 0 it
+// runs as long as it takes. out is what the script printed for the confirmed
+// upload.
+func s3UploadFile(label string, itemkey string, filepath string, kept *os.File, expectedSize int64, location *conf.LocationConfig, dataFile bool, timeout time.Duration) (err error, verified bool, out string) {
 	functionName := "S3Upload"
 
 	argString := fmt.Sprintf("boto-s3-upload.py --bucket=%s --region=%s --filepath=%s --objectname=%s --s3endpoint=%s --multipart-threshold=%d --multipart-chunksize=%d",
@@ -396,7 +421,16 @@ func s3UploadFile(label string, itemkey string, filepath string, kept *os.File, 
 
 	// run runs the script once and captures its output
 	run := func() ([]byte, error) {
-		cmd := exec.Command(args[0], args[1:]...)
+		ctx, cancel := context.Background(), context.CancelFunc(func() {})
+		if timeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		defer cancel()
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+		if timeout > 0 {
+			// a child of the script may keep stdout open after the kill
+			cmd.WaitDelay = time.Second
+		}
 		if kept != nil {
 			cmd.ExtraFiles = []*os.File{kept}
 		}
@@ -405,6 +439,11 @@ func s3UploadFile(label string, itemkey string, filepath string, kept *os.File, 
 		cmd.Env = s3Env(location)
 
 		out, err := cmd.Output()
+		if timeout > 0 && ctx.Err() != nil {
+			err = fmt.Errorf("upload of %s not finished within %s", itemkey, timeout)
+			logger.Debug(1, "(%s) cmd.Run(%s) failed with %s\n", functionName, cmd, err)
+			return nil, err
+		}
 		if err != nil {
 			var exit *exec.ExitError
 			if errors.As(err, &exit) {
@@ -490,6 +529,9 @@ func s3UploadFile(label string, itemkey string, filepath string, kept *os.File, 
 	case cerr == nil:
 		verified = true
 		logger.Infof("(%s) successfully uploaded %s to %s (%s)", functionName, label, location.ID, strings.TrimSpace(out))
+	case errors.Is(cerr, errS3Unverifiable) && !dataFile:
+		err = fmt.Errorf("(%s) %s uploaded to %s but not confirmed: %w", functionName, label, location.ID, cerr)
+		logger.Error(err.Error())
 	case errors.Is(cerr, errS3Unverifiable):
 		err = fmt.Errorf("(%s) %s uploaded to %s but not confirmed, the data file stays a local file: %w", functionName, label, location.ID, cerr)
 		logger.Error(err.Error())

@@ -81,8 +81,9 @@ type nodeArchiveStore interface {
 	// not set, saves goes up by one; a missing record is created.
 	markDirty(ids []string, now time.Time) error
 	// due returns at most limit records marked at or before cutoff whose
-	// next try (if any) is due at now, the oldest mark first.
-	due(cutoff time.Time, now time.Time, limit int) ([]nodeArchive, error)
+	// next try (if any) is due at now, the oldest mark first, leaving out the
+	// records of the ids in skip.
+	due(cutoff time.Time, now time.Time, limit int, skip []string) ([]nodeArchive, error)
 	// get returns the record of id, nil if there is none.
 	get(id string) (*nodeArchive, error)
 	// archived ends a successful attempt on the record of id read with
@@ -112,8 +113,15 @@ var (
 	// archiveMinAge is how long a record stays marked before a pass takes
 	// it (a node often has several saves in a row).
 	archiveMinAge = time.Minute
-	// archiveBatch is how many records a pass reads.
+	// archiveBatch is how many records a pass reads at a time.
 	archiveBatch = 100
+	// archivePassSkipMax is how many records a pass handles at most: the ids
+	// handled are left out of its later reads (nodeArchiveStore.due).
+	archivePassSkipMax = 50000
+	// archiveScriptTimeout bounds one run of the upload script for a node
+	// archive (S3UploadObject) and of the download script for a restore
+	// (restoreNodeArchive).
+	archiveScriptTimeout = 10 * time.Minute
 	// archiveBackoff is the wait after the first failed attempt; it doubles
 	// with every further one, up to archiveMaxBackoff.
 	archiveBackoff    = 5 * time.Minute
@@ -128,6 +136,9 @@ var (
 // archiveMaxTime bounds a query of the worker and of MarkAllNodeArchives
 // (maxTimeMS).
 const archiveMaxTime = time.Minute
+
+// archiveParallel is how many records a pass handles at the same time.
+const archiveParallel = 4
 
 // dirtySinceHint selects the index dirty_since_1 (and is the sort).
 var dirtySinceHint = bson.D{{Key: "dirty_since", Value: 1}}
@@ -223,14 +234,20 @@ func (mongoNodeArchives) markDirty(ids []string, now time.Time) error {
 
 // dueArchivesCmd reads the first limit records of nodeArchiveStore.due in
 // dirty_since order from the sparse index dirty_since_1 (hinted; it holds
-// only marked records).
-func dueArchivesCmd(cutoff time.Time, now time.Time, limit int) bson.D {
+// only marked records). A record handled by the pass leaves that index
+// unless it was saved meanwhile, so skip costs little more than the size of
+// the command.
+func dueArchivesCmd(cutoff time.Time, now time.Time, limit int, skip []string) bson.D {
+	filter := db.M{
+		"dirty_since": db.M{"$lte": cutoff},
+		"$or":         []db.M{{"next_try": db.M{"$exists": false}}, {"next_try": db.M{"$lte": now}}},
+	}
+	if len(skip) > 0 {
+		filter["id"] = db.M{"$nin": skip}
+	}
 	return bson.D{
 		{Key: "find", Value: nodeArchivesCollection},
-		{Key: "filter", Value: db.M{
-			"dirty_since": db.M{"$lte": cutoff},
-			"$or":         []db.M{{"next_try": db.M{"$exists": false}}, {"next_try": db.M{"$lte": now}}},
-		}},
+		{Key: "filter", Value: filter},
 		{Key: "sort", Value: dirtySinceHint},
 		{Key: "hint", Value: dirtySinceHint},
 		{Key: "limit", Value: limit},
@@ -239,8 +256,8 @@ func dueArchivesCmd(cutoff time.Time, now time.Time, limit int) bson.D {
 	}
 }
 
-func (mongoNodeArchives) due(cutoff time.Time, now time.Time, limit int) (batch []nodeArchive, err error) {
-	err = queryNodes(archiveMaxTime, dueArchivesCmd(cutoff, now, limit), func(ctx context.Context, cur *mongo.Cursor) error {
+func (mongoNodeArchives) due(cutoff time.Time, now time.Time, limit int, skip []string) (batch []nodeArchive, err error) {
+	err = queryNodes(archiveMaxTime, dueArchivesCmd(cutoff, now, limit, skip), func(ctx context.Context, cur *mongo.Cursor) error {
 		return cur.All(ctx, &batch)
 	})
 	return batch, err
@@ -581,30 +598,94 @@ func recordNodeArchive(id string, saves int64, up *nodeArchive) (done bool, stop
 	return true, false
 }
 
+// archivePass is held while a pass of RunNodeArchives runs.
+var archivePass sync.Mutex
+
 // RunNodeArchives is one pass of the worker: it reads the records marked
-// before now minus archiveMinAge whose next try is due (at most
-// archiveBatch, oldest mark first) and handles them in turn, until the first
-// failure that ends the pass. done counts the records handled for good.
-// Nothing is done if node archives are not uploaded (archiveLocation).
+// before now minus archiveMinAge whose next try is due, archiveBatch at a
+// time (oldest mark first, leaving out the records it has handled already)
+// and handles them archiveParallel at a time (runArchiveBatch), until none
+// is due, a failure ends the pass, or the time budget archiveInterval
+// (counted from the start of the pass) is used up: no record is started
+// after that, the running ones are finished. A pass handles a record at
+// most once and at most archivePassSkipMax records. done counts the records
+// handled for good. Nothing is done if node archives are not uploaded
+// (archiveLocation), nor while another pass runs (err says so).
 func RunNodeArchives(now time.Time) (done int, err error) {
 	lc, ok := archiveLocation()
 	if !ok {
 		return 0, nil
 	}
-	batch, err := arStore.due(now.Add(-archiveMinAge), now, archiveBatch)
-	if err != nil {
-		return 0, fmt.Errorf("cannot read the due node archives: %w", err)
+	if !archivePass.TryLock() {
+		return 0, errors.New("another pass is still running, this pass is skipped")
 	}
+	defer archivePass.Unlock()
+	deadline := time.Now().Add(archiveInterval)
+	handled := []string{}
+	for {
+		batch, err := arStore.due(now.Add(-archiveMinAge), now, archiveBatch, handled)
+		if err != nil {
+			return done, fmt.Errorf("cannot read the due node archives: %w", err)
+		}
+		if len(batch) == 0 {
+			return done, nil
+		}
+		n, started, stopAt := runArchiveBatch(batch, lc, now, deadline)
+		done += n
+		if stopAt != "" {
+			return done, fmt.Errorf("pass stopped at node %s, the rest waits for the next pass", stopAt)
+		}
+		for _, r := range batch {
+			handled = append(handled, r.Id)
+		}
+		if started < len(batch) || !time.Now().Before(deadline) {
+			naInfof("(NodeArchive) the pass used its time budget of %s, the rest waits for the next pass", archiveInterval)
+			return done, nil
+		}
+		if len(handled) >= archivePassSkipMax {
+			naInfof("(NodeArchive) the pass handled %d nodes, the rest waits for the next pass", len(handled))
+			return done, nil
+		}
+	}
+}
+
+// runArchiveBatch handles the records of batch in their order,
+// archiveParallel at a time (processNodeArchive). No record is started once
+// one has reported stop or once deadline has passed; the running ones are
+// finished. done counts the records handled for good, started the records
+// started; stopAt is the id of the first record that reported stop ("" if
+// none).
+func runArchiveBatch(batch []nodeArchive, lc *conf.LocationConfig, now time.Time, deadline time.Time) (done int, started int, stopAt string) {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, archiveParallel)
 	for _, r := range batch {
-		ok, stop := processNodeArchive(r, lc, now)
-		if ok {
-			done++
+		slots <- struct{}{}
+		mu.Lock()
+		halt := stopAt != ""
+		mu.Unlock()
+		if halt || !time.Now().Before(deadline) {
+			<-slots
+			break
 		}
-		if stop {
-			return done, fmt.Errorf("pass stopped at node %s, the rest waits for the next pass", r.Id)
-		}
+		started++
+		wg.Add(1)
+		go func(r nodeArchive) {
+			defer wg.Done()
+			ok, stop := processNodeArchive(r, lc, now)
+			mu.Lock()
+			if ok {
+				done++
+			}
+			if stop && stopAt == "" {
+				stopAt = r.Id
+			}
+			mu.Unlock()
+			<-slots
+		}(r)
 	}
-	return done, nil
+	wg.Wait()
+	return done, started, stopAt
 }
 
 // processArchiveWake handles node id at once, whatever the age of its mark

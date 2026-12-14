@@ -317,6 +317,8 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 					return
 				}
+				// and a missing bai index from the node archive
+				n.EnsureBamIndex()
 				err = s.StreamSamtools(n.FilePath(), region, argv...)
 				if err != nil {
 					err_msg := "err:@node_Read: (index/bai) id=" + id + ": " + err.Error()
@@ -437,10 +439,12 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 
+				// the index files, restored from the node archive if missing
+				recordIdxFile := n.IndexFile(recordIdxName)
 				if !hasPart {
 					// download full subset file
 					fullRange := "1-" + strconv.FormatInt(recordIdxInfo.TotalUnits, 10)
-					recSlice, err := recordIdx.Range(fullRange, n.IndexPath()+"/"+recordIdxName+".idx", recordIdxInfo.TotalUnits)
+					recSlice, err := recordIdx.Range(fullRange, recordIdxFile, recordIdxInfo.TotalUnits)
 					if err != nil {
 						err_msg := "err@node_Read: (recordIdx.Range) id=" + id + ": " + err.Error()
 						logger.Error(err_msg)
@@ -453,8 +457,9 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					}
 				} else if hasPart {
 					// download parts
+					chunkIdxFile := n.IndexFile(idxName)
 					for _, p := range query["part"] {
-						chunkRecSlice, err := idx.Range(p, n.IndexPath()+"/"+idxName+".idx", idxInfo.TotalUnits)
+						chunkRecSlice, err := idx.Range(p, chunkIdxFile, idxInfo.TotalUnits)
 						if err != nil {
 							err_msg := "err@node_Read: (idx.Range) id=" + id + ": " + err.Error()
 							logger.Error(err_msg)
@@ -465,7 +470,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 						for _, chunkRec := range chunkRecSlice {
 							start := (chunkRec[0] / 16) + 1
 							stop := (start - 1) + (chunkRec[1] / 16)
-							recSlice, err := recordIdx.Range(strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(stop, 10), n.IndexPath()+"/"+recordIdxName+".idx", recordIdxInfo.TotalUnits)
+							recSlice, err := recordIdx.Range(strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(stop, 10), recordIdxFile, recordIdxInfo.TotalUnits)
 							if err != nil {
 								err_msg := "err@node_Read: (recordIdx.Range) id=" + id + ": " + err.Error()
 								logger.Error(err_msg)
@@ -489,7 +494,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				if (!hasPart) && (idxInfo.Type == "subset") {
 					// download full subset file
 					fullRange := "1-" + strconv.FormatInt(idxInfo.TotalUnits, 10)
-					recSlice, err := idx.Range(fullRange, n.IndexPath()+"/"+idxName+".idx", idxInfo.TotalUnits)
+					recSlice, err := idx.Range(fullRange, n.IndexFile(idxName), idxInfo.TotalUnits)
 					if err != nil {
 						err_msg := "err@node_Read: (idx.Range) id=" + id + ": " + err.Error()
 						logger.Error(err_msg)
@@ -508,11 +513,13 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 						responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 						return
 					}
+					// the index file, restored from the node archive if missing
+					idxFile := n.IndexFile(idxName)
 					for _, p := range query["part"] {
 						// special case for subset ranges, and for uploaded indexes: their entries may have gaps,
 						// overlap or be unsorted, so a range is read entry by entry and not as one span
 						if idxInfo.Type == "subset" || (idxInfo.Uploaded && n.File.Size != 0) {
-							recSlice, err := idx.Range(p, n.IndexPath()+"/"+idxName+".idx", idxInfo.TotalUnits)
+							recSlice, err := idx.Range(p, idxFile, idxInfo.TotalUnits)
 							if err != nil {
 								err_msg := "err@node_Read: (idx.Range) id=" + id + ": " + err.Error()
 								logger.Error(err_msg)
@@ -530,7 +537,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 								responder.RespondWithError(w, r, http.StatusBadRequest, e.IndexOutBounds)
 								return
 							}
-							pos, length, err := idx.Part(p, n.IndexPath()+"/"+idxName+".idx", idxInfo.TotalUnits)
+							pos, length, err := idx.Part(p, idxFile, idxInfo.TotalUnits)
 							if err != nil {
 								err_msg := "err@node_Read: (idx.Part) id=" + id + ": " + err.Error()
 								logger.Error(err_msg)
@@ -573,7 +580,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				} else {
 					idx := index.New()
 					fullRange := "1-" + strconv.FormatInt(n.Subset.Index.TotalUnits, 10)
-					recSlice, err := idx.Range(fullRange, n.Path()+"/"+n.Id+".subset.idx", n.Subset.Index.TotalUnits)
+					recSlice, err := idx.Range(fullRange, n.SubsetIndexFile(), n.Subset.Index.TotalUnits)
 					if err != nil {
 						err_msg := "err@node_Read: (idx.Range) id=" + id + ": " + err.Error()
 						logger.Error(err_msg)

@@ -74,6 +74,8 @@ func exportNode(w http.ResponseWriter, r *http.Request, u *user.User, n *node.No
 		return
 	}
 	defer data.Close()
+	// index files missing locally are restored from the node archive
+	n.EnsureIndexFiles()
 
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.zip", id))

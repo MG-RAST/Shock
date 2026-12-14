@@ -29,6 +29,7 @@ type naMem struct {
 	recs    map[string]*nodeArchive
 	ensures int
 	markErr error
+	dues    int
 }
 
 func (m *naMem) ensureIndexes() error {
@@ -59,11 +60,16 @@ func (m *naMem) markDirty(ids []string, now time.Time) error {
 	return nil
 }
 
-func (m *naMem) due(cutoff time.Time, now time.Time, limit int) (batch []nodeArchive, err error) {
+func (m *naMem) due(cutoff time.Time, now time.Time, limit int, skip []string) (batch []nodeArchive, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.dues++
+	skipped := map[string]bool{}
+	for _, id := range skip {
+		skipped[id] = true
+	}
 	for _, r := range m.recs {
-		if r.DirtySince != nil && !r.DirtySince.After(cutoff) && (r.NextTry == nil || !r.NextTry.After(now)) {
+		if !skipped[r.Id] && r.DirtySince != nil && !r.DirtySince.After(cutoff) && (r.NextTry == nil || !r.NextTry.After(now)) {
 			batch = append(batch, *r)
 		}
 	}
@@ -568,8 +574,9 @@ func TestNaPassAllNodeTypes(t *testing.T) {
 }
 
 // A failed upload keeps the mark, counts the try with its error and is not
-// tried again before the back-off (5 minutes, doubling); it ends the pass.
-// The next successful upload clears tries and error.
+// tried again before the back-off (5 minutes, doubling); it ends the pass
+// (the records started with it, up to archiveParallel, are finished). The
+// next successful upload clears tries and error.
 func TestNaPassFailureBacksOff(t *testing.T) {
 	e := naEnv(t)
 	useLogger()
@@ -583,21 +590,24 @@ func TestNaPassFailureBacksOff(t *testing.T) {
 	done, err := RunNodeArchives(now)
 	assert.Error(t, err, "pass stopped")
 	assert.Zero(t, done)
-	assert.Equal(t, []string{a + ".node.zip@s3"}, e.b.uploads, "b waits for the next pass")
-	r, _ := e.m.rec(a)
-	assert.NotNil(t, r.DirtySince, "still marked")
-	assert.Equal(t, 1, r.Tries)
-	assert.Contains(t, r.LastError, "Could not connect")
-	assert.True(t, r.NextTry.Equal(now.Add(5*time.Minute)), "next try %s", r.NextTry)
+	assert.ElementsMatch(t, []string{a + ".node.zip@s3", b + ".node.zip@s3"}, e.b.uploads, "both started together")
+	for _, id := range []string{a, b} {
+		r, _ := e.m.rec(id)
+		assert.NotNil(t, r.DirtySince, "still marked")
+		assert.Equal(t, 1, r.Tries)
+		assert.Contains(t, r.LastError, "Could not connect")
+		assert.True(t, r.NextTry.Equal(now.Add(5*time.Minute)), "next try %s", r.NextTry)
+	}
 
-	// a is not due before its next try; b is tried
-	_, err = RunNodeArchives(now.Add(time.Minute))
-	assert.Error(t, err)
-	assert.Equal(t, []string{a + ".node.zip@s3", b + ".node.zip@s3"}, e.b.uploads)
+	// not due before their next try
+	done, err = RunNodeArchives(now.Add(time.Minute))
+	assert.NoError(t, err)
+	assert.Zero(t, done)
+	assert.Equal(t, 2, e.b.count())
 
 	_, err = RunNodeArchives(now.Add(6 * time.Minute))
 	assert.Error(t, err)
-	r, _ = e.m.rec(a)
+	r, _ := e.m.rec(a)
 	assert.Equal(t, 2, r.Tries)
 	assert.True(t, r.NextTry.Equal(now.Add(6*time.Minute+10*time.Minute)), "doubled: %s", r.NextTry)
 
@@ -672,13 +682,20 @@ func TestNaPassNodeGoneAndOff(t *testing.T) {
 func TestNaDueCommand(t *testing.T) {
 	cutoff, now := time.Unix(1000, 0), time.Unix(1060, 0)
 	m := map[string]any{}
-	for _, e := range dueArchivesCmd(cutoff, now, 100) {
+	for _, e := range dueArchivesCmd(cutoff, now, 100, nil) {
 		m[e.Key] = e.Value
 	}
 	assert.Equal(t, nodeArchivesCollection, m["find"])
 	f := m["filter"].(db.M)
 	assert.Equal(t, db.M{"$lte": cutoff}, f["dirty_since"])
 	assert.Equal(t, []db.M{{"next_try": db.M{"$exists": false}}, {"next_try": db.M{"$lte": now}}}, f["$or"])
+	_, hasID := f["id"]
+	assert.False(t, hasID, "nothing to leave out")
+	for _, e := range dueArchivesCmd(cutoff, now, 100, []string{"a", "b"}) {
+		if e.Key == "filter" {
+			assert.Equal(t, db.M{"$nin": []string{"a", "b"}}, e.Value.(db.M)["id"], "handled ids left out")
+		}
+	}
 	assert.Equal(t, dirtySinceHint, m["hint"])
 	assert.Equal(t, dirtySinceHint, m["sort"])
 	assert.Equal(t, 100, m["limit"])

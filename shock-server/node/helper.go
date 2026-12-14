@@ -71,7 +71,11 @@ func (node *Node) IndexPath() string {
 	return getIndexPath(node.Id)
 }
 
+// IndexFiles lists the files in the index directory of the node, after the
+// missing files of its indexes were restored from the node archive
+// (EnsureIndexFiles).
 func (node *Node) IndexFiles() []string {
+	node.EnsureIndexFiles()
 	return getIndexFiles(node.Id)
 }
 
