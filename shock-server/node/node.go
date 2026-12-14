@@ -321,7 +321,7 @@ func CreateNodesFromArchiveFor(u *user.User, owner *user.User, params map[string
 	var attributes interface{}
 	if attrFile, ok := files["attributes"]; ok {
 		defer attrFile.Remove()
-		attr, err := ioutil.ReadFile(attrFile.Path)
+		attr, err := readAttributesFile(attrFile.Path)
 		if err != nil {
 			return nil, err
 		}
@@ -926,31 +926,60 @@ func (node *Node) SetIndexInfo(indextype string, idxinfo *IdxInfo) {
 	node.Indexes[indextype] = idxinfo
 }
 
+// MaxExpirationYears is how far ahead SetExpiration may set the expiration;
+// a time.Duration holds about 292 years.
+const MaxExpirationYears = 290
+
 func (node *Node) SetExpiration(expire string) (err error) {
 	parts := ExpireRegex.FindStringSubmatch(expire)
 	if len(parts) == 0 {
 		return errors.New("expiration format is invalid")
 	}
-	var expireTime time.Duration
-	expireNum, _ := strconv.Atoi(parts[1])
+	expireNum, cerr := strconv.ParseInt(parts[1], 10, 64)
+	if cerr != nil {
+		return fmt.Errorf("expiration value %s is not a valid number", parts[1])
+	}
 	currTime := time.Now()
 
+	var unit time.Duration
 	switch parts[2] {
 	case "M":
-		expireTime = time.Duration(expireNum) * time.Minute
+		unit = time.Minute
 	case "H":
-		expireTime = time.Duration(expireNum) * time.Hour
+		unit = time.Hour
 	case "D":
-		expireTime = time.Duration(expireNum*24) * time.Hour
+		unit = 24 * time.Hour
+	}
+	// compare in units so that the multiplication below cannot overflow
+	maxAhead := currTime.AddDate(MaxExpirationYears, 0, 0).Sub(currTime)
+	if expireNum > int64(maxAhead/unit) {
+		return fmt.Errorf("expiration %s lies more than %d years ahead", expire, MaxExpirationYears)
 	}
 
-	node.Expiration = currTime.Add(expireTime)
+	node.Expiration = currTime.Add(time.Duration(expireNum) * unit)
 	return
+}
+
+// MaxAttributesFileBytes is the largest attributes file SetAttributes reads;
+// a MongoDB document cannot hold more (DocumentMaxByte).
+const MaxAttributesFileBytes = 16 * 1024 * 1024
+
+// readAttributesFile reads an uploaded attributes file whole; a file larger
+// than MaxAttributesFileBytes is refused before it is read.
+func readAttributesFile(path string) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() > MaxAttributesFileBytes {
+		return nil, fmt.Errorf("attributes file is larger than the limit of %d bytes (16 MiB)", MaxAttributesFileBytes)
+	}
+	return ioutil.ReadFile(path)
 }
 
 func (node *Node) SetAttributes(attr file.FormFile) (err error) {
 	defer attr.Remove()
-	attributes, err := ioutil.ReadFile(attr.Path)
+	attributes, err := readAttributesFile(attr.Path)
 	if err != nil {
 		return
 	}

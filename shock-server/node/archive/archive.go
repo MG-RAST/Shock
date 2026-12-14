@@ -99,6 +99,43 @@ func entryPath(unpackDir string, name string) (string, error) {
 	return path, nil
 }
 
+// unpackLimit counts the entries read and the bytes written by one unpack
+// and fails once conf.MAX_UNPACK_ENTRIES or conf.MAX_UNPACK_BYTES is passed
+// (0 means no limit).
+type unpackLimit struct {
+	entries int
+	bytes   int64
+}
+
+// addEntry counts one archive entry.
+func (l *unpackLimit) addEntry() error {
+	l.entries++
+	if conf.MAX_UNPACK_ENTRIES > 0 && l.entries > conf.MAX_UNPACK_ENTRIES {
+		return fmt.Errorf("archive has more than %d entries (limit max_unpack_entries)", conf.MAX_UNPACK_ENTRIES)
+	}
+	return nil
+}
+
+// copy copies src to dst and counts the bytes written; at most one byte more
+// than the limit is written before it fails.
+func (l *unpackLimit) copy(dst io.Writer, src io.Reader) error {
+	if conf.MAX_UNPACK_BYTES <= 0 {
+		n, err := io.Copy(dst, src)
+		l.bytes += n
+		return err
+	}
+	maxBytes := int64(conf.MAX_UNPACK_BYTES)
+	n, err := io.Copy(dst, io.LimitReader(src, maxBytes-l.bytes+1))
+	l.bytes += n
+	if err != nil {
+		return err
+	}
+	if l.bytes > maxBytes {
+		return fmt.Errorf("archive unpacks to more than %d bytes (limit max_unpack_bytes)", maxBytes)
+	}
+	return nil
+}
+
 func unTar(filePath string, unpackDir string, compression string) (fileList []file.FormFile, err error) {
 	// get file handle
 	openFile, err := os.Open(filePath)
@@ -114,6 +151,7 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 	}
 
 	// extract tarball
+	var limit unpackLimit
 	tarBallReader := tar.NewReader(ucReader)
 	for {
 		header, nerr := tarBallReader.Next()
@@ -122,6 +160,9 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 				break
 			}
 			return nil, nerr
+		}
+		if err = limit.addEntry(); err != nil {
+			return nil, err
 		}
 
 		// set names
@@ -148,7 +189,7 @@ func unTar(filePath string, unpackDir string, compression string) (fileList []fi
 			hasher := file.NewHasher()
 			dst := io.MultiWriter(writer, hasher)
 			// write it
-			_, err = io.Copy(dst, tarBallReader)
+			err = limit.copy(dst, tarBallReader)
 			writer.Close()
 			if err != nil {
 				return
@@ -177,10 +218,15 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 	}
 	defer zipReader.Close()
 
-	// reject the archive before extracting anything if any entry name is invalid
+	// reject the archive before extracting anything if any entry name is
+	// invalid or it has too many entries
+	var limit unpackLimit
 	for _, zf := range zipReader.File {
 		if _, perr := entryPath(unpackDir, zf.Name); perr != nil {
 			return nil, perr
+		}
+		if lerr := limit.addEntry(); lerr != nil {
+			return nil, lerr
 		}
 	}
 
@@ -219,7 +265,7 @@ func unZip(filePath string, unpackDir string) (fileList []file.FormFile, err err
 			hasher := file.NewHasher()
 			dst := io.MultiWriter(writer, hasher)
 			// write it
-			_, err = io.Copy(dst, zfh)
+			err = limit.copy(dst, zfh)
 			writer.Close()
 			zfh.Close()
 			if err != nil {
