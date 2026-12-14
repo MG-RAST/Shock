@@ -12,11 +12,12 @@ func TestValidSamtoolsRegion(t *testing.T) {
 	for _, region := range []string{
 		"chr1", "chr1:1", "chr1:1-20000", "chr1:1,000-2,000", "chr1:100-",
 		"1", "chrUn_gl000220", "HLA-A*01:01", "NC_000913.3:5-9", "ref|x|", "a=b",
+		"*", // the unmapped reads
 	} {
 		assert.True(t, ValidSamtoolsRegion(region), "region %q", region)
 	}
 	for _, region := range []string{
-		"", "-o/tmp/x", "--output=/tmp/x", "-", "*", "=x", "chr1 2", "chr1\n",
+		"", "-o/tmp/x", "--output=/tmp/x", "-", "**", "*:1-2", "*chr1", " *", "* ", "=x", "chr1 2", "chr1\n",
 		"chr1:1,000-2,000x", "chr1\t1", "{chr1}:1-2", "chr1:,5", `chr"1`, "chr1\x00",
 	} {
 		assert.False(t, ValidSamtoolsRegion(region), "region %q", region)

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -143,31 +144,37 @@ func limTempUnpackDirs(t *testing.T) []string {
 }
 
 func TestLimPartsCount(t *testing.T) {
-	r := limDo(t, "POST", "/node", user1Auth, [][2]string{{"parts", "10001"}}, nil)
-	limErrorContains(t, r, "parts value cannot be greater than 10000")
-	r = limDo(t, "POST", "/node", user1Auth, [][2]string{{"parts", "20000"}}, nil)
-	limErrorContains(t, r, "parts value cannot be greater than 10000")
+	r := limDo(t, "POST", "/node", user1Auth, [][2]string{{"parts", "1000001"}}, nil)
+	limErrorContains(t, r, "parts value cannot be greater than 1000000")
+	r = limDo(t, "POST", "/node", user1Auth, [][2]string{{"parts", "2000000"}}, nil)
+	limErrorContains(t, r, "parts value cannot be greater than 1000000")
 
-	// the largest count is accepted
-	id := limCreated(t, limDo(t, "POST", "/node", user1Auth, [][2]string{{"parts", "10000"}}, nil))
-	parts, _ := limNode(t, id)["parts"].(map[string]interface{})
-	assert.Equal(t, float64(10000), parts["count"])
+	// counts above the earlier limit of 10000, up to the largest one, are accepted
+	for _, count := range []int{10001, 1000000} {
+		id := limCreated(t, limDo(t, "POST", "/node", user1Auth, [][2]string{{"parts", strconv.Itoa(count)}}, nil))
+		parts, _ := limNode(t, id)["parts"].(map[string]interface{})
+		assert.Equal(t, float64(count), parts["count"], "parts=%d", count)
+	}
 }
 
 func TestLimPartNumber(t *testing.T) {
 	id := limCreated(t, limDo(t, "POST", "/node", user1Auth, [][2]string{{"parts", "unknown"}}, nil))
 
-	r := limDo(t, "PUT", "/node/"+id, user1Auth, nil, []limFile{{"10001", "p", []byte("x")}})
-	limErrorContains(t, r, "part number out of range: 10001 (the largest part number is 10000)")
+	r := limDo(t, "PUT", "/node/"+id, user1Auth, nil, []limFile{{"1000001", "p", []byte("x")}})
+	limErrorContains(t, r, "part number out of range: 1000001 (the largest part number is 1000000)")
 	parts, _ := limNode(t, id)["parts"].(map[string]interface{})
 	assert.Equal(t, float64(0), parts["count"])
 
-	// part numbers up to the limit are accepted
-	r = limDo(t, "PUT", "/node/"+id, user1Auth, nil, []limFile{{"10000", "p", []byte("x")}})
-	assert.Equal(t, http.StatusOK, r.HTTP, "%v", r.Errors)
+	// part numbers up to the limit are accepted. Part 1 goes first: the first
+	// update of a node also stores a revision holding the parts list, and two
+	// lists of 1000000 entries pass the 16 MB document limit.
+	for _, key := range []string{"1", "1000000"} {
+		r = limDo(t, "PUT", "/node/"+id, user1Auth, nil, []limFile{{key, "p", []byte("x")}})
+		assert.Equal(t, http.StatusOK, r.HTTP, "part %s: %v", key, r.Errors)
+	}
 	parts, _ = limNode(t, id)["parts"].(map[string]interface{})
-	assert.Equal(t, float64(10000), parts["count"])
-	assert.Equal(t, float64(1), parts["length"])
+	assert.Equal(t, float64(1000000), parts["count"])
+	assert.Equal(t, float64(2), parts["length"])
 }
 
 func TestLimExpiration(t *testing.T) {
@@ -279,14 +286,17 @@ func TestLimChunkRecordSam(t *testing.T) {
 func TestLimBaiRegion(t *testing.T) {
 	id := createNodeWithFile(t, user1Auth, "x.bam", []byte("not a bam file"))
 	cleanupNode(t, user1Auth, id)
-	for _, region := range []string{"-o/tmp/lim-out", "--output=/tmp/lim-out", "chr1 1", "*"} {
+	for _, region := range []string{"-o/tmp/lim-out", "--output=/tmp/lim-out", "chr1 1", "*chr1"} {
 		status, b := limGet(t, "/node/"+id+"?download&index=bai&region="+strings.ReplaceAll(region, " ", "%20"), user1Auth)
 		assert.Equal(t, http.StatusBadRequest, status, "region=%q: %.300s", region, b)
 		assert.Contains(t, string(b), "invalid region", "region=%q", region)
 	}
-	// a region in samtools syntax passes the check (samtools itself may be missing or fail)
-	status, b := limGet(t, "/node/"+id+"?download&index=bai&region=chr1:1,000-2,000", user1Auth)
-	assert.NotEqual(t, http.StatusBadRequest, status, "%.300s", b)
+	// a region in samtools syntax and "*" (the unmapped reads) pass the check
+	// (samtools itself may be missing or fail)
+	for _, region := range []string{"chr1:1,000-2,000", "*"} {
+		status, b := limGet(t, "/node/"+id+"?download&index=bai&region="+region, user1Auth)
+		assert.NotEqual(t, http.StatusBadRequest, status, "region=%q: %.300s", region, b)
+	}
 }
 
 func TestLimUnpackEntries(t *testing.T) {

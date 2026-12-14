@@ -6,7 +6,14 @@ import type {
   SmartUploadOptions,
 } from "./types.js";
 
-/** Default chunk size: 2 MiB. */
+/**
+ * Default chunk size: 2 MiB.
+ *
+ * The server accepts at most 1000000 parts per node (`parts=N`, N <= 1000000),
+ * which 2 MiB chunks reach at about 1.9 TiB. The node document lists every
+ * part and is limited to 16 MB, which in practice stops at about 60000
+ * uploaded parts (about 120 GiB in 2 MiB chunks).
+ */
 export const CHUNK_SIZE = 2 * 1024 * 1024;
 
 /**

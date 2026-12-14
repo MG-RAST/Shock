@@ -65,6 +65,35 @@ func TestPartAndRangeRejectExtraDash(t *testing.T) {
 	assert.Equal(t, []int64{10, 30}, []int64{pos, length})
 }
 
+// TestSizePartRejectExtraDash checks that the size index refuses a part with
+// more than one "-" instead of reading the range before the second one, and
+// reads single parts and ranges as before.
+func TestSizePartRejectExtraDash(t *testing.T) {
+	v := index.NewVirtual("size", "", 25, 10)
+	for _, part := range []string{"1-2-x", "1-2-3", "1--2", "1-2-", "-1-2"} {
+		_, _, err := v.Part(part, "", 0)
+		if assert.Error(t, err, "part %q", part) {
+			assert.Equal(t, "Invalid index record range", err.Error(), "part %q", part)
+		}
+	}
+	for part, want := range map[string]string{
+		"x": "Index record out of bounds", "0": "Index record out of bounds", "4": "Index record out of bounds",
+		"3-2": "Invalid index record range", "0-2": "Invalid index record range", "1-4": "Invalid index record range", "1-x": "Invalid index record range",
+	} {
+		_, _, err := v.Part(part, "", 0)
+		if assert.Error(t, err, "part %q", part) {
+			assert.Equal(t, want, err.Error(), "part %q", part)
+		}
+	}
+	for part, want := range map[string][]int64{
+		"1": {0, 10}, "3": {20, 5}, "1-2": {0, 20}, "2-3": {10, 15}, "1-3": {0, 25}, "3-3": {20, 5},
+	} {
+		pos, length, err := v.Part(part, "", 0)
+		assert.NoError(t, err, "part %q", part)
+		assert.Equal(t, want, []int64{pos, length}, "part %q", part)
+	}
+}
+
 // TestChunkRecordSam checks that a chunkrecord index of a SAM file fails
 // with an error naming SAM and leaves no temporary file.
 func TestChunkRecordSam(t *testing.T) {

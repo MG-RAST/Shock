@@ -297,7 +297,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 					region = query.Get("region")
 				}
 				if region != "" && !request.ValidSamtoolsRegion(region) {
-					err_msg := "invalid region: expected <reference name>[:<start>[-<end>]]"
+					err_msg := "invalid region: expected <reference name>[:<start>[-<end>]] or *"
 					logger.Error("err@node_Read: (index/bai) id=" + id + ": " + err_msg)
 					responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 					return

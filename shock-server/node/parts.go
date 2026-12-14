@@ -14,9 +14,11 @@ import (
 
 type partsFile []string
 
-// MaxPartsCount is the largest part count of a parts node and the largest part
-// number that can be uploaded to one (also to a parts=unknown node).
-const MaxPartsCount = 10000
+// MaxPartsCount is the largest part count of a new parts node and the largest
+// part number that can be uploaded to a parts=unknown node. A node created
+// with a larger count before this limit keeps accepting part numbers up to its
+// own count.
+const MaxPartsCount = 1000000
 
 type PartsList struct {
 	Count       int         `bson:"count" json:"count"`
@@ -89,7 +91,7 @@ func (node *Node) addVirtualParts(ids []string) (err error) {
 }
 
 func (node *Node) addPart(n int, file *file.FormFile) (err error) {
-	if n < 0 || n >= MaxPartsCount {
+	if n < 0 || (node.Parts.VarLen && n >= MaxPartsCount && n >= node.Parts.Count) {
 		return errors.New("part number out of range: " + strconv.Itoa(n+1))
 	}
 	if n >= node.Parts.Count && !node.Parts.VarLen {

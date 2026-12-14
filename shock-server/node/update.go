@@ -465,7 +465,8 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 			// check all part numbers before adding any
 			for key := range files {
 				keyn, errf := strconv.Atoi(key)
-				if errf == nil && keyn > MaxPartsCount {
+				// a fixed count is checked below (it was limited when the node was created)
+				if errf == nil && node.Parts.VarLen && keyn > MaxPartsCount && keyn > node.Parts.Count {
 					err = fmt.Errorf("part number out of range: %s (the largest part number is %d)", key, MaxPartsCount)
 					return
 				}

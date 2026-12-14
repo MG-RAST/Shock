@@ -165,9 +165,10 @@ func (m *MultiStreamer) MultiStream() (err error) {
 var samtoolsRegion = regexp.MustCompile(`^[0-9A-Za-z!#$%&+./:;?@^_|~][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*(:[0-9][0-9,]*(-[0-9][0-9,]*)?)?$`)
 
 // ValidSamtoolsRegion reports whether region is accepted as the region of a
-// samtools view call (see samtoolsRegion).
+// samtools view call: exactly "*" (the unmapped reads) or a region matching
+// samtoolsRegion.
 func ValidSamtoolsRegion(region string) bool {
-	return samtoolsRegion.MatchString(region)
+	return region == "*" || samtoolsRegion.MatchString(region)
 }
 
 // samtoolsViewArgs returns the arguments of samtools for StreamSamtools: the
