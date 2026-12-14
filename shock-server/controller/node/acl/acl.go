@@ -113,18 +113,8 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 	// Load node by id
 	n, err := node.Load(nid)
 	if err != nil {
-		if db.IsNotFound(err) {
-			logger.Error("err@node_Acl: (node.Load) id=" + nid + ": " + e.NodeNotFound)
-			responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
-			return
-		} else {
-			// In theory the db connection could be lost between
-			// checking user and load but seems unlikely.
-			err_msg := "err@node_Acl: (node.Load) id=" + nid + ": " + err.Error()
-			logger.Error(err_msg)
-			responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
-			return
-		}
+		respondLoadError(w, r, nid, err)
+		return
 	}
 
 	// public user (no auth) can perform a GET operation given the proper node permissions
@@ -149,8 +139,27 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer locker.NodeLockMgr.UnlockNode(nid)
 
+	// load the node again under the lock, so a change is applied to its
+	// current state and does not overwrite a concurrent update
+	n, err = node.Load(nid)
+	if err != nil {
+		respondLoadError(w, r, nid, err)
+		return
+	}
+
 	// Users that are not an admin or the node owner can only delete themselves from an ACL.
 	if n.Acl.Owner != u.Uuid && u.Admin == false {
+		// A user who is in no ACL of the node gets the same answer as from
+		// GET /node/{nid}/acl/, unless anyone may view the ACLs (public owner).
+		rights := n.Acl.Check(u.Uuid)
+		inAcl := rights["read"] || rights["write"] || rights["delete"]
+		mayView := rights["read"] || n.Acl.Owner == "public"
+		if !inAcl && !mayView {
+			logger.Error("err@node_Acl: (Authenticate) id=" + nid + ": " + e.UnAuth)
+			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
+			return
+		}
+
 		// Users that are not an admin or the node owner cannot remove public from ACL's.
 		if rtype == "public_read" || rtype == "public_write" || rtype == "public_delete" || rtype == "public_all" {
 			err_msg := "Users that are not node owners can only delete themselves from ACLs."
@@ -180,13 +189,27 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 				return
 			}
+			if (rtype == "all" && !inAcl) || (rtype != "all" && !rights[rtype]) {
+				err_msg := "Users that are not node owners can delete themselves only from ACLs they are in."
+				logger.Error("err@node_Acl: id=" + nid + ": " + err_msg)
+				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+				return
+			}
 			if rtype == "all" {
 				n.Acl.UnSet(ids[0], map[string]bool{"read": true, "write": true, "delete": true})
 			} else {
 				n.Acl.UnSet(ids[0], map[string]bool{rtype: true})
 			}
-			n.Save()
-			responder.RespondWithData(w, r, n.Acl.FormatDisplayAcl(verbosity))
+			if !saveNode(w, r, n) {
+				return
+			}
+			// the ACLs are shown only to a user who could view them
+			// before the change (as with GET /node/{nid}/acl/)
+			if mayView {
+				responder.RespondWithData(w, r, n.Acl.FormatDisplayAcl(verbosity))
+			} else {
+				responder.RespondOK(w, r)
+			}
 			return
 		}
 		err_msg := "Users that are not node owners can only delete themselves from ACLs."
@@ -211,7 +234,9 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 			} else if rtype == "public_all" {
 				n.Acl.Set("public", map[string]bool{"read": true, "write": true, "delete": true})
 			}
-			n.Save()
+			if !saveNode(w, r, n) {
+				return
+			}
 			responder.RespondWithData(w, r, n.Acl.FormatDisplayAcl(verbosity))
 			return
 		}
@@ -244,7 +269,9 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 				n.Acl.Set(i, map[string]bool{rtype: true})
 			}
 		}
-		n.Save()
+		if !saveNode(w, r, n) {
+			return
+		}
 		responder.RespondWithData(w, r, n.Acl.FormatDisplayAcl(verbosity))
 		return
 	} else if rmeth == "DELETE" {
@@ -258,7 +285,9 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 			} else if rtype == "public_all" {
 				n.Acl.UnSet("public", map[string]bool{"read": true, "write": true, "delete": true})
 			}
-			n.Save()
+			if !saveNode(w, r, n) {
+				return
+			}
 			responder.RespondWithData(w, r, n.Acl.FormatDisplayAcl(verbosity))
 			return
 		}
@@ -285,13 +314,39 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 				n.Acl.UnSet(i, map[string]bool{rtype: true})
 			}
 		}
-		n.Save()
+		if !saveNode(w, r, n) {
+			return
+		}
 		responder.RespondWithData(w, r, n.Acl.FormatDisplayAcl(verbosity))
 		return
 	} else {
 		responder.RespondWithError(w, r, http.StatusNotImplemented, "This request type is not implemented.")
 		return
 	}
+}
+
+// respondLoadError answers a failed node.Load: 404 if the node does not
+// exist, else 500.
+func respondLoadError(w http.ResponseWriter, r *http.Request, nid string, err error) {
+	if db.IsNotFound(err) {
+		logger.Error("err@node_Acl: (node.Load) id=" + nid + ": " + e.NodeNotFound)
+		responder.RespondWithError(w, r, http.StatusNotFound, e.NodeNotFound)
+		return
+	}
+	err_msg := "err@node_Acl: (node.Load) id=" + nid + ": " + err.Error()
+	logger.Error(err_msg)
+	responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+}
+
+// saveNode saves n. If that fails it answers 500 and returns false.
+func saveNode(w http.ResponseWriter, r *http.Request, n *node.Node) bool {
+	if err := n.Save(); err != nil {
+		err_msg := "err@node_Acl: (node.Save) id=" + n.Id + ": " + err.Error()
+		logger.Error(err_msg)
+		responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+		return false
+	}
+	return true
 }
 
 // parseAclRequestTyped resolves the "users" parameter (usernames or uuids) to

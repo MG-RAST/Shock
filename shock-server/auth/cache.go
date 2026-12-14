@@ -1,20 +1,39 @@
 package auth
 
 import (
+	"crypto/sha256"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"sync"
 	"time"
 )
 
+// cacheMaxEntries limits the number of cached logins. When the cache is full,
+// expired entries are dropped first, then the oldest ones.
+const cacheMaxEntries = 10000
+
+// cacheSweepInterval is how often an insert also drops all expired entries.
+const cacheSweepInterval = time.Minute
+
+// cache holds successful logins only, keyed on the sha256 of the
+// Authorization header (see cacheKey), so an entry's size does not depend on
+// the header's size.
 type cache struct {
 	sync.RWMutex
-	m map[string]cacheValue
+	m         map[string]cacheValue
+	lastSweep time.Time
 }
 
 type cacheValue struct {
 	expires time.Time
+	added   time.Time
 	user    *user.User
+}
+
+// cacheKey returns the map key for header.
+func cacheKey(header string) string {
+	sum := sha256.Sum256([]byte(header))
+	return string(sum[:])
 }
 
 func (c *cache) lookup(header string) *user.User {
@@ -32,29 +51,70 @@ func (c *cache) lookup(header string) *user.User {
 func (c *cache) get(header string) (v cacheValue, ok bool) {
 	c.RLock()
 	defer c.RUnlock()
-	v, ok = c.m[header]
+	v, ok = c.m[cacheKey(header)]
 	return
 }
 
+// delete removes the entry for header if it has expired (a concurrent add
+// may have replaced it with a fresh one).
 func (c *cache) delete(header string) {
+	k := cacheKey(header)
 	c.Lock()
 	defer c.Unlock()
-	delete(c.m, header)
+	if v, ok := c.m[k]; ok && !time.Now().Before(v.expires) {
+		delete(c.m, k)
+	}
 	return
 }
 
 // add caches u for header until the cache timeout or, if earlier and not
 // zero, credentialExpiry (so an expired token is never served from cache).
 func (c *cache) add(header string, u *user.User, credentialExpiry time.Time) {
-	expires := time.Now().Add(time.Duration(conf.AUTH_CACHE_TIMEOUT) * time.Minute)
+	now := time.Now()
+	expires := now.Add(time.Duration(conf.AUTH_CACHE_TIMEOUT) * time.Minute)
 	if !credentialExpiry.IsZero() && credentialExpiry.Before(expires) {
 		expires = credentialExpiry
 	}
+	k := cacheKey(header)
 	c.Lock()
 	defer c.Unlock()
-	c.m[header] = cacheValue{
+	if _, ok := c.m[k]; !ok {
+		if len(c.m) >= cacheMaxEntries || now.Sub(c.lastSweep) >= cacheSweepInterval {
+			c.sweep(now)
+		}
+		for len(c.m) >= cacheMaxEntries {
+			c.dropOldest()
+		}
+	}
+	c.m[k] = cacheValue{
 		expires: expires,
+		added:   now,
 		user:    u,
 	}
 	return
+}
+
+// sweep drops all entries expired at now. The caller holds the write lock.
+func (c *cache) sweep(now time.Time) {
+	for k, v := range c.m {
+		if !now.Before(v.expires) {
+			delete(c.m, k)
+		}
+	}
+	c.lastSweep = now
+}
+
+// dropOldest drops the entry added first. The caller holds the write lock.
+func (c *cache) dropOldest() {
+	var oldestKey string
+	var oldest time.Time
+	first := true
+	for k, v := range c.m {
+		if first || v.added.Before(oldest) {
+			oldestKey, oldest, first = k, v.added, false
+		}
+	}
+	if !first {
+		delete(c.m, oldestKey)
+	}
 }

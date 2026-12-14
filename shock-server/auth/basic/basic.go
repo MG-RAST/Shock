@@ -21,7 +21,9 @@ var (
 )
 
 // DecodeHeader takes the request authorization header and returns
-// username and password if it is correctly encoded.
+// username and password if it is correctly encoded: standard base64 of
+// "username:password", split at the first ':' (RFC 7617; the password may
+// contain ':').
 func DecodeHeader(header string) (username string, password string, err error) {
 	headerArray := strings.Split(header, " ")
 	if len(headerArray) != 2 {
@@ -37,7 +39,7 @@ func DecodeHeader(header string) (username string, password string, err error) {
 	if strings.ToLower(bearer) == "basic" {
 
 		var val []byte
-		val, err = base64.URLEncoding.DecodeString(token)
+		val, err = base64.StdEncoding.DecodeString(token)
 		if err != nil {
 			if conf.DEBUG_AUTH {
 				err = errors.New("(basic/DecodeHeader) " + err.Error())
@@ -46,17 +48,17 @@ func DecodeHeader(header string) (username string, password string, err error) {
 			return "", "", errors.New(e.InvalidAuth)
 		}
 
-		tmp := strings.Split(string(val), ":")
-		if len(tmp) <= 1 {
+		var found bool
+		username, password, found = strings.Cut(string(val), ":")
+		if !found {
+			username = ""
 			if conf.DEBUG_AUTH {
-				err = errors.New("(basic/DecodeHeader) len(tmp) <=1")
+				err = errors.New("(basic/DecodeHeader) no ':' in credentials")
 				return
 			}
 			err = errors.New(e.InvalidAuth)
 			return
 		}
-		username = tmp[0]
-		password = tmp[1]
 		return
 	}
 

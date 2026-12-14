@@ -203,3 +203,57 @@ func TestAuthUnknownCredentials(t *testing.T) {
 		assert.NotEqual(t, e.InvalidCredentials, err.Error())
 	}
 }
+
+// TestDecodeHeaderStdEncodingFirstColon checks that credentials are decoded
+// with standard base64 (whose alphabet has '+' and '/') and split at the
+// first ':' only, so a password may contain ':' (RFC 7617).
+func TestDecodeHeaderStdEncodingFirstColon(t *testing.T) {
+	for _, c := range []struct{ header, username, password string }{
+		{"Basic YWhfdXNlcjpwYXNzOndvcmQ=", "ah_user", "pass:word"}, // ah_user:pass:word
+		{"Basic YWhfdXNlcjo6", "ah_user", ":"},                     // ah_user::
+		{"Basic YWhfdXNlcjo=", "ah_user", ""},                      // ah_user:
+		{"Basic YWhfdXNlcjpwPnc/ZH5+", "ah_user", "p>w?d~~"},       // base64 has '/' and '+'
+		{"Basic YWhfdXNlcjo/Pz4+fn4=", "ah_user", "??>>~~"},        // base64 has '/' and '+'
+	} {
+		username, password, err := basic.DecodeHeader(c.header)
+		if assert.NoError(t, err, c.header) {
+			assert.Equal(t, c.username, username, c.header)
+			assert.Equal(t, c.password, password, c.header)
+		}
+	}
+
+	// the URL-safe alphabet ('-' and '_') is not standard base64
+	_, _, err := basic.DecodeHeader("Basic YWhfdXNlcjpwPnc_ZH5-")
+	assert.Error(t, err)
+}
+
+// TestAuthPasswordWithColon checks that the full password, including any
+// ':', is passed to the user lookup.
+func TestAuthPasswordWithColon(t *testing.T) {
+	originalMock := basic.MockFindByUsernamePassword
+	defer func() { basic.MockFindByUsernamePassword = originalMock }()
+
+	var gotUser, gotPassword string
+	basic.MockFindByUsernamePassword = func(username, password string) (*user.User, error) {
+		gotUser, gotPassword = username, password
+		if username == "ah_user" && password == "pass:word" {
+			return &user.User{Uuid: "ah_uuid", Username: "ah_user"}, nil
+		}
+		return nil, db.ErrNotFound
+	}
+
+	u, err := basic.Auth("Basic YWhfdXNlcjpwYXNzOndvcmQ=") // ah_user:pass:word
+	assert.NoError(t, err)
+	if assert.NotNil(t, u) {
+		assert.Equal(t, "ah_user", u.Username)
+	}
+	assert.Equal(t, "ah_user", gotUser)
+	assert.Equal(t, "pass:word", gotPassword)
+
+	// only the first part of the password does not match
+	u, err = basic.Auth("Basic YWhfdXNlcjpwYXNz") // ah_user:pass
+	assert.Nil(t, u)
+	if assert.Error(t, err) {
+		assert.Equal(t, e.InvalidCredentials, err.Error())
+	}
+}
