@@ -230,10 +230,17 @@ func (l *NodeLocker) RemoveOld(hours int) {
 
 // ############## FileLocker ##############
 
+// GetAll returns a copy of the file locks, made under the mutex, so that it
+// can be read (encoded) while locks are added, changed or removed.
 func (f *FileLocker) GetAll() map[string]*LockInfo {
 	f.Lock()
 	defer f.Unlock()
-	return f.nodes
+	all := make(map[string]*LockInfo, len(f.nodes))
+	for id, info := range f.nodes {
+		c := *info
+		all[id] = &c
+	}
+	return all
 }
 
 func (f *FileLocker) Get(id string) *LockInfo {
@@ -285,10 +292,20 @@ func (f *FileLocker) RemoveOld(hours int) {
 
 // ############## IndexLocker ##############
 
+// GetAll returns a copy of the index locks, made under the mutex, so that it
+// can be read (encoded) while locks are added, changed or removed.
 func (i *IndexLocker) GetAll() map[string]map[string]*LockInfo {
 	i.Lock()
 	defer i.Unlock()
-	return i.nodes
+	all := make(map[string]map[string]*LockInfo, len(i.nodes))
+	for id, names := range i.nodes {
+		all[id] = make(map[string]*LockInfo, len(names))
+		for name, info := range names {
+			c := *info
+			all[id][name] = &c
+		}
+	}
+	return all
 }
 
 func (i *IndexLocker) Get(id string, name string) *LockInfo {

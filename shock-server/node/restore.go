@@ -8,6 +8,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
+	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
@@ -37,8 +38,17 @@ func RestoreRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Load node by id
-	n, err := Load(nid)
+	// Load node by id; a change is made and saved under the node lock, on
+	// the node loaded after the lock was taken
+	var n *Node
+	if rmeth == "POST" {
+		n, err = LockAndLoad(nid)
+		if err == nil {
+			defer locker.NodeLockMgr.UnlockNode(nid)
+		}
+	} else {
+		n, err = Load(nid)
+	}
 	if err != nil {
 		if db.IsNotFound(err) {
 			logger.Error("(LocationsRequest) (node.Load) id=" + nid + ": " + e.NodeNotFound)
@@ -88,7 +98,12 @@ func RestoreRequest(w http.ResponseWriter, r *http.Request) {
 			n.UnSetRestore()
 		}
 
-		n.Save()
+		if err = n.Save(); err != nil {
+			errMsg := "(RestoreRequest) (node.Save) id=" + nid + ": " + err.Error()
+			logger.Error(errMsg)
+			responder.RespondWithError(w, r, http.StatusInternalServerError, errMsg)
+			return
+		}
 
 		restore := n.GetRestore()
 		responder.RespondWithData(w, r, restore)

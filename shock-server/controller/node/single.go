@@ -335,30 +335,34 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 
 			if !ok {
 				if idxName == "size" {
-					// auto-generate size index if missing
-					totalunits := n.File.Size / conf.CHUNK_SIZE
-					m := n.File.Size % conf.CHUNK_SIZE
-					if m != 0 {
-						totalunits += 1
-					}
-					n.Indexes["size"] = &node.IdxInfo{
-						Type:        "size",
-						TotalUnits:  totalunits,
-						AvgUnitSize: conf.CHUNK_SIZE,
-						Format:      "dynamic",
-						CreatedOn:   time.Now(),
-					}
-					idxInfo = n.Indexes["size"]
-					// lock during save
-					err = locker.NodeLockMgr.LockNode(n.Id)
-					if err != nil {
-						err_msg := "err@node_Read: (LockNode) id=" + n.Id + ": " + err.Error()
+					// auto-generate size index if missing; the node is loaded
+					// again under its lock so that a change saved meanwhile
+					// is kept, and saved only if the entry is still missing
+					ln, lerr := node.LockAndLoad(n.Id)
+					if lerr != nil {
+						err_msg := "err@node_Read: (LockAndLoad) id=" + n.Id + ": " + lerr.Error()
 						logger.Error(err_msg)
 						responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 						return
 					}
-					err = n.Save()
+					if _, has := ln.Indexes["size"]; !has {
+						totalunits := ln.File.Size / conf.CHUNK_SIZE
+						m := ln.File.Size % conf.CHUNK_SIZE
+						if m != 0 {
+							totalunits += 1
+						}
+						ln.Indexes["size"] = &node.IdxInfo{
+							Type:        "size",
+							TotalUnits:  totalunits,
+							AvgUnitSize: conf.CHUNK_SIZE,
+							Format:      "dynamic",
+							CreatedOn:   time.Now(),
+						}
+						err = ln.Save()
+					}
 					locker.NodeLockMgr.UnlockNode(n.Id)
+					idxInfo = ln.Indexes["size"]
+					n.Indexes["size"] = idxInfo
 					if err != nil {
 						err_msg := "Size index could not be auto-generated for node that did not have one."
 						logger.Error("err@node_Read: (index/size) id=" + id + ": " + err_msg)

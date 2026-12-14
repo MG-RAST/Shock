@@ -335,6 +335,10 @@ func SetFileFromParts(id string, compress string, numParts int, allowEmpty bool)
 		return
 	}
 	_, cerr := io.Copy(dst, ucReader)
+	// nothing reads the pipe after the copy: a write of the feeding goroutine
+	// that is pending or follows (copy or decompression failed, data after the
+	// end of the compressed stream) fails instead of waiting forever
+	pReader.CloseWithError(cerr)
 
 	// get any errors from channel / finish copy
 	err = <-cError
