@@ -424,6 +424,7 @@ func main() {
 	node.InitReaper()
 	node.InitUploader()
 	node.InitRemoteDeletes()
+	node.InitNodeArchives()
 	if err = cache.Initialize(); err != nil {
 		logger.Error("Err@cache.Initialize: " + err.Error())
 	}

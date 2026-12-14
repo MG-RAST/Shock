@@ -209,6 +209,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 		if err != nil {
 			return
 		}
+		WakeNodeArchive(nid)
 	}
 
 	locker.IndexLockMgr.Remove(nid, idxType)

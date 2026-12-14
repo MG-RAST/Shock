@@ -358,6 +358,38 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	}
 	expectedSize := fileInfo.Size()
 
+	err, verified, _ = s3UploadFile(uuid, itemkey, filepath, kept, expectedSize, location)
+	return
+}
+
+// S3UploadObject uploads the local file path as object name to an S3
+// location with boto-s3-upload.py and confirms it as S3Upload confirms a data
+// file (s3UploadFile). etag is the object's ETag as the store reported it
+// after the upload ("" if it gave none). err is set if the upload failed or
+// was not confirmed.
+func S3UploadObject(name string, path string, location *conf.LocationConfig) (etag string, err error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	err, verified, out := s3UploadFile(name, name, path, nil, fi.Size(), location)
+	if err != nil {
+		return "", err
+	}
+	if !verified {
+		return "", fmt.Errorf("%s uploaded to %s but not confirmed", name, location.ID)
+	}
+	_, etag, _ = s3ParseHead(out)
+	return etag, nil
+}
+
+// s3UploadFile uploads filepath (or kept, handed to the script as file
+// descriptor 3, if not nil) of expectedSize bytes as object itemkey with
+// boto-s3-upload.py and confirms the upload; label names the upload in the
+// log. out is what the script printed for the confirmed upload.
+func s3UploadFile(label string, itemkey string, filepath string, kept *os.File, expectedSize int64, location *conf.LocationConfig) (err error, verified bool, out string) {
+	functionName := "S3Upload"
+
 	argString := fmt.Sprintf("boto-s3-upload.py --bucket=%s --region=%s --filepath=%s --objectname=%s --s3endpoint=%s --multipart-threshold=%d --multipart-chunksize=%d",
 		location.Bucket, location.Region, filepath, itemkey, location.URL, s3MultipartThreshold, s3PartSize(expectedSize))
 	args := strings.Fields(argString)
@@ -387,15 +419,16 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 		}
 		return out, err
 	}
-	out, err := run()
+	b, err := run()
 	if err != nil {
 		return
 	}
+	out = string(b)
 
 	// without auto_upload_release the size confirms the upload, as before
 	if !conf.AUTO_UPLOAD_RELEASE {
 		// Parse the returned size
-		sizeStr := strings.TrimRight(string(out), "\r\n")
+		sizeStr := strings.TrimRight(out, "\r\n")
 		var uploadedSize int64
 		_, err = fmt.Sscanf(sizeStr, "%d", &uploadedSize)
 		if err != nil {
@@ -406,9 +439,9 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 		// Verify by comparing sizes
 		if uploadedSize == expectedSize {
 			verified = true
-			logger.Infof("(%s) successfully uploaded %s to %s (size: %d)", functionName, uuid, location.ID, uploadedSize)
+			logger.Infof("(%s) successfully uploaded %s to %s (size: %d)", functionName, label, location.ID, uploadedSize)
 		} else {
-			logger.Errorf("(%s) size mismatch for %s: expected %d, got %d", functionName, uuid, expectedSize, uploadedSize)
+			logger.Errorf("(%s) size mismatch for %s: expected %d, got %d", functionName, label, expectedSize, uploadedSize)
 		}
 		return
 	}
@@ -441,13 +474,14 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 		want, werr = s3ETag(io.NewSectionReader(r, 0, expectedSize), expectedSize)
 		return want, werr
 	}
-	cerr := s3Confirms(string(out), expectedSize, expected)
+	cerr := s3Confirms(out, expectedSize, expected)
 	if errors.Is(cerr, errS3ETagMismatch) {
-		logger.Infof("(%s) %s uploaded to %s but not confirmed (%s), uploading it once more", functionName, uuid, location.ID, cerr.Error())
-		if out, err = run(); err != nil {
+		logger.Infof("(%s) %s uploaded to %s but not confirmed (%s), uploading it once more", functionName, label, location.ID, cerr.Error())
+		if b, err = run(); err != nil {
 			return
 		}
-		cerr = s3Confirms(string(out), expectedSize, expected)
+		out = string(b)
+		cerr = s3Confirms(out, expectedSize, expected)
 		if errors.Is(cerr, errS3ETagMismatch) {
 			cerr = fmt.Errorf("%w: %w after two uploads (the store's ETag is not the one of the content, e.g. SSE-KMS)", errS3Unverifiable, cerr)
 		}
@@ -455,12 +489,12 @@ func S3Upload(uuid string, node *Node, location *conf.LocationConfig) (err error
 	switch {
 	case cerr == nil:
 		verified = true
-		logger.Infof("(%s) successfully uploaded %s to %s (%s)", functionName, uuid, location.ID, strings.TrimSpace(string(out)))
+		logger.Infof("(%s) successfully uploaded %s to %s (%s)", functionName, label, location.ID, strings.TrimSpace(out))
 	case errors.Is(cerr, errS3Unverifiable):
-		err = fmt.Errorf("(%s) %s uploaded to %s but not confirmed, the data file stays a local file: %w", functionName, uuid, location.ID, cerr)
+		err = fmt.Errorf("(%s) %s uploaded to %s but not confirmed, the data file stays a local file: %w", functionName, label, location.ID, cerr)
 		logger.Error(err.Error())
 	default:
-		logger.Errorf("(%s) %s uploaded to %s but not confirmed: %s", functionName, uuid, location.ID, cerr.Error())
+		logger.Errorf("(%s) %s uploaded to %s but not confirmed: %s", functionName, label, location.ID, cerr.Error())
 	}
 
 	return

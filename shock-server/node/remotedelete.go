@@ -23,10 +23,12 @@ import (
 // deleted (Delete, also by the node reaper), a record per S3 location where
 // the node is stored is written to the collection RemoteDeletes before the
 // node record is removed (queueRemoteDeletes). A background worker
-// (startRemoteDeletes) deletes the object <node id>.data there and then the
-// record. Before it deletes an object it checks, holding the node lock of
-// the id, that no node with that id exists and that no node's file.path
-// names that id's data file, and that the location still has the bucket and
+// (startRemoteDeletes) deletes the objects named in the record there (the
+// data file <node id>.data, the node archive <node id>.node.zip, see
+// nodearchive.go) and then the record. Before it deletes an object it
+// checks, holding the node lock of the id, that no node with that id exists
+// and (for the data file) that no node's file.path names that id's data
+// file, and that the location still has the bucket and
 // URL stored in the record and is not kept (remoteDeleteKeep); otherwise it
 // drops the record and keeps the object. So a node delete that failed after
 // its records were written, or a record left by a crash, never removes data
@@ -36,12 +38,15 @@ import (
 
 // remoteDelete is a record of the collection RemoteDeletes. Bucket and URL
 // are the location's bucket and endpoint when the record was written (see
-// s3Address); nil if the record has no such field.
+// s3Address); nil if the record has no such field. Objects are the names of
+// the objects to delete; a record without them (written before they were
+// recorded) stands for <node id>.data.
 type remoteDelete struct {
 	NodeId    string    `bson:"node_id"`
 	Location  string    `bson:"location"`
 	Bucket    *string   `bson:"bucket"`
 	URL       *string   `bson:"url"`
+	Objects   []string  `bson:"objects,omitempty"`
 	Queued    time.Time `bson:"queued"`
 	Tries     int       `bson:"tries"`
 	LastError string    `bson:"last_error,omitempty"`
@@ -49,11 +54,32 @@ type remoteDelete struct {
 }
 
 // remoteDeleteTarget is an object to delete: at location, addressed by
-// bucket and url (see s3Address).
+// bucket and url (see s3Address). Object is its name; "" is the node's data
+// file <node id>.data.
 type remoteDeleteTarget struct {
 	Location string
 	Bucket   string
 	URL      string
+	Object   string
+}
+
+// dataObject is the name of the data file object of node id.
+func dataObject(id string) string { return id + ".data" }
+
+// objectName returns the name of the object of target t of node id.
+func (t remoteDeleteTarget) objectName(id string) string {
+	if t.Object == "" {
+		return dataObject(id)
+	}
+	return t.Object
+}
+
+// objectNames returns the names of the objects of record r.
+func (r remoteDelete) objectNames() []string {
+	if len(r.Objects) == 0 {
+		return []string{dataObject(r.NodeId)}
+	}
+	return r.Objects
 }
 
 // remoteDeleteStore keeps the records; replaced in tests.
@@ -62,7 +88,7 @@ type remoteDeleteStore interface {
 	// exist).
 	ensureIndexes() error
 	// add queues the object of nodeId at target, due at now (a record that
-	// exists keeps its queued time and tries).
+	// exists keeps its queued time and tries and gets the object added).
 	add(nodeId string, target remoteDeleteTarget, now time.Time) error
 	// due returns at most limit records due at now, the longest due first.
 	due(now time.Time, limit int) ([]remoteDelete, error)
@@ -134,6 +160,7 @@ func (mongoRemoteDeletes) add(nodeId string, target remoteDeleteTarget, now time
 	_, err = c.UpdateOne(ctx, rdKey(nodeId, target.Location), db.M{
 		"$set":         db.M{"next_try": now, "bucket": target.Bucket, "url": target.URL},
 		"$setOnInsert": db.M{"queued": now, "tries": 0},
+		"$addToSet":    db.M{"objects": target.objectName(nodeId)},
 	}, options.UpdateOne().SetUpsert(true))
 	return err
 }
@@ -354,12 +381,18 @@ func findRemoteDeleteRef(id string) (ref string, err error) {
 // remoteDeleteBackoffAfter is the wait after the try that failed with tries
 // earlier failures.
 func remoteDeleteBackoffAfter(tries int) time.Duration {
-	d := remoteDeleteBackoff
-	for i := 0; i < tries && d < remoteDeleteMaxBackoff; i++ {
+	return backoffAfter(tries, remoteDeleteBackoff, remoteDeleteMaxBackoff)
+}
+
+// backoffAfter is the wait after a try that failed with tries earlier
+// failures: first, doubled with every earlier failure, at most max.
+func backoffAfter(tries int, first time.Duration, max time.Duration) time.Duration {
+	d := first
+	for i := 0; i < tries && d < max; i++ {
 		d *= 2
 	}
-	if d > remoteDeleteMaxBackoff {
-		d = remoteDeleteMaxBackoff
+	if d > max {
+		d = max
 	}
 	return d
 }
@@ -400,12 +433,26 @@ func processRemoteDelete(r remoteDelete, now time.Time) (done bool, stop bool) {
 	} else if !db.IsNotFound(err) {
 		return fail(fmt.Errorf("cannot look up the node: %w", err), true)
 	}
-	ref, err := findRemoteDeleteRef(r.NodeId)
-	if err != nil {
-		return fail(fmt.Errorf("cannot look up the nodes that refer to its data file: %w", err), true)
-	}
-	if ref != "" {
-		return drop(fmt.Sprintf("node %s refers to its data file", ref))
+	// the data file object only: the other objects belong to the id alone
+	objects := r.objectNames()
+	if contains(objects, dataObject(r.NodeId)) {
+		ref, err := findRemoteDeleteRef(r.NodeId)
+		if err != nil {
+			return fail(fmt.Errorf("cannot look up the nodes that refer to its data file: %w", err), true)
+		}
+		if ref != "" {
+			if len(objects) == 1 {
+				return drop(fmt.Sprintf("node %s refers to its data file", ref))
+			}
+			rdInfof("(RemoteDelete) keeping the object %s at %s: node %s refers to its data file", dataObject(r.NodeId), r.Location, ref)
+			rest := []string{}
+			for _, o := range objects {
+				if o != dataObject(r.NodeId) {
+					rest = append(rest, o)
+				}
+			}
+			objects = rest
+		}
 	}
 	lc, ok := conf.LocationsMap[r.Location]
 	switch {
@@ -421,12 +468,26 @@ func processRemoteDelete(r remoteDelete, now time.Time) (done bool, stop bool) {
 	if bucket, url := s3Address(lc); r.Bucket == nil || r.URL == nil || *r.Bucket != bucket || *r.URL != url {
 		return drop(fmt.Sprintf("the location now has bucket %q and URL %q, the record was written for bucket %s and URL %s", bucket, url, rdAddr(r.Bucket), rdAddr(r.URL)))
 	}
-	if err = s3Delete(r.NodeId, lc); err != nil {
-		// a refusal for this object: the pass goes on
-		return fail(err, !errors.Is(err, errS3ObjectError))
+	// a failure keeps the record with all its objects: deleting an object
+	// that is gone already succeeds
+	for _, o := range objects {
+		var err error
+		if o == dataObject(r.NodeId) {
+			err = s3Delete(r.NodeId, lc)
+		} else {
+			err = s3DeleteObject(o, lc)
+		}
+		if err != nil {
+			// a refusal for this object: the pass goes on
+			return fail(fmt.Errorf("%s: %w", o, err), !errors.Is(err, errS3ObjectError))
+		}
 	}
-	rdInfof("(RemoteDelete) deleted the object of %s at %s", r.NodeId, r.Location)
-	if err = rdStore.remove(r.NodeId, r.Location); err != nil {
+	if len(objects) == 1 && objects[0] == dataObject(r.NodeId) {
+		rdInfof("(RemoteDelete) deleted the object of %s at %s", r.NodeId, r.Location)
+	} else {
+		rdInfof("(RemoteDelete) deleted the objects %v of %s at %s", objects, r.NodeId, r.Location)
+	}
+	if err := rdStore.remove(r.NodeId, r.Location); err != nil {
 		// deleted again (already absent) next time
 		rdErrorf("(RemoteDelete) cannot remove the record of %s at %s: %s", r.NodeId, r.Location, err.Error())
 		return false, true
@@ -541,18 +602,28 @@ var s3DeleteTimeout = time.Minute
 // replaced in tests.
 var s3Delete = S3Delete
 
-// S3Delete deletes the object of node uuid at an S3 location with
+// s3DeleteObject deletes an object by name at an S3 location
+// (S3DeleteObject); replaced in tests.
+var s3DeleteObject = S3DeleteObject
+
+// S3Delete deletes the data file object <uuid>.data of node uuid at an S3
+// location (S3DeleteObject).
+func S3Delete(uuid string, location *conf.LocationConfig) (err error) {
+	return S3DeleteObject(dataObject(uuid), location)
+}
+
+// S3DeleteObject deletes the object name at an S3 location with
 // boto-s3-delete.py; nil if the store deleted it or has no such object.
 // err wraps errS3ObjectError if the store refused the request with a client
 // error (exit status 4: access denied, bad request). Otherwise err is set if
 // there is no answer: the script could not run, failed otherwise (no
 // connection, server error, ...) or did not finish within s3DeleteTimeout
 // (it is killed then).
-func S3Delete(uuid string, location *conf.LocationConfig) (err error) {
+func S3DeleteObject(name string, location *conf.LocationConfig) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), s3DeleteTimeout)
 	defer cancel()
 	argString := fmt.Sprintf("boto-s3-delete.py --bucket=%s --region=%s --objectname=%s --s3endpoint=%s",
-		location.Bucket, location.Region, uuid+".data", location.URL)
+		location.Bucket, location.Region, name, location.URL)
 	args := strings.Fields(argString)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	// a child of the script may keep stdout open after the kill
