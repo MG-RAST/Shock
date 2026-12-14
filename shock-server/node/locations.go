@@ -10,6 +10,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
+	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/user"
@@ -39,8 +40,17 @@ func LocationsRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Load node by id
-	n, err := Load(nid)
+	// Load node by id; a change is made and saved under the node lock, on
+	// the node loaded after the lock was taken
+	var n *Node
+	if rmeth == "POST" || rmeth == "DELETE" {
+		n, err = LockAndLoad(nid)
+		if err == nil {
+			defer locker.NodeLockMgr.UnlockNode(nid)
+		}
+	} else {
+		n, err = Load(nid)
+	}
 	if err != nil {
 		if db.IsNotFound(err) {
 			logger.Error("(LocationsRequest) (node.Load) id=" + nid + ": " + e.NodeNotFound)
@@ -153,12 +163,17 @@ func LocationsRequest(w http.ResponseWriter, r *http.Request) {
 			responder.RespondWithError(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}
-		n.Save()
+		if err = n.Save(); err != nil {
+			errMsg := "(LocationsRequest) (node.Save) id=" + nid + ": " + err.Error()
+			logger.Error(errMsg)
+			responder.RespondWithError(w, r, http.StatusInternalServerError, errMsg)
+			return
+		}
 		responder.RespondWithData(w, r, n.Locations)
 
 		return
 	case "DELETE":
-		if !u.Admin {
+		if u == nil || !u.Admin {
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return
 		}
@@ -168,7 +183,12 @@ func LocationsRequest(w http.ResponseWriter, r *http.Request) {
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err.Error())
 				return
 			}
-			n.Save()
+			if err = n.Save(); err != nil {
+				errMsg := "(LocationsRequest) (node.Save) id=" + nid + ": " + err.Error()
+				logger.Error(errMsg)
+				responder.RespondWithError(w, r, http.StatusInternalServerError, errMsg)
+				return
+			}
 			responder.RespondWithData(w, r, n.Locations)
 		} else { // /node/{nid}/locations
 
@@ -177,7 +197,12 @@ func LocationsRequest(w http.ResponseWriter, r *http.Request) {
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err.Error())
 				return
 			}
-			n.Save()
+			if err = n.Save(); err != nil {
+				errMsg := "(LocationsRequest) (node.Save) id=" + nid + ": " + err.Error()
+				logger.Error(errMsg)
+				responder.RespondWithError(w, r, http.StatusInternalServerError, errMsg)
+				return
+			}
 			responder.RespondOK(w, r)
 
 		}

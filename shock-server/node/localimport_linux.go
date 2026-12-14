@@ -118,3 +118,19 @@ func moveLocalImport(li *localImport, dst string) (err error) {
 	}
 	return nil
 }
+
+// moveBackLocalImport moves the data file from, which moveLocalImport moved
+// there from li, back to its name in its original directory (opened again
+// through the root), without replacing anything. If that fails (the name was
+// taken meanwhile), the file stays at from and both paths are logged.
+func moveBackLocalImport(li *localImport, from string) error {
+	parent, err := li.root.Open(filepath.Dir(li.rel))
+	if err == nil {
+		err = renameNoReplace(unix.AT_FDCWD, from, int(parent.Fd()), filepath.Base(li.rel))
+		parent.Close()
+	}
+	if err != nil {
+		logger.Errorf("(moveBackLocalImport) cannot move %s back to %s, it stays at %s: %s", from, li.resolved, from, err.Error())
+	}
+	return err
+}

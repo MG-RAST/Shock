@@ -107,6 +107,8 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		err = errors.New("parts file and upload or upload_url parameters are incompatible")
 	} else if (node.Type == "parts") && (isRegularUpload || isUrlUpload) {
 		err = errors.New("parts node and upload or upload_url parameters are incompatible")
+	} else if (node.Type == "parts" || hasPartsFile) && isPathUpload {
+		err = errors.New("parts node or parts file and path parameter are incompatible")
 	} else if isPartialUpload && hasPartsFile {
 		err = errors.New("can not upload parts file when creating parts node")
 	}
@@ -202,13 +204,10 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 			err = errors.New("path upload requires action field equal to copy_file, move_file, or keep_file")
 			return
 		}
-		// SetFileFromPath checks the path against local_paths and opens it
-		err = node.SetFileFromPath(params["path"], params["action"])
-		if err != nil {
-			err = fmt.Errorf("(node.SetFileFromPath) %s", err.Error())
-			return
-		}
-
+		// the file is imported after the other parameters are applied (see
+		// below): a move_file import that is followed by an invalid parameter
+		// would leave the source file in the node directory, which the caller
+		// removes
 	} else if isCopyUpload {
 		// the owner of the source data file stays locked until node is saved
 		var n *Node
@@ -383,11 +382,6 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 		}
 	}
 
-	// set filename string
-	if _, hasFileNameStr := params["file_name"]; hasFileNameStr {
-		node.File.Name = params["file_name"]
-	}
-
 	// update relatives
 	if _, hasRelation := params["linkage"]; hasRelation {
 		ltype := params["linkage"]
@@ -495,6 +489,31 @@ func (node *Node) Update(params map[string]string, files file.FormFiles, hasLock
 				return
 			}
 		}
+	}
+
+	// import the file of a path upload once all other parameters are valid
+	if isPathUpload {
+		// importFromPath checks the path against local_paths and opens it
+		var finish func(moveBack bool) error
+		finish, err = node.importFromPath(params["path"], params["action"])
+		if err != nil {
+			err = fmt.Errorf("(node.SetFileFromPath) %s", err.Error())
+			return
+		}
+		if finish != nil {
+			// a moved file goes back to its path if a later step (the save)
+			// fails; runs before the node lock is released
+			defer func() {
+				if finish(err != nil) != nil {
+					err = fmt.Errorf("%s; %w", err.Error(), errMovedFileKept)
+				}
+			}()
+		}
+	}
+
+	// set filename string (after the path import, which sets the name too)
+	if _, hasFileNameStr := params["file_name"]; hasFileNameStr {
+		node.File.Name = params["file_name"]
 	}
 
 	// file lock updated

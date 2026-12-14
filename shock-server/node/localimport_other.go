@@ -9,3 +9,5 @@ var errMoveUnsupported = errors.New("move_file is only supported on Linux, try c
 func (li *localImport) sameDevice(dir string) error { return errMoveUnsupported }
 
 func moveLocalImport(li *localImport, dst string) error { return errMoveUnsupported }
+
+func moveBackLocalImport(li *localImport, from string) error { return errMoveUnsupported }
