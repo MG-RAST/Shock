@@ -39,13 +39,14 @@ func Auth(header string) (*user.User, time.Time, error) {
 	if !ok {
 		return nil, time.Time{}, ErrNotBVBRC
 	}
-	if !verifier.issuerPinned(token) {
+	v := verifier
+	if !v.issuerPinned(token) {
 		// no pinned issuer: another method may know the token
 		return nil, time.Time{}, e.ErrInvalidCredentials
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	vt, err := verifier.Verify(ctx, token)
+	vt, err := v.Verify(ctx, token)
 	if err != nil {
 		if errors.Is(err, ErrIssuerNotAllowed) {
 			// not from a pinned issuer: another method may know it

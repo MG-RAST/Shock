@@ -38,43 +38,13 @@ func TestAhCacheKeyIsHash(t *testing.T) {
 	assert.Nil(t, c.lookup("OAuth "+strings.Repeat("x", 99999)))
 }
 
-// TestAhCacheKeyWhitespace checks that headers differing only in leading or
-// trailing whitespace, or in the whitespace between scheme and credential,
-// share one entry, while any other difference gives a separate entry.
-func TestAhCacheKeyWhitespace(t *testing.T) {
-	ahCacheTimeout(t)
-	c := cache{m: make(map[string]cacheValue)}
-	u := &user.User{Username: "ah"}
-	c.add("OAuth ah-tok x", u, time.Time{})
-	for _, h := range []string{" OAuth ah-tok x", "OAuth ah-tok x ", "OAuth   ah-tok x",
-		"OAuth\tah-tok x", "\t OAuth \t ah-tok x\r\n"} {
-		assert.Same(t, u, c.lookup(h), "%q", h)
-		c.add(h, u, time.Time{})
+func TestAhCacheKeyExact(t *testing.T) {
+	// a spelling that differs in whitespace is another key: the auth methods
+	// do not all accept such spellings, so the cache must not either
+	for _, h := range []string{"Basic  x", " Basic x", "Basic x ", "Basic\tx", "basic x"} {
+		assert.NotEqual(t, cacheKey("Basic x"), cacheKey(h), h)
 	}
-	assert.Equal(t, 1, len(c.m))
-	for _, h := range []string{"oauth ah-tok x", "OAuth ah-tok  x", "OAuth ah-tokx", "OAuthah-tok x",
-		"Bearer ah-tok x"} {
-		assert.Nil(t, c.lookup(h), "%q", h)
-	}
-}
-
-// TestAhAuthenticateWhitespaceSpellings checks that after a successful login,
-// the same credential with other whitespace around or before it is served
-// from the cache without asking the auth method again.
-func TestAhAuthenticateWhitespaceSpellings(t *testing.T) {
-	ahCacheTimeout(t)
-	calls := 0
-	authstSetup(t, func(string) (*user.User, time.Time, error) {
-		calls++
-		return &user.User{Username: "ah"}, time.Time{}, nil
-	})
-	for _, h := range []string{"Bearer ah-tok", "Bearer  ah-tok", " Bearer ah-tok ", "Bearer\tah-tok"} {
-		u, err := Authenticate(h)
-		assert.NoError(t, err, "%q", h)
-		assert.NotNil(t, u, "%q", h)
-	}
-	assert.Equal(t, 1, calls)
-	assert.Equal(t, 1, len(authCache.m))
+	assert.Equal(t, cacheKey("Basic x"), cacheKey("Basic x"))
 }
 
 // TestAhCacheSweepReportsOldest checks that one sweep both drops the expired

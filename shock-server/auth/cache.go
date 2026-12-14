@@ -4,10 +4,8 @@ import (
 	"crypto/sha256"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/user"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
 )
 
 // cacheMaxEntries limits the number of cached logins. When the cache is full,
@@ -32,15 +30,10 @@ type cacheValue struct {
 	user    *user.User
 }
 
-// cacheKey returns the map key for header: the sha256 of header with
-// leading and trailing whitespace removed and the whitespace between scheme
-// and credential reduced to one space, so spellings of one credential that
-// differ only there share an entry. The credential itself is used as sent.
+// cacheKey returns the map key for header: the sha256 of the header exactly
+// as sent, so that a header is served from the cache only if the same bytes
+// were accepted by an auth method before.
 func cacheKey(header string) string {
-	header = strings.TrimSpace(header)
-	if i := strings.IndexFunc(header, unicode.IsSpace); i >= 0 {
-		header = header[:i] + " " + strings.TrimLeftFunc(header[i:], unicode.IsSpace)
-	}
 	sum := sha256.Sum256([]byte(header))
 	return string(sum[:])
 }
