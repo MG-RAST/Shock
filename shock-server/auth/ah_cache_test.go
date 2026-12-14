@@ -38,6 +38,71 @@ func TestAhCacheKeyIsHash(t *testing.T) {
 	assert.Nil(t, c.lookup("OAuth "+strings.Repeat("x", 99999)))
 }
 
+// TestAhCacheKeyWhitespace checks that headers differing only in leading or
+// trailing whitespace, or in the whitespace between scheme and credential,
+// share one entry, while any other difference gives a separate entry.
+func TestAhCacheKeyWhitespace(t *testing.T) {
+	ahCacheTimeout(t)
+	c := cache{m: make(map[string]cacheValue)}
+	u := &user.User{Username: "ah"}
+	c.add("OAuth ah-tok x", u, time.Time{})
+	for _, h := range []string{" OAuth ah-tok x", "OAuth ah-tok x ", "OAuth   ah-tok x",
+		"OAuth\tah-tok x", "\t OAuth \t ah-tok x\r\n"} {
+		assert.Same(t, u, c.lookup(h), "%q", h)
+		c.add(h, u, time.Time{})
+	}
+	assert.Equal(t, 1, len(c.m))
+	for _, h := range []string{"oauth ah-tok x", "OAuth ah-tok  x", "OAuth ah-tokx", "OAuthah-tok x",
+		"Bearer ah-tok x"} {
+		assert.Nil(t, c.lookup(h), "%q", h)
+	}
+}
+
+// TestAhAuthenticateWhitespaceSpellings checks that after a successful login,
+// the same credential with other whitespace around or before it is served
+// from the cache without asking the auth method again.
+func TestAhAuthenticateWhitespaceSpellings(t *testing.T) {
+	ahCacheTimeout(t)
+	calls := 0
+	authstSetup(t, func(string) (*user.User, time.Time, error) {
+		calls++
+		return &user.User{Username: "ah"}, time.Time{}, nil
+	})
+	for _, h := range []string{"Bearer ah-tok", "Bearer  ah-tok", " Bearer ah-tok ", "Bearer\tah-tok"} {
+		u, err := Authenticate(h)
+		assert.NoError(t, err, "%q", h)
+		assert.NotNil(t, u, "%q", h)
+	}
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 1, len(authCache.m))
+}
+
+// TestAhCacheSweepReportsOldest checks that one sweep both drops the expired
+// entries and reports the oldest remaining one, which a full cache drops to
+// make room (no second scan of the map).
+func TestAhCacheSweepReportsOldest(t *testing.T) {
+	c := cache{m: make(map[string]cacheValue)}
+	ahFill(&c, 5, time.Now().Add(-time.Hour))
+	for _, h := range []string{"h0", "h3"} {
+		v := c.m[cacheKey(h)]
+		v.expires = time.Now().Add(-time.Second)
+		c.m[cacheKey(h)] = v
+	}
+	k, found := c.sweep(time.Now())
+	assert.True(t, found)
+	assert.Equal(t, cacheKey("h1"), k, "oldest unexpired entry")
+	assert.Equal(t, 3, len(c.m))
+
+	ahFill(&c, 2, time.Now())
+	for k, v := range c.m {
+		v.expires = time.Now().Add(-time.Second)
+		c.m[k] = v
+	}
+	_, found = c.sweep(time.Now())
+	assert.False(t, found, "nothing remains")
+	assert.Empty(t, c.m)
+}
+
 // ahFill fills c with n unexpired entries for headers "h0".."h<n-1>", added
 // one second apart starting at base.
 func ahFill(c *cache, n int, base time.Time) {
@@ -111,6 +176,7 @@ func TestAhCacheSweepsExpired(t *testing.T) {
 
 // TestAhRejectedLoginNotCached checks that a rejected login is not cached:
 // every request with the header is checked again, and nothing is stored.
+// This pins behaviour that already held before the cache was bounded.
 func TestAhRejectedLoginNotCached(t *testing.T) {
 	calls := 0
 	authstSetup(t, func(string) (*user.User, time.Time, error) {

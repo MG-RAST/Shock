@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/user"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // cacheMaxEntries limits the number of cached logins. When the cache is full,
@@ -16,8 +18,8 @@ const cacheMaxEntries = 10000
 const cacheSweepInterval = time.Minute
 
 // cache holds successful logins only, keyed on the sha256 of the
-// Authorization header (see cacheKey), so an entry's size does not depend on
-// the header's size.
+// Authorization header with its whitespace normalised (see cacheKey), so an
+// entry's size does not depend on the header's size.
 type cache struct {
 	sync.RWMutex
 	m         map[string]cacheValue
@@ -30,8 +32,15 @@ type cacheValue struct {
 	user    *user.User
 }
 
-// cacheKey returns the map key for header.
+// cacheKey returns the map key for header: the sha256 of header with
+// leading and trailing whitespace removed and the whitespace between scheme
+// and credential reduced to one space, so spellings of one credential that
+// differ only there share an entry. The credential itself is used as sent.
 func cacheKey(header string) string {
+	header = strings.TrimSpace(header)
+	if i := strings.IndexFunc(header, unicode.IsSpace); i >= 0 {
+		header = header[:i] + " " + strings.TrimLeftFunc(header[i:], unicode.IsSpace)
+	}
 	sum := sha256.Sum256([]byte(header))
 	return string(sum[:])
 }
@@ -80,10 +89,11 @@ func (c *cache) add(header string, u *user.User, credentialExpiry time.Time) {
 	defer c.Unlock()
 	if _, ok := c.m[k]; !ok {
 		if len(c.m) >= cacheMaxEntries || now.Sub(c.lastSweep) >= cacheSweepInterval {
-			c.sweep(now)
-		}
-		for len(c.m) >= cacheMaxEntries {
-			c.dropOldest()
+			oldestKey, found := c.sweep(now)
+			// add keeps len(c.m) <= cacheMaxEntries, so one drop is enough
+			if len(c.m) >= cacheMaxEntries && found {
+				delete(c.m, oldestKey)
+			}
 		}
 	}
 	c.m[k] = cacheValue{
@@ -94,27 +104,20 @@ func (c *cache) add(header string, u *user.User, credentialExpiry time.Time) {
 	return
 }
 
-// sweep drops all entries expired at now. The caller holds the write lock.
-func (c *cache) sweep(now time.Time) {
+// sweep drops all entries expired at now and returns the key of the
+// remaining entry added first (found is false if none remains), in one pass
+// over the map. The caller holds the write lock.
+func (c *cache) sweep(now time.Time) (oldestKey string, found bool) {
+	var oldest time.Time
 	for k, v := range c.m {
 		if !now.Before(v.expires) {
 			delete(c.m, k)
+			continue
+		}
+		if !found || v.added.Before(oldest) {
+			oldestKey, oldest, found = k, v.added, true
 		}
 	}
 	c.lastSweep = now
-}
-
-// dropOldest drops the entry added first. The caller holds the write lock.
-func (c *cache) dropOldest() {
-	var oldestKey string
-	var oldest time.Time
-	first := true
-	for k, v := range c.m {
-		if first || v.added.Before(oldest) {
-			oldestKey, oldest, first = k, v.added, false
-		}
-	}
-	if !first {
-		delete(c.m, oldestKey)
-	}
+	return
 }

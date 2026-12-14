@@ -30,9 +30,10 @@ func ahToken(signingSubject string, expiry time.Time) string {
 
 // TestAhOwnedCredentialNotPassedOn configures service tokens, BV-BRC and an
 // OAuth provider together and checks which credentials reach the OAuth
-// provider: a service secret or a token of a pinned BV-BRC issuer is decided
-// by its own method (rejected or unavailable) and never sent to the OAuth
-// provider; other tokens still are.
+// provider: a service secret or a token whose issuer is read and pinned is
+// decided by its own method (rejected or unavailable) and never sent to the
+// OAuth provider; other tokens still are, including ones that contain the
+// BV-BRC signature separator but from which no pinned issuer can be read.
 func TestAhOwnedCredentialNotPassedOn(t *testing.T) {
 	var oauthCalls atomic.Int64
 	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -95,10 +96,18 @@ func TestAhOwnedCredentialNotPassedOn(t *testing.T) {
 		{"service secret, MongoDB down", "OAuth " + secret, "unavailable", true, false},
 		{"expired token of pinned issuer", "OAuth " + ahToken(keyURL, time.Now().Add(-hour)), "invalid", false, false},
 		{"pinned issuer, key server down", "Bearer " + ahToken(keyURL, time.Now().Add(hour)), "unavailable", false, false},
+		{"pinned issuer, no expiry", "OAuth un=ah@bvbrc|tokenid=ah-1|SigningSubject=" + keyURL + "|sig=00ff", "invalid", false, false},
+		{"pinned issuer, signature not hex", "OAuth un=ah@bvbrc|tokenid=ah-1|expiry=" +
+			strconv.FormatInt(time.Now().Add(hour).Unix(), 10) + "|SigningSubject=" + keyURL + "|sig=zz", "invalid", false, false},
 		// not owned by service or BV-BRC: OAuth decides, as before
 		{"service secret", "OAuth " + secret, "ok", false, false},
 		{"plain token", "OAuth ah-plain-token", "ok", false, true},
 		{"token of an issuer that is not pinned", "OAuth " + ahToken("https://other.example/key", time.Now().Add(hour)), "ok", false, true},
+		{"token without issuer", "OAuth un=ah@bvbrc|tokenid=ah-1|sig=00ff", "ok", false, true},
+		// the issuer is not read when the signed part cannot be split off
+		{"signature separator, empty signature", "OAuth ah-plain-token|sig=", "ok", false, true},
+		{"signature separator, empty payload", "Bearer |sig=00ff", "ok", false, true},
+		{"pinned issuer, empty signature", "OAuth un=ah@bvbrc|SigningSubject=" + keyURL + "|sig=", "ok", false, true},
 	} {
 		authCache.m = make(map[string]cacheValue)
 		mongoDown = c.mongoDown

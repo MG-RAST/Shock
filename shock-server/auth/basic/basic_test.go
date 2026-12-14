@@ -204,16 +204,20 @@ func TestAuthUnknownCredentials(t *testing.T) {
 	}
 }
 
-// TestDecodeHeaderStdEncodingFirstColon checks that credentials are decoded
-// with standard base64 (whose alphabet has '+' and '/') and split at the
-// first ':' only, so a password may contain ':' (RFC 7617).
-func TestDecodeHeaderStdEncodingFirstColon(t *testing.T) {
+// TestDecodeHeaderBothAlphabetsFirstColon checks that credentials are
+// decoded with standard base64 (whose alphabet has '+' and '/') or with the
+// URL-safe alphabet ('-' and '_'), and split at the first ':' only, so a
+// password may contain ':' (RFC 7617).
+func TestDecodeHeaderBothAlphabetsFirstColon(t *testing.T) {
 	for _, c := range []struct{ header, username, password string }{
 		{"Basic YWhfdXNlcjpwYXNzOndvcmQ=", "ah_user", "pass:word"}, // ah_user:pass:word
 		{"Basic YWhfdXNlcjo6", "ah_user", ":"},                     // ah_user::
 		{"Basic YWhfdXNlcjo=", "ah_user", ""},                      // ah_user:
-		{"Basic YWhfdXNlcjpwPnc/ZH5+", "ah_user", "p>w?d~~"},       // base64 has '/' and '+'
-		{"Basic YWhfdXNlcjo/Pz4+fn4=", "ah_user", "??>>~~"},        // base64 has '/' and '+'
+		{"Basic YWhfdXNlcjpwPnc/ZH5+", "ah_user", "p>w?d~~"},       // standard: '/' and '+'
+		{"Basic YWhfdXNlcjo/Pz4+fn4=", "ah_user", "??>>~~"},        // standard: '/' and '+'
+		{"Basic YWhfdXNlcjpwPnc_ZH5-", "ah_user", "p>w?d~~"},       // URL-safe: '_' and '-'
+		{"Basic YWhfdXNlcjo_Pz4-fn4=", "ah_user", "??>>~~"},        // URL-safe: '_' and '-'
+		{"Basic YWhfdXNlcjo_Oj4-", "ah_user", "?:>>"},              // URL-safe, ':' in password
 	} {
 		username, password, err := basic.DecodeHeader(c.header)
 		if assert.NoError(t, err, c.header) {
@@ -222,9 +226,11 @@ func TestDecodeHeaderStdEncodingFirstColon(t *testing.T) {
 		}
 	}
 
-	// the URL-safe alphabet ('-' and '_') is not standard base64
-	_, _, err := basic.DecodeHeader("Basic YWhfdXNlcjpwPnc_ZH5-")
-	assert.Error(t, err)
+	// one header may not mix the two alphabets, and must be base64
+	for _, h := range []string{"Basic YWhfdXNlcjpwPnc/ZH5-", "Basic YWhfdXNlcjp!"} {
+		_, _, err := basic.DecodeHeader(h)
+		assert.Error(t, err, h)
+	}
 }
 
 // TestAuthPasswordWithColon checks that the full password, including any

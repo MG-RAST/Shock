@@ -30,13 +30,18 @@ func SetVerifier(v *Verifier) { verifier = v }
 
 // Auth returns the user named by a valid BV-BRC token in header and the
 // token's expiry. Errors: ErrNotBVBRC when the header is not a BV-BRC token,
-// e.ErrInvalidCredentials when its issuer is not pinned,
-// e.ErrCredentialsRejected when it fails verification, and an error
+// e.ErrInvalidCredentials when no pinned issuer can be read from it
+// (malformed, or issuer not pinned), and, only for a token of a pinned
+// issuer, e.ErrCredentialsRejected when it fails verification and an error
 // wrapping e.ErrAuthUnavailable when the issuer key or MongoDB fails.
 func Auth(header string) (*user.User, time.Time, error) {
 	token, ok := tokenFromHeader(header)
 	if !ok {
 		return nil, time.Time{}, ErrNotBVBRC
+	}
+	if !verifier.issuerPinned(token) {
+		// no pinned issuer: another method may know the token
+		return nil, time.Time{}, e.ErrInvalidCredentials
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -61,6 +66,17 @@ func Auth(header string) (*user.User, time.Time, error) {
 		return nil, time.Time{}, fmt.Errorf("(bvbrc) MongoDB: %w: %w", e.ErrAuthUnavailable, err)
 	}
 	return u, vt.Expiry, nil
+}
+
+// issuerPinned reports whether the SigningSubject of token, read the way
+// Verify reads it, is in v's allow-list. It makes no network call.
+func (v *Verifier) issuerPinned(token string) bool {
+	payload, _, err := splitSignedPayload(token)
+	if err != nil {
+		return false
+	}
+	_, ok := v.allowlist[parseFieldsFirstWins(payload)["SigningSubject"]]
+	return ok
 }
 
 // tokenFromHeader extracts the token from "OAuth <token>" or
