@@ -69,14 +69,17 @@ func authstClass(err error) string {
 
 // TestAuthenticatePrecedence pins the order: success, rejection by the
 // method owning the credential format, unavailable, invalid, unrecognised.
+// A rejection by the owning method also ends the search.
 func TestAuthenticatePrecedence(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		methods []authMethod
 		want    string
 	}{
-		{"success wins over outage and rejection",
-			[]authMethod{authstFail(e.ErrCredentialsRejected), authstFail(authstDown), authstOK("u")}, "ok"},
+		{"success wins over outage and non-owner rejection",
+			[]authMethod{authstFail(authstBadToken), authstFail(authstDown), authstOK("u")}, "ok"},
+		{"owner rejection ends the search",
+			[]authMethod{authstFail(e.ErrCredentialsRejected), authstFail(authstDown), authstOK("u")}, "invalid"},
 		{"owner rejection wins over outage",
 			[]authMethod{authstFail(authstDown), authstFail(e.ErrCredentialsRejected)}, "invalid"},
 		{"owner rejection wins over outage (other order)",
