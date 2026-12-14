@@ -34,6 +34,24 @@ func noExpiry(f func(string) (*user.User, error)) authMethod {
 	}
 }
 
+// errOwnerUnavailable marks an error of a method wrapped with exclusive: the
+// credential is that method's, but it could not be checked.
+var errOwnerUnavailable = errors.New("credential could not be checked by the method that owns its format")
+
+// exclusive wraps a method that recognises its own credentials by their
+// shape (a service secret's prefix, a token signed by a pinned BV-BRC
+// issuer). When such a method cannot check a credential, Authenticate asks
+// no other method, so the credential is not sent to another provider.
+func exclusive(f authMethod) authMethod {
+	return func(h string) (*user.User, time.Time, error) {
+		u, expires, err := f(h)
+		if err != nil && errors.Is(err, e.ErrAuthUnavailable) {
+			err = fmt.Errorf("%w: %w", errOwnerUnavailable, err)
+		}
+		return u, expires, err
+	}
+}
+
 // Initialize _
 func Initialize() error {
 	authCache = cache{m: make(map[string]cacheValue)}
@@ -42,10 +60,10 @@ func Initialize() error {
 		if err := service.Load(conf.AUTH_SERVICE_TOKENS_FILE); err != nil {
 			return err
 		}
-		authMethods = append(authMethods, service.Auth)
+		authMethods = append(authMethods, exclusive(service.Auth))
 	}
 	if conf.AUTH_BVBRC {
-		authMethods = append(authMethods, bvbrc.Auth)
+		authMethods = append(authMethods, exclusive(bvbrc.Auth))
 	}
 	if len(conf.AUTH_OAUTH) > 0 {
 		authMethods = append(authMethods, noExpiry(oauth.Auth))
@@ -70,11 +88,15 @@ var (
 	ErrInvalidCredentials = e.ErrInvalidCredentials
 )
 
-// Authenticate returns the user for header. If no method accepts it, the
+// Authenticate returns the user for header. Methods are asked in order; once
+// the method that owns the credential's format has rejected it
+// (e.ErrCredentialsRejected) or, for a method wrapped with exclusive, could
+// not check it, no further method is asked. If no method accepts it, the
 // error is ErrInvalidCredentials when a method that owns the credential's
 // format rejected it (even if another method was unavailable), else
 // ErrUnavailable when a method could not check it, else
 // ErrInvalidCredentials when a method rejected it, else e.InvalidAuth.
+// Only successful logins are cached.
 func Authenticate(header string) (u *user.User, err error) {
 	u = authCache.lookup(header)
 	if u != nil {
@@ -106,6 +128,11 @@ func Authenticate(header string) (u *user.User, err error) {
 			}
 			// log actual error, return consistant invalid auth to user
 			logger.Error("Err@auth.Authenticate: " + err.Error())
+			if rejected || errors.Is(err, errOwnerUnavailable) {
+				// the credential belongs to this method; do not pass
+				// it on to another one
+				break
+			}
 			continue
 		}
 

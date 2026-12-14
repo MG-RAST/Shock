@@ -2,6 +2,7 @@ package bvbrc
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -12,8 +13,9 @@ import (
 
 // TestAuthStatusClass pins how Auth classifies failures: a token from a
 // pinned issuer that fails verification is rejected by its owner (wins over
-// other methods' outages), one from an unpinned issuer is only invalid, and
-// a key server or MongoDB failure is unavailable.
+// other methods' outages), one from which no pinned issuer can be read
+// (unpinned, missing, or signed part not separable) is only invalid, and a
+// key server or MongoDB failure is unavailable.
 func TestAuthStatusClass(t *testing.T) {
 	user.MockSetMongoInfo = func(u *user.User) error { return nil }
 	t.Cleanup(func() { user.MockSetMongoInfo = nil })
@@ -39,6 +41,11 @@ func TestAuthStatusClass(t *testing.T) {
 		{"expired", mintTestToken(t, priv, expF, expO), true},
 		{"name without realm", mintTestToken(t, priv, norealmF, norealmO), true},
 		{"unpinned issuer", mintTestToken(t, priv, otherF, otherO), false},
+		{"empty signature", "un=alice@bvbrc|SigningSubject=" + srv.URL + "|sig=", false},
+		{"empty payload", "|sig=00ff", false},
+		{"no issuer", "un=alice@bvbrc|tokenid=t|sig=00ff", false},
+		{"pinned issuer, signature not hex", "un=alice@bvbrc|tokenid=t|expiry=" +
+			strconv.FormatInt(expiry.Unix(), 10) + "|SigningSubject=" + srv.URL + "|sig=zz", true},
 	} {
 		_, _, err := Auth("OAuth " + c.token)
 		if assert.Error(t, err, c.name) {
