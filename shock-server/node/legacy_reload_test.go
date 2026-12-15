@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -294,5 +295,23 @@ func TestMigB4ReloadErrors(t *testing.T) {
 	}
 	if _, err := node.Load(id); err == nil {
 		t.Fatal("corrupt sidecar stored")
+	}
+
+	// the sidecar of another node in this directory is refused
+	other := node.New("")
+	migB4Cleanup(t, other.Id)
+	if err := other.Mkdir(); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Save(); err != nil {
+		t.Fatal(err)
+	}
+	foreign := migB4Read(t, filepath.Join(migB4NodeDir(other.Id), other.Id+".bson"))
+	os.WriteFile(filepath.Join(dir, id+".bson"), foreign, 0644)
+	if _, err := node.ReloadNode(dir); err == nil || !strings.Contains(err.Error(), "is the document of node") {
+		t.Fatalf("sidecar of another node: %v", err)
+	}
+	if _, err := node.Load(id); err == nil {
+		t.Fatal("sidecar of another node stored under this id")
 	}
 }

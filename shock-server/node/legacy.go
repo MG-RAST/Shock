@@ -292,6 +292,10 @@ func ReloadNode(path string) (steps []string, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", sidecar, err)
 	}
+	if n.Id != id {
+		// a sidecar copied or restored into the directory of another node
+		return nil, fmt.Errorf("%s: is the document of node %q, not of %s", sidecar, n.Id, id)
+	}
 	if steps, err = UpgradeLegacy(n, info, path); err != nil {
 		return nil, err
 	}

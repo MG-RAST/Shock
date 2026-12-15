@@ -228,6 +228,11 @@ var (
 	// (CheckAutoUploadRelease, node.releaseLocalData)
 	AUTO_UPLOAD_RELEASE bool
 
+	// with auto_upload to an S3 default location, also upload the node
+	// archive <id>.node.zip (indexes, subset definition, node document) of
+	// every node (node.InitNodeArchives)
+	AUTO_UPLOAD_NODE_DIR bool
+
 	// delete the object of a deleted or expired node at its S3 locations
 	// (node.Delete, node.InitRemoteDeletes)
 	DELETE_REMOTE bool
@@ -417,7 +422,7 @@ func Print() {
 		fmt.Printf("##### Cache #####\nhost_mode:\t%s\ncache_ttl:\t%s\ncache_high_watermark:\t%d%%\ncache_low_watermark:\t%d%%\n\n", HOST_MODE, CACHE_TTL, CACHE_HIGH_WATERMARK, CACHE_LOW_WATERMARK)
 	}
 	if AUTO_UPLOAD {
-		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\nauto_upload_release:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, AUTO_UPLOAD_RELEASE, DEFAULT_LOCATION, UPLOAD_WORKERS)
+		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\nauto_upload_release:\t%t\nauto_upload_node_dir:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, AUTO_UPLOAD_RELEASE, AUTO_UPLOAD_NODE_DIR, DEFAULT_LOCATION, UPLOAD_WORKERS)
 	}
 	if DELETE_REMOTE {
 		fmt.Printf("##### Remote delete #####\ndelete_remote:\t%t\n\n", DELETE_REMOTE)
@@ -528,6 +533,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddBool(&DOWNLOAD_POST, false, "Uploads", "download_post", "", "allow download_post (server sends node files to a remote URL)")
 	c_store.AddBool(&AUTO_UPLOAD, false, "Cache", "auto_upload", "", "enable automatic upload to remote location after file upload")
 	c_store.AddBool(&AUTO_UPLOAD_RELEASE, false, "Cache", "auto_upload_release", "", "after a verified auto-upload, keep the local data file only as a cached copy in cache_path (needs auto_upload, an S3 default_location and cache_path)")
+	c_store.AddBool(&AUTO_UPLOAD_NODE_DIR, true, "Cache", "auto_upload_node_dir", "", "with auto_upload to an S3 default_location, also upload <id>.node.zip (idx/, <id>.subset.idx, <id>.bson) of every node and upload it again when it changes")
 	c_store.AddString(&DEFAULT_LOCATION, "", "Cache", "default_location", "", "location ID for auto-upload target")
 	c_store.AddBool(&DELETE_REMOTE, false, "Cache", "delete_remote", "", "when a node is deleted or expires, delete its object <id>.data at the S3 locations where it is stored, in the background (not for copy/subset/virtual nodes, nodes whose data file other nodes use, or locations with KeepOnNodeDelete: true)")
 	c_store.AddInt(&UPLOAD_WORKERS, 4, "Cache", "upload_workers", "", "number of concurrent upload workers")

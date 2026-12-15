@@ -156,6 +156,49 @@ func TestMigB4ReloadDBRecordsVersionsFirst(t *testing.T) {
 	}
 }
 
+// TestReloadDBRecreatesWorkerIndexes checks that re-initializing the database
+// creates the indexes that the remote delete worker and the node archive
+// worker read their collections through: both were started before the drop,
+// and their hinted queries fail without the index.
+func TestReloadDBRecreatesWorkerIndexes(t *testing.T) {
+	host := os.Getenv("SHOCK_TEST_MONGO")
+	if host == "" {
+		t.Skip("needs MongoDB: set SHOCK_TEST_MONGO=host:port")
+	}
+	conf.MONGODB_HOSTS = host
+	conf.MONGODB_DATABASE = "shock_reload_unit_test"
+	if err := db.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Drop() })
+	if err := reloadDB(); err != nil {
+		t.Fatal(err)
+	}
+	for coll, want := range map[string]string{"RemoteDeletes": "next_try_1", "NodeArchives": "dirty_since_1"} {
+		ctx, cancel := db.Ctx()
+		cur, err := db.Collection(coll).Indexes().List(ctx)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		var specs []struct {
+			Name string `bson:"name"`
+		}
+		err = cur.All(ctx, &specs)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, s := range specs {
+			found = found || s.Name == want
+		}
+		if !found {
+			t.Errorf("%s: index %s missing after reloadDB, have %v", coll, want, specs)
+		}
+	}
+}
+
 // TestReloadWalkReportsUnreadablePaths checks that a path the walk cannot
 // read is reported as failed instead of being skipped silently.
 func TestReloadWalkReportsUnreadablePaths(t *testing.T) {

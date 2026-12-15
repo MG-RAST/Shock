@@ -187,7 +187,15 @@ func HasAttributeField(a string) bool {
 
 func dbDelete(q db.M) error { return store.Delete(q) }
 
-func dbUpsert(n *Node) error { return store.Upsert(n) }
+// dbUpsert stores n and, if that worked, marks it for the upload of its node
+// archive (markArchiveDirty), which never fails the save.
+func dbUpsert(n *Node) error {
+	if err := store.Upsert(n); err != nil {
+		return err
+	}
+	markArchiveDirty(n.Id)
+	return nil
+}
 
 func dbFind(q db.M, results *Nodes, order string, options map[string]int) (count int, err error) {
 	limit, hasLimit := options["limit"]

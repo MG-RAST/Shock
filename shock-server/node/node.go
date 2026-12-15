@@ -287,6 +287,12 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 		} else {
 			node.Rmdir()
 		}
+		return
+	}
+	// a subset node consists of its node directory alone, a virtual node's
+	// index over the combined file lives only there
+	if node.Type == "subset" || node.File.Virtual {
+		WakeNodeArchive(node.Id)
 	}
 
 	return
@@ -772,9 +778,11 @@ func (node *Node) delete(expiredOnly bool) (deleted bool, err error) {
 	}
 
 	// [Cache] delete_remote: the records of the remote deletes are written
-	// before the node record goes; never fails the delete
+	// before the node record goes; never fails the delete. The node archive
+	// belongs to this id alone, also after a hand-over.
 	if conf.DELETE_REMOTE {
 		node.queueRemoteDeletes(refs, newOwner)
+		node.queueArchiveDeletes()
 	}
 
 	err = dbDelete(db.M{"id": node.Id})
@@ -787,6 +795,7 @@ func (node *Node) delete(expiredOnly bool) (deleted bool, err error) {
 		}
 		return
 	}
+	forgetNodeArchive(node.Id)
 	err = node.Rmdir()
 	if err != nil {
 		logger.Debug(2, "(Node->Delete) we failed to delete %s from disk: %s", node.Id, err.Error())
@@ -912,6 +921,7 @@ func (node *Node) InstallIndex(name string, tmpPath string, info *IdxInfo) (err 
 		}
 		return err
 	}
+	WakeNodeArchive(node.Id)
 	return nil
 }
 
@@ -923,7 +933,9 @@ func (node *Node) DeleteIndex(indextype string) (err error) {
 	if err = os.Remove(IndexFilePath); err != nil {
 		return
 	}
-	err = node.Save()
+	if err = node.Save(); err == nil {
+		WakeNodeArchive(node.Id)
+	}
 	return
 }
 

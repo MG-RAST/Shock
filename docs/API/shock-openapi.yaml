@@ -272,6 +272,34 @@ paths:
           description: OK
       tags:
         - node
+    put:
+      summary: mark every node for the upload of its node archive (admin only)
+      description: |
+        With `?archive_all`, marks every node in the collection `NodeArchives` so that the background worker of
+        `[Cache] auto_upload_node_dir` uploads its node archive `<id>.node.zip` (see caching_and_data_migration.md).
+        Node ids are read 1000 at a time; an existing mark keeps its time. Works also while node archives are off.
+        Any other `PUT /node` answers 501.
+
+        `curl -X PUT -u <admin>:<password> "http://<host>[:<port>]/node?archive_all"`
+      parameters:
+      - in: query
+        name: archive_all
+        description: "mark every node for the upload of its node archive"
+        schema:
+          type: boolean
+        required: true
+        allowEmptyValue: true
+      responses:
+        '200':
+          description: 'OK, data: {"marked": <number of nodes marked>}'
+        '401':
+          description: not authenticated, or not an admin
+        '500':
+          description: database error; data says how many nodes were marked before it
+        '501':
+          description: PUT /node without archive_all
+      tags:
+        - node
     
   '/node/{nodeId}':
     get:

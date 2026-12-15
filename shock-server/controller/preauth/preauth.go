@@ -223,7 +223,7 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, creator 
 			} else {
 				idx := index.New()
 				fullRange := "1-" + strconv.FormatInt(n.Subset.Index.TotalUnits, 10)
-				recSlice, err := idx.Range(fullRange, n.Path()+"/"+n.Id+".subset.idx", n.Subset.Index.TotalUnits)
+				recSlice, err := idx.Range(fullRange, n.SubsetIndexFile(), n.Subset.Index.TotalUnits)
 				if err != nil {
 					fetchError(w, r, http.StatusInternalServerError, "(index.Range) node "+nid+": "+err.Error())
 					return

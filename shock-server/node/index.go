@@ -126,7 +126,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 			return
 		}
 		defer os.Remove(subsetTmp) // no-op once installed
-		count, subsetSize, err = index.CreateSubsetIndex(&idxer, subsetTmp, n.IndexPath()+"/"+subset.ParentIndex+".idx", indexFormat, parent.TotalUnits)
+		count, subsetSize, err = index.CreateSubsetIndex(&idxer, subsetTmp, n.IndexFile(subset.ParentIndex), indexFormat, parent.TotalUnits)
 		if err != nil {
 			return
 		}
@@ -143,7 +143,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 		defer f.Close()
 		var idxer index.Indexer
 		if n.Type == "subset" {
-			idxer = newIndexer(f, n.Type, n.Subset.Index.Format, n.IndexPath()+"/"+n.Subset.Parent.IndexName+".idx")
+			idxer = newIndexer(f, n.Type, n.Subset.Index.Format, n.IndexFile(n.Subset.Parent.IndexName))
 		} else {
 			idxer = newIndexer(f, n.Type, "", "")
 		}
@@ -209,6 +209,7 @@ func AsyncIndexer(idxType string, nid string, colNum int, subset *SubsetIndexPar
 		if err != nil {
 			return
 		}
+		WakeNodeArchive(nid)
 	}
 
 	locker.IndexLockMgr.Remove(nid, idxType)

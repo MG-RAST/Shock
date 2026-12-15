@@ -48,9 +48,12 @@ func (m *rdelMem) add(id string, t remoteDeleteTarget, now time.Time) error {
 	bucket, url := t.Bucket, t.URL
 	if r := m.recs[rdelKey(id, t.Location)]; r != nil {
 		r.NextTry, r.Bucket, r.URL = now, &bucket, &url
+		if !contains(r.Objects, t.objectName(id)) {
+			r.Objects = append(r.Objects, t.objectName(id))
+		}
 		return nil
 	}
-	m.recs[rdelKey(id, t.Location)] = &remoteDelete{NodeId: id, Location: t.Location, Bucket: &bucket, URL: &url, Queued: now, NextTry: now}
+	m.recs[rdelKey(id, t.Location)] = &remoteDelete{NodeId: id, Location: t.Location, Bucket: &bucket, URL: &url, Objects: []string{t.objectName(id)}, Queued: now, NextTry: now}
 	return nil
 }
 
