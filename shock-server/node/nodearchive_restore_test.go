@@ -53,7 +53,7 @@ func na2Env(t *testing.T) *na2R {
 		restoreNotBefore = map[string]time.Time{}
 		restoreMu.Unlock()
 	})
-	s3DownloadArchive = func(name string, path string, lc *conf.LocationConfig) (string, error) {
+	s3DownloadArchive = func(name string, path string, lc *conf.LocationConfig, _ time.Duration) (string, error) {
 		r.dmu.Lock()
 		r.downloads = append(r.downloads, name+"@"+lc.ID)
 		hold, started := r.hold, r.started
@@ -459,8 +459,9 @@ func TestNaRestoreOneDownloadForConcurrentReaders(t *testing.T) {
 	assert.Equal(t, 1, r.downloadCount())
 }
 
-// An archive is not downloaded again for a file it does not hold; it is for
-// a file it holds that has gone again.
+// An archive is not downloaded for a file it does not hold: not after this
+// process uploaded it (the entry names are known), and after a restart only
+// once. It is for a file it holds that has gone again.
 func TestNaRestoreNotAgainForFilesNotInArchive(t *testing.T) {
 	r := na2Env(t)
 	id := uid("na2-again")
@@ -468,6 +469,14 @@ func TestNaRestoreNotAgainForFilesNotInArchive(t *testing.T) {
 	na2Upload(t)
 	n.Indexes["line"] = &IdxInfo{Type: "line", TotalUnits: 1}
 
+	n.IndexFile("line")
+	assert.Zero(t, r.downloadCount(), "uploaded by this process: known not to hold it")
+	assert.Empty(t, r.logged())
+
+	// after a restart nothing is known
+	restoreMu.Lock()
+	restoredArchives = map[string]restoredArchive{}
+	restoreMu.Unlock()
 	n.IndexFile("line")
 	assert.Equal(t, 1, r.downloadCount())
 	if assert.Len(t, r.logged(), 1) {
@@ -481,6 +490,77 @@ func TestNaRestoreNotAgainForFilesNotInArchive(t *testing.T) {
 	assert.Equal(t, 2, r.downloadCount())
 	_, err := os.Stat(filepath.Join(n.IndexPath(), "record.idx"))
 	assert.NoError(t, err)
+}
+
+// An index directory that is a symlink to the node's cache index directory:
+// the files are restored through it.
+func TestNaRestoreThroughCacheIdxSymlink(t *testing.T) {
+	r := na2Env(t)
+	id := uid("na2-cache-idx")
+	n := na2Indexed(t, id)
+	na2Upload(t)
+	mustOK(t, os.RemoveAll(n.IndexPath()))
+	cacheIdx := filepath.Join(uuid2CachePath(id), "idx")
+	mustOK(t, os.MkdirAll(cacheIdx, 0700))
+	mustOK(t, os.Symlink(cacheIdx, n.IndexPath()))
+
+	_, _, err := index.New().Part("1", n.IndexFile("record"), 2)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, r.downloadCount())
+	_, err = os.Stat(filepath.Join(cacheIdx, "record.idx"))
+	assert.NoError(t, err)
+}
+
+// The pass is not held up by a file the node should have but the uploaded
+// archive does not hold (an index whose build failed), nor when the recorded
+// archive is not in the bucket any more: there is nothing to lose.
+func TestNaPassNotBlockedWithoutSomethingToLose(t *testing.T) {
+	r := na2Env(t)
+	id := uid("na2-nothing-to-lose")
+	n := na2Indexed(t, id)
+	n.Indexes["line"] = &IdxInfo{Type: "line"} // never built
+	mustOK(t, n.Save())
+	na2Upload(t)
+
+	save := func() {
+		n.Attributes = map[string]interface{}{"t": time.Now().UnixNano()}
+		mustOK(t, n.Save())
+	}
+	save()
+	done, err := RunNodeArchives(time.Now().Add(2 * time.Minute))
+	assert.NoError(t, err)
+	assert.Equal(t, 1, done, "names known from the upload")
+	assert.Zero(t, r.downloadCount())
+
+	// after a restart: one download shows that the archive does not hold it
+	restoreMu.Lock()
+	restoredArchives = map[string]restoredArchive{}
+	restoreMu.Unlock()
+	save()
+	done, err = RunNodeArchives(time.Now().Add(2 * time.Minute))
+	assert.NoError(t, err)
+	assert.Equal(t, 1, done)
+	assert.Equal(t, 1, r.downloadCount())
+
+	// the object is gone and so is record.idx: uploaded without it
+	restoreMu.Lock()
+	restoredArchives = map[string]restoredArchive{}
+	restoreMu.Unlock()
+	mustOK(t, os.RemoveAll(n.IndexPath()))
+	r.b.mu.Lock()
+	delete(r.b.objects, id+".node.zip")
+	r.b.mu.Unlock()
+	prev := s3DownloadArchive
+	s3DownloadArchive = func(string, string, *conf.LocationConfig, time.Duration) (string, error) {
+		return "", errors.New("exit status 1: An error occurred (404) when calling the HeadObject operation: Not Found")
+	}
+	defer func() { s3DownloadArchive = prev }()
+	save()
+	done, err = RunNodeArchives(time.Now().Add(2 * time.Minute))
+	assert.NoError(t, err)
+	assert.Equal(t, 1, done)
+	_, ok := r.b.object(id + ".node.zip")
+	assert.True(t, ok, "uploaded again")
 }
 
 // The other entry points: IndexFiles (index download zip) restores the
@@ -640,7 +720,7 @@ func TestNaPassKeepsArchiveWithFilesMissingLocally(t *testing.T) {
 	uploads := len(r.b.uploads)
 	mustOK(t, os.RemoveAll(n.IndexPath()))
 	failing := s3DownloadArchive
-	s3DownloadArchive = func(string, string, *conf.LocationConfig) (string, error) {
+	s3DownloadArchive = func(string, string, *conf.LocationConfig, time.Duration) (string, error) {
 		return "", errors.New("exit status 1: the store does not answer")
 	}
 

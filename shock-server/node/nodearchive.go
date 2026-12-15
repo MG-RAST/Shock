@@ -119,8 +119,8 @@ var (
 	// handled are left out of its later reads (nodeArchiveStore.due).
 	archivePassSkipMax = 50000
 	// archiveScriptTimeout bounds one run of the upload script for a node
-	// archive (S3UploadObject) and of the download script for a restore
-	// (restoreNodeArchive).
+	// archive (S3UploadObject) and of the download script for a restore by
+	// the worker (archiveWouldLose).
 	archiveScriptTimeout = 10 * time.Minute
 	// archiveBackoff is the wait after the first failed attempt; it doubles
 	// with every further one, up to archiveMaxBackoff.
@@ -508,32 +508,67 @@ func buildNodeArchive(id string) (path string, sum string, size int64, err error
 	return f.Name(), fmt.Sprintf("%x", h.Sum(nil)), n.n, nil
 }
 
-// archiveWouldLose returns the files that node has by its record (archiveFiles)
-// but that are missing locally, could not be restored from its uploaded
-// archive with the sha256 sum, and may be in that archive: an archive built
-// now would lose them. Files that the archive is known not to hold are not
-// returned (there is nothing to lose).
+// archiveWouldLose returns the files that node has by its record
+// (archiveFiles), that are missing locally and that an archive built now
+// would lose: the uploaded archive with the sha256 sum holds them, or may
+// hold them (it could not be downloaded). They are restored from it first.
+// A file is not returned if that archive is known not to hold it, or if the
+// archive is not at its location any more (errArchiveNotThere: nothing to
+// lose).
 func archiveWouldLose(node *Node, sum string) (lost []string) {
 	expected := node.archiveFiles()
 	missing := missingFiles(expected)
 	if len(missing) == 0 {
 		return nil
 	}
-	restoreArchiveFiles(node.Id, expected, missing...)
-	missing = missingFiles(missing)
-	if len(missing) == 0 {
+	holds := func(p string) (held bool, known bool) {
+		restoreMu.Lock()
+		defer restoreMu.Unlock()
+		a, seen := restoredArchives[node.Id]
+		if !seen || a.sha256 != sum {
+			return false, false
+		}
+		return a.names[archiveEntryName(node.Id, p)], true
+	}
+	need := false
+	for _, p := range missing {
+		if held, known := holds(p); held || !known {
+			need = true
+		}
+	}
+	if !need {
 		return nil
 	}
-	restoreMu.Lock()
-	known, seen := restoredArchives[node.Id]
-	restoreMu.Unlock()
-	for _, p := range missing {
-		if seen && known.sha256 == sum && !known.names[archiveEntryName(node.Id, p)] {
-			continue
+	if err := restoreFiles(node.Id, expected, missing, true); errors.Is(err, errArchiveNotThere) {
+		return nil
+	}
+	for _, p := range missingFiles(missing) {
+		if held, known := holds(p); held || !known {
+			lost = append(lost, p)
 		}
-		lost = append(lost, p)
 	}
 	return lost
+}
+
+// rememberArchiveNames records the entry names of the archive at path with
+// the sha256 sum, uploaded for node id: what it does not hold needs no
+// download to find out (restoreNodeArchive, archiveWouldLose).
+func rememberArchiveNames(id string, path string, sum string) {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return
+	}
+	defer zr.Close()
+	names := map[string]bool{}
+	for _, f := range zr.File {
+		names[f.Name] = true
+	}
+	restoreMu.Lock()
+	if len(restoredArchives) >= restoredMax {
+		restoredArchives = map[string]restoredArchive{}
+	}
+	restoredArchives[id] = restoredArchive{sha256: sum, names: names}
+	restoreMu.Unlock()
 }
 
 // processNodeArchive handles record r at now with the default location lc
@@ -598,11 +633,12 @@ func processNodeArchive(r nodeArchive, lc *conf.LocationConfig, now time.Time) (
 	}
 	etag, err := s3UploadArchive(archiveObjectName(id), path, lc)
 	if err != nil {
-		// A failure of this object alone (not confirmed, not finished in
-		// time) does not end the pass for the other nodes; any other one
-		// does (the store may be unreachable).
-		return fail(err, !errors.Is(err, errS3Unverifiable) && !errors.Is(err, errArchiveScriptTimeout))
+		// An upload that did not finish in time is a failure of this
+		// object alone and does not end the pass for the other nodes; any
+		// other one does (the store may be unreachable or not confirm).
+		return fail(err, !errors.Is(err, errArchiveScriptTimeout))
 	}
+	rememberArchiveNames(id, path, sum)
 	uploaded := time.Now()
 	return recordNodeArchive(id, r.Saves, &nodeArchive{Id: id, Location: lc.ID, Bucket: bucket, URL: url,
 		Sha256: sum, Size: size, ETag: etag, UploadedAt: &uploaded})
@@ -841,11 +877,15 @@ func InitNodeArchives() (stop func()) {
 		}
 		return nil
 	}
-	// temporary files of a run that was stopped while it built or restored one
+	// temporary files of a run that was stopped while it built or restored
+	// one, by their age
 	for _, pattern := range []string{"node-archive-*.zip", "node-restore-*.zip"} {
 		old, _ := filepath.Glob(filepath.Join(conf.PATH_DATA, "temp", pattern))
 		for _, f := range old {
-			os.Remove(f)
+			// not one in use by another server on the same data directory
+			if fi, err := os.Stat(f); err == nil && time.Since(fi.ModTime()) > time.Hour {
+				os.Remove(f)
+			}
 		}
 	}
 	archiveWake = make(chan string, archiveWakeSize)

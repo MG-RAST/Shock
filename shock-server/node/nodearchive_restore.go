@@ -52,10 +52,14 @@ var restoreDownloadTimeout = 2 * time.Minute
 var restoreRetryAfter = 5 * time.Minute
 
 // s3DownloadArchive downloads a node archive into path (s3DownloadObject,
-// bounded by restoreDownloadTimeout); replaced in tests.
-var s3DownloadArchive = func(name string, path string, lc *conf.LocationConfig) (string, error) {
-	return s3DownloadObject(name, path, lc, restoreDownloadTimeout)
+// stopped after timeout); replaced in tests.
+var s3DownloadArchive = func(name string, path string, lc *conf.LocationConfig, timeout time.Duration) (string, error) {
+	return s3DownloadObject(name, path, lc, timeout)
 }
+
+// errArchiveNotThere: the object of a recorded node archive is not at its
+// location, or is not the archive of the record (size, sha256).
+var errArchiveNotThere = errors.New("the recorded archive is not at the location")
 
 var (
 	// restoreMu guards restoring, restoredArchives and restoreNotBefore.
@@ -115,15 +119,24 @@ func archiveEntryName(id string, p string) string {
 // the node for restoreRetryAfter. A failure is logged; the caller then opens
 // its file as before.
 func restoreArchiveFiles(id string, allowed []string, paths ...string) {
+	restoreFiles(id, allowed, paths, false)
+}
+
+// restoreFiles is restoreArchiveFiles for a request (forWorker false) or for
+// the archive worker (forWorker true: the pause after a restore that left
+// files missing does not apply, and the download may take
+// archiveScriptTimeout). err is the error of the restore, also returned (and
+// not only logged) so that the worker can tell why files are still missing.
+func restoreFiles(id string, allowed []string, paths []string, forWorker bool) (err error) {
 	if len(missingFiles(paths)) == 0 || !archiveEnabled() {
-		return
+		return nil
 	}
 	var ch chan struct{}
 	for {
 		restoreMu.Lock()
-		if until, wait := restoreNotBefore[id]; wait && time.Now().Before(until) {
+		if until, wait := restoreNotBefore[id]; wait && !forWorker && time.Now().Before(until) {
 			restoreMu.Unlock()
-			return
+			return nil
 		}
 		running, busy := restoring[id]
 		if !busy {
@@ -135,7 +148,7 @@ func restoreArchiveFiles(id string, allowed []string, paths ...string) {
 		restoreMu.Unlock()
 		<-running
 		if len(missingFiles(paths)) == 0 {
-			return
+			return nil
 		}
 	}
 	defer func() {
@@ -155,19 +168,23 @@ func restoreArchiveFiles(id string, allowed []string, paths ...string) {
 	// a restore that ended right before may have put them back
 	missing := missingFiles(paths)
 	if len(missing) == 0 {
-		return
+		return nil
 	}
+	// by entry name: the index directory may be a symlink into the cache
 	want := map[string]bool{}
-	for _, p := range allowed {
-		want[p] = true
+	for _, p := range append(append([]string{}, allowed...), paths...) {
+		if name := archiveEntryName(id, p); name != "" {
+			want[name] = true
+		}
 	}
-	for _, p := range paths {
-		want[p] = true
+	timeout := restoreDownloadTimeout
+	if forWorker {
+		timeout = archiveScriptTimeout
 	}
-	restored, unpacked, err := restoreNodeArchive(id, missing, want)
+	restored, unpacked, err := restoreNodeArchive(id, missing, want, timeout)
 	if err != nil {
 		naErrorf("(NodeArchive) node %s: %s missing locally, not restored from the archive %s: %s", id, strings.Join(missing, ", "), archiveObjectName(id), err.Error())
-		return
+		return err
 	}
 	if restored > 0 {
 		naInfof("(NodeArchive) node %s: restored %d file(s) from the archive %s", id, restored, archiveObjectName(id))
@@ -175,6 +192,7 @@ func restoreArchiveFiles(id string, allowed []string, paths ...string) {
 	if still := missingFiles(missing); unpacked && len(still) > 0 {
 		naErrorf("(NodeArchive) node %s: %s missing locally and not restored from the archive %s (not in it, or its place in the node directory cannot be used)", id, strings.Join(still, ", "), archiveObjectName(id))
 	}
+	return nil
 }
 
 // restoreNodeArchive downloads the archive of node id and unpacks it
@@ -186,7 +204,7 @@ func restoreArchiveFiles(id string, allowed []string, paths ...string) {
 // PATH_DATA/temp, removed in any case; an archive whose size or sha256 is not
 // the one of the record is an error and nothing is unpacked. unpacked
 // reports that the archive was downloaded and read.
-func restoreNodeArchive(id string, missing []string, want map[string]bool) (restored int, unpacked bool, err error) {
+func restoreNodeArchive(id string, missing []string, want map[string]bool, timeout time.Duration) (restored int, unpacked bool, err error) {
 	r, err := arStore.get(id)
 	if err != nil {
 		return 0, false, fmt.Errorf("cannot read the record: %w", err)
@@ -231,11 +249,14 @@ func restoreNodeArchive(id string, missing []string, want map[string]bool) (rest
 	path := f.Name()
 	f.Close()
 	defer os.Remove(path)
-	if _, err = s3DownloadArchive(archiveObjectName(id), path, lc); err != nil {
+	if _, err = s3DownloadArchive(archiveObjectName(id), path, lc, timeout); err != nil {
+		if msg := err.Error(); strings.Contains(msg, "(404)") || strings.Contains(msg, "NoSuchKey") {
+			err = fmt.Errorf("%w: %w", errArchiveNotThere, err)
+		}
 		return 0, false, fmt.Errorf("download from %s: %w", r.Location, err)
 	}
 	if err = checkArchiveFile(path, r.Size, r.Sha256); err != nil {
-		return 0, false, err
+		return 0, false, fmt.Errorf("%w: %w", errArchiveNotThere, err)
 	}
 	restored, names, err := unpackNodeArchive(id, path, want)
 	if names != nil {
@@ -341,7 +362,7 @@ func restoreTarget(id string, name string) (target string, ok bool, err error) {
 // (none if 0): the entry that passes it is removed and the unpacking stops
 // with an error. restored counts the files written; names lists the names
 // of all entries (nil if the archive could not be read). With want not nil,
-// only the entries whose target is in want are unpacked.
+// only the entries whose name is in want are unpacked.
 func unpackNodeArchive(id string, path string, want map[string]bool) (restored int, names map[string]bool, err error) {
 	zr, err := zip.OpenReader(path)
 	if errors.Is(err, zip.ErrInsecurePath) && zr != nil {
@@ -368,7 +389,7 @@ func unpackNodeArchive(id string, path string, want map[string]bool) (restored i
 		if terr != nil {
 			return restored, names, fmt.Errorf("%s: %w", f.Name, terr)
 		}
-		if !ok || (want != nil && !want[target]) {
+		if !ok || (want != nil && !want[f.Name]) {
 			continue
 		}
 		budget := int64(-1)
@@ -457,7 +478,7 @@ func (node *Node) indexFilePaths() (paths []string) {
 // index of a subset node.
 func (node *Node) archiveFiles() (paths []string) {
 	paths = node.indexFilePaths()
-	if _, ok := node.Indexes["bai"]; ok {
+	if _, ok := node.Indexes["bai"]; ok && locker.IndexLockMgr.Get(node.Id, "bai") == nil {
 		if owner, external := dataOwner(node); !external && owner == node.Id {
 			paths = append(paths, getIndexPath(node.Id)+"/"+node.Id+".data.bai")
 		}
