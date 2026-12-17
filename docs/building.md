@@ -47,7 +47,7 @@ cd Shock
 docker build -t mgrast/shock .
 ```
 
-The image is built in two stages: the result holds the `shock-server` binary in `/go/bin`, the two boto3 S3 scripts in `/usr/local/bin`, Python with boto3 and curl. It does not contain the source tree, `.git` or the Go toolchain. The build needs the `.git` directory in the build context, because the version is taken from `git describe`.
+The image is built in two stages: the result holds the `shock-server` binary in `/go/bin`, the three boto3 S3 scripts in `/usr/local/bin`, Python with boto3 and curl. boto3 is installed from PyPI at the version fixed in the `Dockerfile` (boto3, botocore and s3transfer; their other dependencies are whatever pip resolves at build time). It does not contain the source tree, `.git` or the Go toolchain. The build needs the `.git` directory in the build context, because the version is taken from `git describe`.
 
 ### Extract the binary from the Docker image
 
