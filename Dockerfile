@@ -34,7 +34,12 @@ FROM alpine:3.25
 
 ENV PYTHONUNBUFFERED=1
 
-RUN apk add --no-cache curl python3 py3-boto3 && \
+# boto3 comes from PyPI at a fixed version (the Alpine package lags behind and changes with the base image);
+# pip is only needed for the install
+RUN apk add --no-cache curl python3 && \
+    apk add --no-cache --virtual .pip py3-pip && \
+    pip install --no-cache-dir --break-system-packages boto3==1.45.2 botocore==1.45.2 s3transfer==0.19.4 && \
+    apk del .pip && \
     if [ ! -e /usr/bin/python ]; then ln -sf python3 /usr/bin/python ; fi
 
 # same place and PATH as in the former golang-based image, so "shock-server" still resolves by bare name
