@@ -28,6 +28,8 @@ type fakeS3 struct {
 	nextID   int
 	requests []string // "METHOD key range"
 	failPart int      // part number that fails with 500 (0: none)
+	// hook answers a request itself if it returns true
+	hook func(w http.ResponseWriter, r *http.Request) bool
 }
 
 type fakeObject struct {
@@ -38,6 +40,9 @@ type fakeObject struct {
 func md5hex(b []byte) string { s := md5.Sum(b); return hex.EncodeToString(s[:]) }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if f.hook != nil && f.hook(w, r) {
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := strings.TrimPrefix(r.URL.Path, "/bucket/")
@@ -357,5 +362,198 @@ func TestObjectReadAtConcurrent(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+func s3Error(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, "<Error><Code>%s</Code><Message>%s</Message></Error>", code, code)
+}
+
+func TestNewRefusesBadEndpoint(t *testing.T) {
+	for _, ep := range []string{"host:9000", "ftp://host", " ", "https://"} {
+		if _, err := New(Config{Endpoint: ep, Bucket: "b", AccessKey: "a", SecretKey: "s"}); err == nil {
+			t.Errorf("endpoint %q accepted", ep)
+		}
+	}
+}
+
+// "no such bucket" is a 404 too, but it does not say that the object is gone
+func TestNoSuchBucketIsNotErrNotFound(t *testing.T) {
+	f, c := newFake(t)
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodHead {
+			return false
+		}
+		s3Error(w, http.StatusNotFound, "NoSuchBucket")
+		return true
+	}
+	ctx := context.Background()
+	_, err := c.Download(ctx, "k", io.Discard)
+	if err == nil || errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "NoSuchBucket") {
+		t.Fatalf("download: %v", err)
+	}
+	if _, err := c.OpenRange(ctx, "k", 0, 10, ""); err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("range: %v", err)
+	}
+	if err := c.Delete(ctx, "k"); err == nil || !strings.Contains(err.Error(), "NoSuchBucket") {
+		t.Fatalf("delete: %v", err)
+	}
+	// an upload never reports "no such object"
+	for _, size := range []int64{10, 5000} {
+		_, err := c.Upload(ctx, "k", bytes.NewReader(randomBytes(5000)), size, 1000, 400)
+		if err == nil || errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "NoSuchBucket") {
+			t.Fatalf("upload of %d bytes: %v", size, err)
+		}
+	}
+}
+
+func TestDeleteOfMissingKeyAnswered404(t *testing.T) {
+	f, c := newFake(t)
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodDelete {
+			return false
+		}
+		s3Error(w, http.StatusNotFound, "NoSuchKey")
+		return true
+	}
+	if err := c.Delete(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// the store took the upload, but then does not report the object
+func TestUploadHeadFailureIsNotErrNotFound(t *testing.T) {
+	f, c := newFake(t)
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodHead {
+			return false
+		}
+		w.WriteHeader(http.StatusNotFound)
+		return true
+	}
+	for _, size := range []int64{10, 5000} {
+		_, err := c.Upload(context.Background(), "k", bytes.NewReader(randomBytes(5000)), size, 1000, 400)
+		if err == nil || errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "accepted the upload") {
+			t.Fatalf("upload of %d bytes: %v", size, err)
+		}
+	}
+	if len(f.objects) != 1 {
+		t.Fatalf("%d objects", len(f.objects))
+	}
+}
+
+// a store (or something in front of it) that ignores Range sends the whole
+// object: that must not be taken for the range
+func TestRangeAnswerIsChecked(t *testing.T) {
+	f, c := newFake(t)
+	ctx := context.Background()
+	data := randomBytes(5000)
+	info, err := c.Upload(ctx, "k", bytes.NewReader(data), 5000, 1<<20, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// past the end of the object: the store answers with a shorter range
+	if _, err := c.OpenRange(ctx, "k", 4900, 500, info.ETag); err == nil || !strings.Contains(err.Error(), "bytes 4900-4999/5000") {
+		t.Fatalf("range past the end: %v", err)
+	}
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodGet {
+			return false
+		}
+		w.Header().Set("ETag", `"`+info.ETag+`"`)
+		w.Header().Set("Content-Length", "5000")
+		w.Write(data)
+		return true
+	}
+	if _, err := c.OpenRange(ctx, "k", 3000, 100, info.ETag); err == nil || !strings.Contains(err.Error(), "without a range") {
+		t.Fatalf("range ignored: %v", err)
+	}
+	o := c.Object(ctx, "k", info.Size, info.ETag)
+	o.ReadAhead = 1000
+	p := make([]byte, 100)
+	if n, err := o.ReadAt(p, 3000); err == nil || n != 0 {
+		t.Fatalf("ReadAt with the range ignored: n=%d err=%v", n, err)
+	}
+}
+
+func TestDownloadWithoutContentLength(t *testing.T) {
+	f, c := newFake(t)
+	data := randomBytes(5000)
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodGet {
+			return false
+		}
+		w.Header().Set("ETag", `"abc"`)
+		w.(http.Flusher).Flush() // chunked from here on
+		w.Write(data)
+		return true
+	}
+	var buf bytes.Buffer
+	info, err := c.Download(context.Background(), "k", &buf)
+	if err != nil || info.Size != 5000 || info.ETag != "abc" || !bytes.Equal(buf.Bytes(), data) {
+		t.Fatalf("%+v %v", info, err)
+	}
+}
+
+// blockingFake answers no request that match selects until the test ends
+func blockingFake(t *testing.T, match func(r *http.Request) bool) (*fakeS3, *Client) {
+	t.Helper()
+	oldHeader, oldAbort := headerTimeout, abortTimeout
+	headerTimeout, abortTimeout = 200*time.Millisecond, 500*time.Millisecond
+	f, c := newFake(t) // New reads headerTimeout
+	release := make(chan struct{})
+	t.Cleanup(func() { // before the server is closed, which waits for its handlers
+		close(release)
+		headerTimeout, abortTimeout = oldHeader, oldAbort
+	})
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if !match(r) {
+			return false
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		return true
+	}
+	return f, c
+}
+
+func TestRequestWithoutAnswerEnds(t *testing.T) {
+	_, c := blockingFake(t, func(r *http.Request) bool { return true })
+	done := make(chan error, 1)
+	go func() { _, err := c.Head(context.Background(), "k"); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("no error")
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("Head with context.Background() still waits after 60 s")
+	}
+}
+
+func TestAbortHasItsOwnTimeLimit(t *testing.T) {
+	_, c := blockingFake(t, func(r *http.Request) bool { return r.URL.Query().Get("uploadId") != "" })
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := c.Upload(ctx, "k", bytes.NewReader(randomBytes(5000)), 5000, 1000, 400)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "could not be aborted") {
+			t.Fatalf("err = %v", err)
+		}
+		if d := time.Since(start); d > 5*time.Second {
+			t.Fatalf("returned after %s", d)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Upload still waits 30 s after its context ended")
 	}
 }

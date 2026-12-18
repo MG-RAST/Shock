@@ -43,6 +43,10 @@ func TestLive(t *testing.T) {
 			kv[k] = strings.Trim(v, `"'`)
 		}
 	}
+	// no fall back to AWS with the keys of another store
+	if kv["S3_ENDPOINT_URL"] == "" || kv["S3_ACCESS_KEY"] == "" || kv["S3_SECRET_KEY"] == "" {
+		t.Fatal("the file needs S3_ENDPOINT_URL, S3_ACCESS_KEY and S3_SECRET_KEY")
+	}
 	c, err := New(Config{Endpoint: kv["S3_ENDPOINT_URL"], Bucket: bucket, AccessKey: kv["S3_ACCESS_KEY"], SecretKey: kv["S3_SECRET_KEY"]})
 	if err != nil {
 		t.Fatal(err)
@@ -58,10 +62,11 @@ func TestLive(t *testing.T) {
 	defer cancel()
 	stamp := fmt.Sprintf("s3store-livetest-%d-%d", time.Now().Unix(), os.Getpid())
 
-	// objects an earlier run left behind (a crashed test) are removed first,
-	// and nothing with the prefix may be left at the end
-	leftovers := func() (keys []string) {
-		out, err := c.api.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: &bucket, Prefix: aws.String("s3store-livetest-")})
+	// Objects an earlier run left behind (a crashed test) are removed first,
+	// but only those older than an hour: a younger one may belong to a run
+	// that is going on. At the end nothing of this run may be left.
+	list := func(prefix string) (keys []string) {
+		out, err := c.api.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: &bucket, Prefix: aws.String(prefix)})
 		if err != nil {
 			t.Fatalf("list: %v", err)
 		}
@@ -70,14 +75,19 @@ func TestLive(t *testing.T) {
 		}
 		return keys
 	}
-	for _, key := range leftovers() {
+	for _, key := range list("s3store-livetest-") {
+		made, err := strconv.ParseInt(strings.SplitN(strings.TrimPrefix(key, "s3store-livetest-"), "-", 2)[0], 10, 64)
+		if err != nil || time.Since(time.Unix(made, 0)) < time.Hour {
+			t.Logf("not removing %s: not older than an hour", key)
+			continue
+		}
 		t.Logf("removing %s, left by an earlier run", key)
 		if err := c.Delete(ctx, key); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() { // registered first, so it runs after the deletes below
-		if left := leftovers(); len(left) != 0 {
+		if left := list(stamp + "-"); len(left) != 0 {
 			t.Errorf("left in the bucket: %v", left)
 		}
 	})

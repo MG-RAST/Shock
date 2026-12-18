@@ -16,18 +16,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/aws/smithy-go"
 )
 
 var (
-	// ErrNotFound: the store answered that there is no such object.
+	// ErrNotFound: the store answered that there is no such object. Other
+	// 404 answers (no such bucket, no such upload) are not this error. A HEAD
+	// answer has no body, so there a missing bucket looks like a missing
+	// object.
 	ErrNotFound = errors.New("no such object")
 	// ErrChanged: the object no longer has the ETag the caller expects.
 	ErrChanged = errors.New("object has another ETag")
@@ -38,6 +44,17 @@ const MaxParts = 10000
 
 // DefaultReadAhead is the read-ahead of an Object without one of its own.
 const DefaultReadAhead = 8 << 20
+
+// Time limits that hold whatever context the caller passes. Replaced in tests.
+var (
+	// headerTimeout is the longest wait for the response headers of one
+	// request, counted from the end of the request body. It is not used with
+	// Config.HTTPClient. A response body that stalls is not covered: for
+	// that the caller's context needs a deadline.
+	headerTimeout = time.Minute
+	// abortTimeout is the time limit of the abort of a failed multipart upload.
+	abortTimeout = time.Minute
+)
 
 // Config describes one bucket of one store.
 type Config struct {
@@ -53,7 +70,9 @@ type Config struct {
 	// PartConcurrency is the number of parts of a multipart upload sent at
 	// the same time; values < 1 mean 4.
 	PartConcurrency int
-	// HTTPClient replaces the client of the SDK if not nil.
+	// HTTPClient replaces the client of the SDK if not nil (for example for
+	// a private certificate authority). The package reads no AWS_*
+	// environment variables and no shared configuration files.
 	HTTPClient *http.Client
 }
 
@@ -91,10 +110,18 @@ func New(cfg Config) (*Client, error) {
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	}
 	if cfg.Endpoint != "" {
+		u, err := url.Parse(cfg.Endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, errors.New("s3store: the endpoint must be an http or https URL")
+		}
 		opts.BaseEndpoint = aws.String(cfg.Endpoint)
 	}
 	if cfg.HTTPClient != nil {
 		opts.HTTPClient = cfg.HTTPClient
+	} else {
+		opts.HTTPClient = awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
+			t.ResponseHeaderTimeout = headerTimeout
+		})
 	}
 	conc := cfg.PartConcurrency
 	if conc < 1 {
@@ -103,22 +130,32 @@ func New(cfg Config) (*Client, error) {
 	return &Client{api: s3.New(opts), bucket: cfg.Bucket, conc: conc}, nil
 }
 
-// wrap names the failed operation and maps the answers "not found" (404) and
-// "precondition failed" (412) to ErrNotFound and ErrChanged.
+// wrap names the failed operation. For a request about one existing object
+// (HEAD, GET, DELETE) it adds ErrNotFound if the store answered "no such
+// key" (the code of a HEAD answer, which has no body, is NotFound), and
+// ErrChanged if it answered "precondition failed". The answer of the store
+// stays part of the error.
 func wrap(op string, key string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var re *smithyhttp.ResponseError
-	if errors.As(err, &re) {
-		switch re.HTTPStatusCode() {
-		case http.StatusNotFound:
-			return fmt.Errorf("s3 %s %s: %w", op, key, ErrNotFound)
-		case http.StatusPreconditionFailed:
-			return fmt.Errorf("s3 %s %s: %w", op, key, ErrChanged)
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		switch ae.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return fmt.Errorf("s3 %s %s: %w: %w", op, key, ErrNotFound, err)
+		case "PreconditionFailed":
+			return fmt.Errorf("s3 %s %s: %w: %w", op, key, ErrChanged, err)
 		}
 	}
 	return fmt.Errorf("s3 %s %s: %w", op, key, err)
+}
+
+// uploadErr names a failed upload request. It never adds ErrNotFound: the
+// object of an upload is not expected to exist, and a 404 here means
+// something else (no such bucket, no such upload).
+func uploadErr(key string, err error) error {
+	return fmt.Errorf("s3 upload %s: %w", key, err)
 }
 
 func etag(s *string) string {
@@ -134,11 +171,15 @@ func (c *Client) Head(ctx context.Context, key string) (Info, error) {
 	return Info{Size: aws.ToInt64(out.ContentLength), ETag: etag(out.ETag)}, nil
 }
 
-// Delete deletes the object key. A store answers a delete of an object that
-// does not exist like any other, so that is not an error.
+// Delete deletes the object key. It is not an error if there is no such
+// object, whether the store answers that like any other delete or with "no
+// such key".
 func (c *Client) Delete(ctx context.Context, key string) error {
 	_, err := c.api.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &c.bucket, Key: &key})
-	return wrap("delete", key, err)
+	if err = wrap("delete", key, err); errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // Upload stores the first size bytes of r as the object key and returns what
@@ -147,6 +188,10 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 // bytes (the last one shorter), so that its ETag is the one the caller can
 // compute from the content with the same two numbers. A multipart upload
 // that fails is aborted, so that the store keeps none of its parts.
+//
+// An error does not prove that the store has no such object: the answer to
+// the last request may have been lost, or the HEAD request after the upload
+// may have failed. The caller may upload again.
 func (c *Client) Upload(ctx context.Context, key string, r io.ReaderAt, size int64, threshold int64, partSize int64) (Info, error) {
 	if size < 0 {
 		return Info{}, fmt.Errorf("s3 upload %s: size %d", key, size)
@@ -157,16 +202,16 @@ func (c *Client) Upload(ctx context.Context, key string, r io.ReaderAt, size int
 			Body: io.NewSectionReader(r, 0, size), ContentLength: aws.Int64(size),
 		})
 		if err != nil {
-			return Info{}, wrap("upload", key, err)
+			return Info{}, uploadErr(key, err)
 		}
-		return c.Head(ctx, key)
+		return c.headUploaded(ctx, key)
 	}
-	if partSize < 1 || (size+partSize-1)/partSize > MaxParts {
+	if partSize < 1 || (size-1)/partSize+1 > MaxParts {
 		return Info{}, fmt.Errorf("s3 upload %s: %d bytes in parts of %d bytes is not possible (at most %d parts)", key, size, partSize, MaxParts)
 	}
 	created, err := c.api.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &c.bucket, Key: &key})
 	if err != nil {
-		return Info{}, wrap("upload", key, err)
+		return Info{}, uploadErr(key, err)
 	}
 	parts, err := c.uploadParts(ctx, key, created.UploadId, r, size, partSize)
 	if err == nil {
@@ -176,14 +221,27 @@ func (c *Client) Upload(ctx context.Context, key string, r io.ReaderAt, size int
 		})
 	}
 	if err != nil {
-		// not with ctx: it may be the reason of the failure
-		_, aerr := c.api.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{Bucket: &c.bucket, Key: &key, UploadId: created.UploadId})
+		// not with ctx, which may be the reason of the failure, but with a
+		// time limit of its own
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+		defer cancel()
+		_, aerr := c.api.AbortMultipartUpload(actx, &s3.AbortMultipartUploadInput{Bucket: &c.bucket, Key: &key, UploadId: created.UploadId})
 		if aerr != nil {
-			return Info{}, fmt.Errorf("%w (and the multipart upload could not be aborted: %v)", wrap("upload", key, err), aerr)
+			return Info{}, fmt.Errorf("%w (and the multipart upload could not be aborted: %v)", uploadErr(key, err), aerr)
 		}
-		return Info{}, wrap("upload", key, err)
+		return Info{}, uploadErr(key, err)
 	}
-	return c.Head(ctx, key)
+	return c.headUploaded(ctx, key)
+}
+
+// headUploaded is the HEAD request after an upload. Its failure is not
+// ErrNotFound for the caller: the upload itself was accepted.
+func (c *Client) headUploaded(ctx context.Context, key string) (Info, error) {
+	info, err := c.Head(ctx, key)
+	if err != nil {
+		return Info{}, fmt.Errorf("s3 upload %s: the store accepted the upload, but the request for size and ETag failed: %v", key, err)
+	}
+	return info, nil
 }
 
 // uploadParts sends all parts, c.conc at a time, and returns them in order.
@@ -191,7 +249,7 @@ func (c *Client) Upload(ctx context.Context, key string, r io.ReaderAt, size int
 func (c *Client) uploadParts(ctx context.Context, key string, uploadID *string, r io.ReaderAt, size int64, partSize int64) ([]types.CompletedPart, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	count := int((size + partSize - 1) / partSize)
+	count := int((size-1)/partSize + 1)
 	parts := make([]types.CompletedPart, count)
 	var (
 		wg       sync.WaitGroup
@@ -239,27 +297,31 @@ func (c *Client) uploadParts(ctx context.Context, key string, uploadID *string, 
 }
 
 // Download writes the whole object key to w and returns its size and ETag.
-// It is an error if the store sends fewer bytes than it announced.
+// It is an error if the store sends fewer bytes than it announced. After an
+// error w may hold a part of the object.
 func (c *Client) Download(ctx context.Context, key string, w io.Writer) (Info, error) {
 	out, err := c.api.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: &key})
 	if err != nil {
 		return Info{}, wrap("download", key, err)
 	}
 	defer out.Body.Close()
-	info := Info{Size: aws.ToInt64(out.ContentLength), ETag: etag(out.ETag)}
 	n, err := io.Copy(w, out.Body)
 	if err != nil {
 		return Info{}, wrap("download", key, err)
 	}
-	if n != info.Size {
-		return Info{}, fmt.Errorf("s3 download %s: got %d of %d bytes", key, n, info.Size)
+	// an answer without a length (chunked) is as long as its body
+	if out.ContentLength != nil && n != *out.ContentLength {
+		return Info{}, fmt.Errorf("s3 download %s: got %d of %d bytes", key, n, *out.ContentLength)
 	}
-	return info, nil
+	return Info{Size: n, ETag: etag(out.ETag)}, nil
 }
 
 // OpenRange returns the length bytes of the object key that start at offset
-// off, as one streamed request. With an ETag the request fails with
-// ErrChanged if the object has another one. The caller closes the reader.
+// off, as one streamed request. With an ETag (without quotes, as in Info)
+// the request fails with ErrChanged if the object has another one. It is an
+// error if the store answers with another range than the one asked for: a
+// range that reaches past the end of the object, or a store that ignores
+// the range and sends the whole object. The caller closes the reader.
 func (c *Client) OpenRange(ctx context.Context, key string, off int64, length int64, ifETag string) (io.ReadCloser, error) {
 	if off < 0 || length < 1 {
 		return nil, fmt.Errorf("s3 read %s: range of %d bytes at offset %d", key, length, off)
@@ -271,6 +333,14 @@ func (c *Client) OpenRange(ctx context.Context, key string, off int64, length in
 	out, err := c.api.GetObject(ctx, in)
 	if err != nil {
 		return nil, wrap("read", key, err)
+	}
+	got := aws.ToString(out.ContentRange)
+	if !strings.HasPrefix(got, fmt.Sprintf("bytes %d-%d/", off, off+length-1)) {
+		out.Body.Close()
+		if got == "" {
+			got = "the object without a range"
+		}
+		return nil, fmt.Errorf("s3 read %s: asked for %d bytes at offset %d, the store answered with %s", key, length, off, got)
 	}
 	return out.Body, nil
 }
