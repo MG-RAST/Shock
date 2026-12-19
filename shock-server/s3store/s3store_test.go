@@ -557,3 +557,42 @@ func TestAbortHasItsOwnTimeLimit(t *testing.T) {
 		t.Fatal("Upload still waits 30 s after its context ended")
 	}
 }
+
+// A client error of the store (not "no such key", not 408 or 429) is
+// ErrRefused; a server error or a throttled request is not.
+func TestClientErrorIsErrRefused(t *testing.T) {
+	f, c := newFake(t)
+	status, code := 0, ""
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(status)
+		} else {
+			s3Error(w, status, code)
+		}
+		return true
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		status  int
+		code    string
+		refused bool
+	}{
+		{http.StatusForbidden, "AccessDenied", true},
+		{http.StatusBadRequest, "InvalidRequest", true},
+		{http.StatusNotFound, "NoSuchBucket", true},
+		{http.StatusTooManyRequests, "TooManyRequests", false},
+		{http.StatusInternalServerError, "InternalError", false},
+	} {
+		status, code = tc.status, tc.code
+		if tc.status != http.StatusNotFound { // a HEAD answered 404 is ErrNotFound
+			_, err := c.Head(ctx, "k")
+			if err == nil || errors.Is(err, ErrRefused) != tc.refused || errors.Is(err, ErrNotFound) {
+				t.Fatalf("head %d: %v", tc.status, err)
+			}
+		}
+		err := c.Delete(ctx, "k")
+		if err == nil || errors.Is(err, ErrRefused) != tc.refused || !strings.Contains(err.Error(), tc.code) {
+			t.Fatalf("delete %d: %v", tc.status, err)
+		}
+	}
+}

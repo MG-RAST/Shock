@@ -153,6 +153,7 @@ name=unique:true,dropDups:true,sparse:false
 | default_location | string | "" | Location ID (from Locations.yaml) used as the target for auto-upload |
 | upload_workers | int | 3 | Number of concurrent upload workers for auto-upload |
 | delete_remote | bool | false | When a node is deleted or expires, delete its object `<id>.data` (and its node archive `<id>.node.zip`, see `auto_upload_node_dir`) in the background at every S3 location where it is stored, except locations with `KeepOnNodeDelete: true` (or with the bucket and URL of such a location) and nodes whose data file is shared (copy, subset and virtual nodes, nodes whose data file copy nodes use). Pending deletes are kept in the collection `RemoteDeletes`. See caching_and_data_migration.md |
+| s3_go_client | bool | false | Send the HEAD and delete requests to S3 locations from the server itself (AWS SDK for Go) and not with `boto-s3-upload.py --verify-only` and `boto-s3-delete.py`. Uploads and downloads still use the scripts. The outcomes are the same (found, not found, client error for this object, no answer; time limit 1 minute). Differences: the `AWS_*` environment variables and the shared AWS configuration files are not read (so no `AWS_CA_BUNDLE`; the system certificates are used), the bucket is always addressed in path style (`URL/bucket/key`), and an empty `Region` means `us-east-1` |
 
 ### [Migrate]
 | Option | Type | Default | Description |

@@ -37,6 +37,10 @@ var (
 	ErrNotFound = errors.New("no such object")
 	// ErrChanged: the object no longer has the ETag the caller expects.
 	ErrChanged = errors.New("object has another ETag")
+	// ErrRefused: the store answered the request with another client error
+	// (HTTP 4xx such as 403 or 400, but not 408 or 429): a failure of this
+	// request, not of the store. Uploads do not report it.
+	ErrRefused = errors.New("the store refused the request")
 )
 
 // MaxParts is the most parts S3 allows in one multipart upload.
@@ -133,8 +137,8 @@ func New(cfg Config) (*Client, error) {
 // wrap names the failed operation. For a request about one existing object
 // (HEAD, GET, DELETE) it adds ErrNotFound if the store answered "no such
 // key" (the code of a HEAD answer, which has no body, is NotFound), and
-// ErrChanged if it answered "precondition failed". The answer of the store
-// stays part of the error.
+// ErrChanged if it answered "precondition failed", and ErrRefused for any
+// other client error. The answer of the store stays part of the error.
 func wrap(op string, key string, err error) error {
 	if err == nil {
 		return nil
@@ -146,6 +150,12 @@ func wrap(op string, key string, err error) error {
 			return fmt.Errorf("s3 %s %s: %w: %w", op, key, ErrNotFound, err)
 		case "PreconditionFailed":
 			return fmt.Errorf("s3 %s %s: %w: %w", op, key, ErrChanged, err)
+		}
+	}
+	var re *awshttp.ResponseError
+	if errors.As(err, &re) {
+		if st := re.HTTPStatusCode(); st >= 400 && st < 500 && st != http.StatusRequestTimeout && st != http.StatusTooManyRequests {
+			return fmt.Errorf("s3 %s %s: %w: %w", op, key, ErrRefused, err)
 		}
 	}
 	return fmt.Errorf("s3 %s %s: %w", op, key, err)

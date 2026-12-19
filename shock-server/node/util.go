@@ -653,8 +653,12 @@ var s3Head = S3Head
 // answered the request with another client error (access denied, bad
 // request). Otherwise err is set if there is no answer: the script could not
 // run, failed otherwise (no connection, server error, ...) or did not finish
-// within s3HeadTimeout (it is killed then).
+// within s3HeadTimeout (it is killed then). With [Cache] s3_go_client the
+// server sends the request itself (s3HeadGo), with the same outcomes.
 func S3Head(uuid string, location *conf.LocationConfig) (out string, found bool, err error) {
+	if conf.S3_GO_CLIENT {
+		return s3HeadGo(uuid+".data", location)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), s3HeadTimeout)
 	defer cancel()
 	argString := fmt.Sprintf("boto-s3-upload.py --bucket=%s --region=%s --objectname=%s --s3endpoint=%s --verify-only",
