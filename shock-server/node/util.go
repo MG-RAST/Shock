@@ -277,6 +277,13 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 
 	//fmt.Printf("(%s) downloading node: %s \n", functionName, uuid)
 
+	// without an md5 the download cannot be checked: do not start it
+	nodeMd5, ok := nodeInstance.File.Checksum["md5"]
+	if !ok {
+		err = fmt.Errorf("(%s) node %s has no md5 to check the download with, not downloaded", functionName, uuid)
+		return
+	}
+
 	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
 	if err != nil {
 		logger.Errorf("(%s) cannot create temporary file: %s [Err: %s]", functionName, uuid, err.Error())
@@ -286,6 +293,13 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 	defer os.Remove(tmpfile.Name()) // gone already once moved into place
 
 	if md5sum, err = s3DownloadObject(itemkey, tmpfile.Name(), location, 0); err != nil {
+		return
+	}
+
+	// Check the download before it is moved into place: once the link in the
+	// data dir exists, other requests open the file without asking.
+	if !strings.EqualFold(md5sum, nodeMd5) {
+		err = fmt.Errorf("(%s) download of %s has md5 %s, the node has %s, not put in place", functionName, uuid, md5sum, nodeMd5)
 		return
 	}
 
