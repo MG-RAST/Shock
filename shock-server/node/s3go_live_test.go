@@ -2,21 +2,25 @@
 
 package node
 
-// HEAD and delete with s3_go_client against a real store. Not part of the
+// HEAD, delete, upload and download with s3_go_client against a real store. Not part of the
 // normal tests:
 //
 //	SHOCK_S3_TEST_CONF=/path/to/file SHOCK_S3_TEST_BUCKET=bucket go test -tags s3live -run TestS3GoLive ./shock-server/node/
 //
-// The file is the one of the live test of package s3store. The one object
-// it makes is named s3store-livetest-<time>-<pid>-node.data and is deleted.
+// The file is the one of the live test of package s3store. The objects it
+// makes are named s3store-livetest-<time>-<pid>-node* and are deleted.
 
 import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +45,7 @@ func TestS3GoLive(t *testing.T) {
 	if kv["S3_ENDPOINT_URL"] == "" || kv["S3_ACCESS_KEY"] == "" || kv["S3_SECRET_KEY"] == "" {
 		t.Fatal("the file needs S3_ENDPOINT_URL, S3_ACCESS_KEY and S3_SECRET_KEY")
 	}
+	useLogger()
 	prev := conf.S3_GO_CLIENT
 	t.Cleanup(func() { conf.S3_GO_CLIENT = prev })
 	conf.S3_GO_CLIENT = true
@@ -76,4 +81,38 @@ func TestS3GoLive(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, found, "deleted")
 	assert.NoError(t, S3Delete(id, lc), "deleting it again is not an error")
+
+	// upload and download as the server does them: a multipart object
+	// (SHOCK_S3_TEST_MB MiB, default 20), confirmed by size and ETag
+	mb := 20
+	if v := os.Getenv("SHOCK_S3_TEST_MB"); v != "" {
+		mb, err = strconv.Atoi(v)
+		mustOK(t, err)
+	}
+	prevRel := conf.AUTO_UPLOAD_RELEASE
+	t.Cleanup(func() { conf.AUTO_UPLOAD_RELEASE = prevRel })
+	conf.AUTO_UPLOAD_RELEASE = true
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	f, err := os.Create(src)
+	mustOK(t, err)
+	h := md5.New()
+	_, err = io.CopyN(io.MultiWriter(f, h), rand.Reader, int64(mb)<<20)
+	mustOK(t, err)
+	mustOK(t, f.Close())
+	mustOK(t, os.WriteFile(dst, nil, 0600))
+	name := id + "-big.data"
+	t.Cleanup(func() { _ = c.Delete(context.Background(), name) })
+	start := time.Now()
+	etag, err := S3UploadObject(name, src, lc)
+	mustOK(t, err)
+	t.Logf("upload of %d MiB: %s, ETag %s", mb, time.Since(start).Round(time.Millisecond), etag)
+	start = time.Now()
+	got, err := s3DownloadObject(name, dst, lc, 0)
+	mustOK(t, err)
+	t.Logf("download: %s", time.Since(start).Round(time.Millisecond))
+	assert.Equal(t, hex.EncodeToString(h.Sum(nil)), got)
+	assert.NoError(t, S3DeleteObject(name, lc))
+	_, err = s3DownloadObject(name, dst, lc, 0)
+	assert.Error(t, err, "deleted")
 }

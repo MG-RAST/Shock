@@ -1,9 +1,8 @@
 // Package s3store is an S3 client that runs inside the server: upload,
 // download, HEAD, delete, and reads of a byte range of an object.
 //
-// The server uses it for HEAD and delete requests with [Cache] s3_go_client;
-// it still transfers S3 objects with the boto3 scripts in
-// shock-server/plug-ins.
+// The server uses it with [Cache] s3_go_client; without that option the
+// boto3 scripts in shock-server/plug-ins talk to S3.
 //
 // It is written for S3-compatible stores as well as AWS: requests use the
 // endpoint and path-style addressing given in Config, and they carry no
