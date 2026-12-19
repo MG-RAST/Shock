@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,8 +119,9 @@ func s3GoBucketEnv(t *testing.T) (*s3GoBucket, *s3GoStore, *conf.LocationConfig)
 	fakeTool(t, "boto-s3-download.py", "exit 1\n")
 	b := &s3GoBucket{objects: map[string][]byte{}, etags: map[string]string{}, parts: map[string]map[int][]byte{}}
 	st.set(b.serve)
-	prevTries, prevStall := s3DownloadTries, s3DownloadStall
-	t.Cleanup(func() { s3DownloadTries, s3DownloadStall = prevTries, prevStall })
+	prevTries, prevStall, prevWait := s3DownloadTries, s3DownloadStall, s3DownloadRetryWait
+	t.Cleanup(func() { s3DownloadTries, s3DownloadStall, s3DownloadRetryWait = prevTries, prevStall, prevWait })
+	s3DownloadRetryWait = 10 * time.Millisecond
 	return b, st, lc
 }
 
@@ -236,6 +238,8 @@ func TestS3GoUploadFails(t *testing.T) {
 	mustOK(t, os.Remove(dataPath(id)))
 	err, _ = S3Upload(id, n, lc)
 	assert.ErrorIs(t, err, fs.ErrNotExist)
+	_, err = s3UploadGo(id+".data", dataPath(id), nil, 48, lc, 0)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
 }
 
 // s3DownloadObject with s3_go_client: the content and its md5.
@@ -262,12 +266,12 @@ func TestS3GoDownload(t *testing.T) {
 	assert.Len(t, st.got(), 1)
 
 	// an answer that breaks off: the next try replaces what was written
-	broken := 0
+	var broken atomic.Int64
 	b.setHook(func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Method != http.MethodGet || broken >= 2 {
+		if r.Method != http.MethodGet || broken.Load() >= 2 {
 			return false
 		}
-		broken++
+		broken.Add(1)
 		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 		w.Write([]byte(strings.Repeat("x", 100)))
 		w.(http.Flusher).Flush() // the answer has begun: the SDK does not try again itself
@@ -278,13 +282,42 @@ func TestS3GoDownload(t *testing.T) {
 	assert.Equal(t, md5Of(content), sum)
 	got, _ = os.ReadFile(path)
 	assert.Equal(t, content, string(got))
-	assert.Equal(t, 2, broken)
+	assert.Equal(t, int64(2), broken.Load())
 
 	// always broken: an error after s3DownloadTries
-	s3DownloadTries, broken = 2, -1000
+	s3DownloadTries = 2
+	broken.Store(-1000)
 	_, err = s3DownloadObject("abc.data", path, lc, 0)
-	assert.Error(t, err)
-	assert.Equal(t, -998, broken)
+	assert.ErrorContains(t, err, "EOF")
+	assert.Equal(t, int64(-998), broken.Load())
+
+	// refused by the store, or no file to write to: not tried again
+	s3DownloadTries = 3
+	var gets atomic.Int64
+	b.setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		gets.Add(1)
+		s3GoXMLError(w, http.StatusForbidden, "AccessDenied")
+		return true
+	})
+	_, err = s3DownloadObject("abc.data", path, lc, 0)
+	assert.ErrorContains(t, err, "AccessDenied")
+	assert.Equal(t, int64(1), gets.Load())
+	b.setHook(func(w http.ResponseWriter, r *http.Request) bool { gets.Add(1); return false })
+	gets.Store(0)
+	_, err = s3DownloadObject("abc.data", filepath.Join(t.TempDir(), "missing"), lc, 0)
+	assert.ErrorContains(t, err, "local file")
+	assert.Equal(t, int64(0), gets.Load())
+	if _, serr := os.Stat("/dev/full"); serr == nil {
+		_, err = s3DownloadObject("abc.data", "/dev/full", lc, 0)
+		assert.ErrorContains(t, err, "local file")
+		assert.Equal(t, int64(1), gets.Load(), "a full disk: one try")
+	}
+
+	// a location without keys
+	nokey := *lc
+	nokey.AuthKey = ""
+	_, err = s3DownloadObject("abc.data", path, &nokey, 0)
+	assert.ErrorContains(t, err, "AuthKey")
 }
 
 // A download that gets no more data ends, and so does one with a time limit.
@@ -313,6 +346,106 @@ func TestS3GoDownloadStops(t *testing.T) {
 	s3DownloadTries, s3DownloadStall = 3, time.Minute
 	_, err = s3DownloadObject("abc.data", path, lc, 300*time.Millisecond)
 	assert.ErrorContains(t, err, "not finished within")
+
+	// a try that stalls is followed by another
+	b.objects["abc.data"], b.etags["abc.data"] = []byte("whole"), md5Of("whole")
+	var stalls atomic.Int64
+	b.setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if stalls.Add(1) > 1 {
+			return false
+		}
+		w.Header().Set("Content-Length", "1000")
+		w.Write([]byte("start"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		return true
+	})
+	s3DownloadStall = 300 * time.Millisecond
+	sum, err := s3DownloadObject("abc.data", path, lc, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, md5Of("whole"), sum)
+}
+
+// An upload ends if the store takes no data, if the file grew meanwhile, and
+// a kept file is read through its descriptor.
+func TestS3GoUploadGuards(t *testing.T) {
+	s3pEnv(t)
+	b, _, lc := s3GoBucketEnv(t)
+	prevStall := s3UploadStall
+	t.Cleanup(func() { s3UploadStall = prevStall })
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f")
+	content := strings.Repeat("0123456789abcdef", 64) // 1024 bytes
+	mustOK(t, os.WriteFile(path, []byte(content), 0600))
+
+	// the file has more bytes than the caller saw: not a confirmed prefix
+	_, err := s3UploadGo("grown.data", path, nil, 600, lc, 0)
+	assert.ErrorContains(t, err, "1024 bytes now")
+
+	// a kept file, in parts
+	s3dSmallParts(t)
+	kept, err := os.Open(path)
+	mustOK(t, err)
+	defer kept.Close()
+	out, err := s3UploadGo("kept.data", "/dev/fd/3", kept, 1024, lc, 0)
+	assert.NoError(t, err)
+	got, etag, _ := b.object("kept.data")
+	assert.Equal(t, content, got)
+	assert.Equal(t, "1024 "+etag, strings.TrimSpace(string(out)))
+	assert.Equal(t, s3dMultipart(t, content, 16), etag)
+
+	// zero bytes
+	empty := filepath.Join(dir, "empty")
+	mustOK(t, os.WriteFile(empty, nil, 0600))
+	out, err = s3UploadGo("empty.data", empty, nil, 0, lc, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, "0 "+md5Of(""), strings.TrimSpace(string(out)))
+
+	// a store without ETags: only the size
+	b.setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "0")
+			return true
+		}
+		return false
+	})
+	out, err = s3UploadGo("empty.data", empty, nil, 0, lc, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, "0", strings.TrimSpace(string(out)))
+
+	// a location without keys
+	nokey := *lc
+	nokey.SecretKey = ""
+	_, err = s3UploadGo("empty.data", empty, nil, 0, &nokey, 0)
+	assert.ErrorContains(t, err, "SecretKey")
+
+	// the store answers nothing while parts are sent: the upload ends
+	release := make(chan struct{})
+	defer close(release)
+	b.setHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPut {
+			return false
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		return true
+	})
+	s3UploadStall = 300 * time.Millisecond
+	start := time.Now()
+	_, err = s3UploadGo("stall.data", path, nil, 1024, lc, 0)
+	assert.ErrorContains(t, err, "took no data")
+	assert.False(t, errors.Is(err, errArchiveScriptTimeout))
+	assert.Less(t, time.Since(start), 20*time.Second)
+
+	// an archive upload in parts runs into its time limit
+	s3UploadStall = time.Minute
+	_, err = s3UploadGo("limit.data", path, nil, 1024, lc, 300*time.Millisecond)
+	assert.ErrorIs(t, err, errArchiveScriptTimeout)
 }
 
 // S3Download with s3_go_client puts the data file of a node in place.

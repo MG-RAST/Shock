@@ -304,6 +304,8 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 // existing file path with boto-s3-download.py and returns the md5 (hex) of
 // the downloaded file as the script printed it. With timeout > 0 the script
 // is killed after timeout and err is set; with 0 it runs as long as it takes.
+// With [Cache] s3_go_client the server downloads the object itself
+// (s3DownloadGo).
 func s3DownloadObject(name string, path string, location *conf.LocationConfig, timeout time.Duration) (md5sum string, err error) {
 	functionName := "S3Download"
 

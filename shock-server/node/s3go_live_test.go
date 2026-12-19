@@ -2,7 +2,7 @@
 
 package node
 
-// HEAD and delete with s3_go_client against a real store. Not part of the
+// HEAD, delete, upload and download with s3_go_client against a real store. Not part of the
 // normal tests:
 //
 //	SHOCK_S3_TEST_CONF=/path/to/file SHOCK_S3_TEST_BUCKET=bucket go test -tags s3live -run TestS3GoLive ./shock-server/node/
