@@ -1,8 +1,9 @@
 // Package s3store is an S3 client that runs inside the server: upload,
 // download, HEAD, delete, and reads of a byte range of an object.
 //
-// DRAFT: nothing in the server calls this package yet. The server still
-// transfers S3 objects with the boto3 scripts in shock-server/plug-ins.
+// The server uses it for HEAD and delete requests with [Cache] s3_go_client;
+// it still transfers S3 objects with the boto3 scripts in
+// shock-server/plug-ins.
 //
 // It is written for S3-compatible stores as well as AWS: requests use the
 // endpoint and path-style addressing given in Config, and they carry no
@@ -37,6 +38,10 @@ var (
 	ErrNotFound = errors.New("no such object")
 	// ErrChanged: the object no longer has the ETag the caller expects.
 	ErrChanged = errors.New("object has another ETag")
+	// ErrRefused: the store answered the request with another client error
+	// (HTTP 4xx such as 403 or 400, but not 408 or 429): a failure of this
+	// request, not of the store. Uploads do not report it.
+	ErrRefused = errors.New("the store refused the request")
 )
 
 // MaxParts is the most parts S3 allows in one multipart upload.
@@ -133,8 +138,8 @@ func New(cfg Config) (*Client, error) {
 // wrap names the failed operation. For a request about one existing object
 // (HEAD, GET, DELETE) it adds ErrNotFound if the store answered "no such
 // key" (the code of a HEAD answer, which has no body, is NotFound), and
-// ErrChanged if it answered "precondition failed". The answer of the store
-// stays part of the error.
+// ErrChanged if it answered "precondition failed", and ErrRefused for any
+// other client error. The answer of the store stays part of the error.
 func wrap(op string, key string, err error) error {
 	if err == nil {
 		return nil
@@ -146,6 +151,12 @@ func wrap(op string, key string, err error) error {
 			return fmt.Errorf("s3 %s %s: %w: %w", op, key, ErrNotFound, err)
 		case "PreconditionFailed":
 			return fmt.Errorf("s3 %s %s: %w: %w", op, key, ErrChanged, err)
+		}
+	}
+	var re *awshttp.ResponseError
+	if errors.As(err, &re) {
+		if st := re.HTTPStatusCode(); st >= 400 && st < 500 && st != http.StatusRequestTimeout && st != http.StatusTooManyRequests {
+			return fmt.Errorf("s3 %s %s: %w: %w", op, key, ErrRefused, err)
 		}
 	}
 	return fmt.Errorf("s3 %s %s: %w", op, key, err)
@@ -168,7 +179,10 @@ func (c *Client) Head(ctx context.Context, key string) (Info, error) {
 	if err != nil {
 		return Info{}, wrap("head", key, err)
 	}
-	return Info{Size: aws.ToInt64(out.ContentLength), ETag: etag(out.ETag)}, nil
+	if out.ContentLength == nil {
+		return Info{}, fmt.Errorf("s3 head %s: the answer has no Content-Length", key)
+	}
+	return Info{Size: *out.ContentLength, ETag: etag(out.ETag)}, nil
 }
 
 // Delete deletes the object key. It is not an error if there is no such

@@ -618,8 +618,12 @@ func S3Delete(uuid string, location *conf.LocationConfig) (err error) {
 // error (exit status 4: access denied, bad request). Otherwise err is set if
 // there is no answer: the script could not run, failed otherwise (no
 // connection, server error, ...) or did not finish within s3DeleteTimeout
-// (it is killed then).
+// (it is killed then). With [Cache] s3_go_client the server sends the
+// request itself (s3DeleteGo), with the same outcomes.
 func S3DeleteObject(name string, location *conf.LocationConfig) (err error) {
+	if conf.S3_GO_CLIENT {
+		return s3DeleteGo(name, location)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), s3DeleteTimeout)
 	defer cancel()
 	argString := fmt.Sprintf("boto-s3-delete.py --bucket=%s --region=%s --objectname=%s --s3endpoint=%s",
