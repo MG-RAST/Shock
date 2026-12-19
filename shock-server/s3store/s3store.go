@@ -1,8 +1,9 @@
 // Package s3store is an S3 client that runs inside the server: upload,
 // download, HEAD, delete, and reads of a byte range of an object.
 //
-// DRAFT: nothing in the server calls this package yet. The server still
-// transfers S3 objects with the boto3 scripts in shock-server/plug-ins.
+// The server uses it for HEAD and delete requests with [Cache] s3_go_client;
+// it still transfers S3 objects with the boto3 scripts in
+// shock-server/plug-ins.
 //
 // It is written for S3-compatible stores as well as AWS: requests use the
 // endpoint and path-style addressing given in Config, and they carry no
@@ -178,7 +179,10 @@ func (c *Client) Head(ctx context.Context, key string) (Info, error) {
 	if err != nil {
 		return Info{}, wrap("head", key, err)
 	}
-	return Info{Size: aws.ToInt64(out.ContentLength), ETag: etag(out.ETag)}, nil
+	if out.ContentLength == nil {
+		return Info{}, fmt.Errorf("s3 head %s: the answer has no Content-Length", key)
+	}
+	return Info{Size: *out.ContentLength, ETag: etag(out.ETag)}, nil
 }
 
 // Delete deletes the object key. It is not an error if there is no such

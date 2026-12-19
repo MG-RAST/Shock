@@ -105,14 +105,39 @@ func TestS3GoHead(t *testing.T) {
 	assert.ErrorIs(t, err, errS3ObjectError)
 	assert.ErrorContains(t, err, "403")
 
-	// no answer: a server error, a throttled request
-	for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+	assert.Equal(t, []string{"HEAD /b/abc.data"}, st.got())
+	st.set(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusPreconditionFailed) })
+	_, _, err = S3Head("abc", lc)
+	assert.ErrorIs(t, err, errS3ObjectError)
+
+	// no answer: a server error, a throttled request, a request timeout
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusRequestTimeout} {
 		st.set(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) })
 		_, found, err = S3Head("abc", lc)
 		assert.False(t, found)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, fmt.Sprint(status))
 		assert.False(t, errors.Is(err, errS3ObjectError), "%d: %v", status, err)
+		assert.NotEmpty(t, st.got(), "asked the store")
 	}
+
+	// an answer without a size is no answer
+	st.set(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
+		w.Header().Set("Transfer-Encoding", "identity")
+	})
+	_, found, err = S3Head("abc", lc)
+	assert.False(t, found)
+	assert.ErrorContains(t, err, "Content-Length")
+	assert.False(t, errors.Is(err, errS3ObjectError))
+
+	// a long answer of the store is cut, and is one line
+	st.set(func(w http.ResponseWriter, r *http.Request) {
+		s3GoXMLError(w, http.StatusForbidden, "AccessDenied\n"+strings.Repeat("x", 3000))
+	})
+	err = S3Delete("abc", lc)
+	assert.ErrorIs(t, err, errS3ObjectError)
+	assert.Less(t, len(err.Error()), 600)
+	assert.NotContains(t, err.Error(), "\n")
 
 	// no answer within the time limit
 	s3HeadTimeout = 200 * time.Millisecond
@@ -162,7 +187,7 @@ func TestS3GoDelete(t *testing.T) {
 		s3GoXMLError(w, http.StatusServiceUnavailable, "SlowDown")
 	})
 	err := S3Delete("abc", lc)
-	assert.Error(t, err)
+	assert.ErrorContains(t, err, "SlowDown")
 	assert.False(t, errors.Is(err, errS3ObjectError), "%v", err)
 
 	s3DeleteTimeout = 200 * time.Millisecond
@@ -176,6 +201,8 @@ func TestS3GoDelete(t *testing.T) {
 	})
 	err = S3Delete("abc", lc)
 	assert.ErrorContains(t, err, "no answer within")
+	assert.False(t, errors.Is(err, errS3ObjectError))
+	assert.NotEmpty(t, st.got(), "asked the store")
 }
 
 // Without s3_go_client nothing changes: the scripts are run.
@@ -210,4 +237,37 @@ func TestS3GoClientIsShared(t *testing.T) {
 	other.URL = "not a url"
 	_, err = s3GoClient(&other)
 	assert.Error(t, err)
+}
+
+// Region, bucket and URL are taken as the scripts get them; a location
+// without keys, or whose URL would be empty for the client, sends nothing.
+func TestS3GoLocationValues(t *testing.T) {
+	st, lc := s3GoEnv(t)
+	st.set(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Authorization"), "/r/s3/aws4_request") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	spaced := *lc
+	spaced.Region, spaced.Bucket = "r ", "b other"
+	assert.NoError(t, S3Delete("abc", &spaced))
+	assert.Equal(t, []string{"DELETE /b/abc.data"}, st.got())
+
+	st.set(func(w http.ResponseWriter, r *http.Request) {})
+	for _, bad := range []func(*conf.LocationConfig){
+		func(l *conf.LocationConfig) { l.AuthKey = "" },
+		func(l *conf.LocationConfig) { l.SecretKey = "" },
+		func(l *conf.LocationConfig) { l.URL = " " + l.URL },
+	} {
+		l := *lc
+		bad(&l)
+		_, found, err := S3Head("abc", &l)
+		assert.False(t, found)
+		assert.ErrorContains(t, err, "location s3")
+		assert.False(t, errors.Is(err, errS3ObjectError))
+		assert.Error(t, S3Delete("abc", &l))
+	}
+	assert.Empty(t, st.got(), "no request")
 }

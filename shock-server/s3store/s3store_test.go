@@ -581,6 +581,7 @@ func TestClientErrorIsErrRefused(t *testing.T) {
 		{http.StatusBadRequest, "InvalidRequest", true},
 		{http.StatusNotFound, "NoSuchBucket", true},
 		{http.StatusTooManyRequests, "TooManyRequests", false},
+		{http.StatusRequestTimeout, "RequestTimeout", false},
 		{http.StatusInternalServerError, "InternalError", false},
 	} {
 		status, code = tc.status, tc.code

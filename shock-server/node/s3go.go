@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,10 +30,23 @@ var s3Clients = struct {
 }{m: map[s3ClientKey]*s3store.Client{}}
 
 // s3GoClient returns the client for an S3 location. Bucket and URL are the
-// ones the scripts get (s3Address).
+// ones the scripts get (s3Address), and so is the region (up to the first
+// white space). The location needs AuthKey and SecretKey: unlike boto3 the
+// client looks for credentials nowhere else.
 func s3GoClient(location *conf.LocationConfig) (*s3store.Client, error) {
 	bucket, url := s3Address(location)
-	key := s3ClientKey{url, location.Region, bucket, location.AuthKey, location.SecretKey}
+	if url == "" && location.URL != "" {
+		// not a request to AWS with the keys of this location
+		return nil, fmt.Errorf("location %s: the URL starts with white space", location.ID)
+	}
+	if location.AuthKey == "" || location.SecretKey == "" {
+		return nil, fmt.Errorf("location %s: s3_go_client needs AuthKey and SecretKey in Locations.yaml", location.ID)
+	}
+	region := ""
+	if f := strings.Fields(location.Region); len(f) > 0 {
+		region = f[0]
+	}
+	key := s3ClientKey{url, region, bucket, location.AuthKey, location.SecretKey}
 	s3Clients.Lock()
 	defer s3Clients.Unlock()
 	if c := s3Clients.m[key]; c != nil {
@@ -40,30 +54,41 @@ func s3GoClient(location *conf.LocationConfig) (*s3store.Client, error) {
 	}
 	c, err := s3store.New(s3store.Config{
 		Endpoint:  url,
-		Region:    location.Region,
+		Region:    region,
 		Bucket:    bucket,
 		AccessKey: location.AuthKey,
 		SecretKey: location.SecretKey,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("location %s: %w", location.ID, err)
 	}
 	s3Clients.m[key] = c
 	return c, nil
 }
 
+// s3GoErrText is the text of err on one line, its end if it is longer than
+// 500 bytes (as scriptErr bounds what a script wrote): the answer of a store
+// can be long.
+func s3GoErrText(err error) string {
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	if len(msg) > 500 {
+		msg = msg[len(msg)-500:]
+	}
+	return msg
+}
+
 // s3GoErr turns the error of a request that ran under ctx with the time
 // limit timeout into what the script callers report: "no answer within"
-// after the time limit, errS3ObjectError for a client error of the store,
-// err itself otherwise (no answer).
+// after the time limit, errS3ObjectError for a client error of the store
+// (among them "precondition failed"), a plain error otherwise (no answer).
 func s3GoErr(ctx context.Context, timeout time.Duration, err error) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("no answer within %s", timeout)
 	}
-	if errors.Is(err, s3store.ErrRefused) {
-		return fmt.Errorf("%w: %w", errS3ObjectError, err)
+	if errors.Is(err, s3store.ErrRefused) || errors.Is(err, s3store.ErrChanged) {
+		return fmt.Errorf("%w: %s", errS3ObjectError, s3GoErrText(err))
 	}
-	return err
+	return errors.New(s3GoErrText(err))
 }
 
 // s3HeadGo is S3Head for the object name without the script.
