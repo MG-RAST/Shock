@@ -463,3 +463,37 @@ func TestS3GoDownloadNode(t *testing.T) {
 	mustOK(t, err)
 	assert.Equal(t, s3pContent, string(got))
 }
+
+// A download that does not match the node's md5, or that cannot be checked
+// because the node has none, is not put in place.
+func TestS3GoDownloadNodeChecked(t *testing.T) {
+	gs, _ := s3pEnv(t)
+	b, _, lc := s3GoBucketEnv(t)
+	t.Run("other content", func(t *testing.T) {
+		id := uid("s3go-down-bad")
+		n := s3pNode(t, gs, id)
+		mustOK(t, os.Remove(dataPath(id)))
+		b.objects[id+".data"] = []byte("other content of the object")
+		err, _ := S3Download(id, n, lc)
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "not put in place")
+		}
+		_, err = os.Lstat(dataPath(id))
+		assert.True(t, os.IsNotExist(err), "data file after a bad download: %v", err)
+		_, err = os.Lstat(filepath.Join(uuid2CachePath(id), id+".data"))
+		assert.True(t, os.IsNotExist(err), "cache file after a bad download: %v", err)
+	})
+	t.Run("node without md5", func(t *testing.T) {
+		id := uid("s3go-down-nomd5")
+		n := s3pNode(t, gs, id)
+		mustOK(t, os.Remove(dataPath(id)))
+		delete(n.File.Checksum, "md5")
+		b.objects[id+".data"] = []byte(s3pContent)
+		err, _ := S3Download(id, n, lc)
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "no md5")
+		}
+		_, err = os.Lstat(dataPath(id))
+		assert.True(t, os.IsNotExist(err), "data file after an unchecked download: %v", err)
+	})
+}
