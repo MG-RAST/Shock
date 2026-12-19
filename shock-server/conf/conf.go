@@ -236,8 +236,8 @@ var (
 	// delete the object of a deleted or expired node at its S3 locations
 	// (node.Delete, node.InitRemoteDeletes)
 	DELETE_REMOTE bool
-	// S3_GO_CLIENT sends the HEAD and delete requests to S3 locations from
-	// the server itself (package s3store) and not with the boto3 scripts
+	// S3_GO_CLIENT makes the server talk to S3 locations itself (package
+	// s3store) and not with the boto3 scripts
 	S3_GO_CLIENT bool
 
 	// Cache eviction for space
@@ -542,7 +542,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddBool(&AUTO_UPLOAD_NODE_DIR, true, "Cache", "auto_upload_node_dir", "", "with auto_upload to an S3 default_location, also upload <id>.node.zip (idx/, <id>.subset.idx, <id>.bson) of every node and upload it again when it changes")
 	c_store.AddString(&DEFAULT_LOCATION, "", "Cache", "default_location", "", "location ID for auto-upload target")
 	c_store.AddBool(&DELETE_REMOTE, false, "Cache", "delete_remote", "", "when a node is deleted or expires, delete its object <id>.data at the S3 locations where it is stored, in the background (not for copy/subset/virtual nodes, nodes whose data file other nodes use, or locations with KeepOnNodeDelete: true)")
-	c_store.AddBool(&S3_GO_CLIENT, false, "Cache", "s3_go_client", "", "send HEAD and delete requests to S3 locations from the server itself, not with the boto3 scripts (uploads and downloads still use the scripts)")
+	c_store.AddBool(&S3_GO_CLIENT, false, "Cache", "s3_go_client", "", "talk to S3 locations from the server itself (HEAD, delete, upload, download), not with the boto3 scripts; needs AuthKey and SecretKey in Locations.yaml")
 	c_store.AddInt(&UPLOAD_WORKERS, 4, "Cache", "upload_workers", "", "number of concurrent upload workers")
 
 	// migrate

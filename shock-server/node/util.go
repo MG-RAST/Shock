@@ -307,6 +307,13 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 func s3DownloadObject(name string, path string, location *conf.LocationConfig, timeout time.Duration) (md5sum string, err error) {
 	functionName := "S3Download"
 
+	if conf.S3_GO_CLIENT {
+		if md5sum, err = s3DownloadGo(name, path, location, timeout); err != nil {
+			logger.Debug(1, "(%s) download of %s failed with %s\n", functionName, name, err)
+		}
+		return md5sum, err
+	}
+
 	baseArgString := fmt.Sprintf("boto-s3-download.py --bucket=%s --region=%s --tmpfile=%s --s3endpoint=%s",
 		location.Bucket, location.Region, path, location.URL)
 	argString := fmt.Sprintf("%s --object=%s",
@@ -419,8 +426,16 @@ func s3UploadFile(label string, itemkey string, filepath string, kept *os.File, 
 		location.Bucket, location.Region, filepath, itemkey, location.URL, s3MultipartThreshold, s3PartSize(expectedSize))
 	args := strings.Fields(argString)
 
-	// run runs the script once and captures its output
+	// run runs the script once and captures its output; with [Cache]
+	// s3_go_client the server uploads the file itself (s3UploadGo)
 	run := func() ([]byte, error) {
+		if conf.S3_GO_CLIENT {
+			out, err := s3UploadGo(itemkey, filepath, kept, expectedSize, location, timeout)
+			if err != nil {
+				logger.Debug(1, "(%s) upload of %s failed with %s\n", functionName, itemkey, err)
+			}
+			return out, err
+		}
 		ctx, cancel := context.Background(), context.CancelFunc(func() {})
 		if timeout > 0 {
 			ctx, cancel = context.WithTimeout(ctx, timeout)
