@@ -563,7 +563,14 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			}
 			// download full file
 		} else {
-			nf, err := n.FileReader()
+			// A response with a Content-Length may follow a fetch from S3
+			// (FileStream): a stream that fails is then a short response.
+			var nf node.DataReader
+			if fFunc == nil && compressionFormat == "" {
+				nf, err = n.FileStream(r.Context())
+			} else {
+				nf, err = n.FileReader()
+			}
 			if err != nil {
 				err_msg := "err:@node_Read: (node.FileReader) " + err.Error()
 				logger.Error(err_msg)
@@ -597,6 +604,15 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			if err = s.Stream(download_raw); err != nil {
 				err_msg := "err:@node_Read: (Stream) " + err.Error()
 				logger.Error(err_msg)
+			}
+			// Stream does not report an error of its source. Bytes are out
+			// already: cut the connection, so that the client does not take
+			// the response for complete.
+			if err = node.StreamErr(nf); err != nil {
+				if r.Context().Err() == nil { // else the client went away
+					logger.Error("err:@node_Read: (Stream) id=" + id + ": " + err.Error())
+				}
+				panic(http.ErrAbortHandler)
 			}
 		}
 	} else if _, ok := query["download_url"]; ok {

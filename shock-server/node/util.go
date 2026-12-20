@@ -292,7 +292,12 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 	tmpfile.Close()
 	defer os.Remove(tmpfile.Name()) // gone already once moved into place
 
-	if md5sum, err = s3DownloadObject(itemkey, tmpfile.Name(), location, 0); err != nil {
+	// plain downloads of other requests read the file while it is written
+	// (FileStream); nil without s3_go_client
+	fetch := s3FetchStart(uuid, tmpfile.Name(), nodeInstance, location.ID)
+	defer func() { fetch.finish(err) }()
+
+	if md5sum, err = s3DownloadFollowed(itemkey, tmpfile.Name(), location, 0, fetch); err != nil {
 		return
 	}
 
@@ -302,6 +307,7 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 		err = fmt.Errorf("(%s) download of %s has md5 %s, the node has %s, not put in place", functionName, uuid, md5sum, nodeMd5)
 		return
 	}
+	fetch.finish(nil) // the followers may hand out their last bytes
 
 	// move the bits into place
 	err = handleDataFile(tmpfile.Name(), uuid, functionName)
@@ -321,10 +327,16 @@ func S3Download(uuid string, nodeInstance *Node, location *conf.LocationConfig) 
 // With [Cache] s3_go_client the server downloads the object itself
 // (s3DownloadGo).
 func s3DownloadObject(name string, path string, location *conf.LocationConfig, timeout time.Duration) (md5sum string, err error) {
+	return s3DownloadFollowed(name, path, location, timeout, nil)
+}
+
+// s3DownloadFollowed is s3DownloadObject; with s3_go_client fetch (may be
+// nil) is told how far the file is written.
+func s3DownloadFollowed(name string, path string, location *conf.LocationConfig, timeout time.Duration, fetch *s3Fetch) (md5sum string, err error) {
 	functionName := "S3Download"
 
 	if conf.S3_GO_CLIENT {
-		if md5sum, err = s3DownloadGo(name, path, location, timeout); err != nil {
+		if md5sum, err = s3DownloadGo(name, path, location, timeout, fetch); err != nil {
 			logger.Debug(1, "(%s) download of %s failed with %s\n", functionName, name, err)
 		}
 		return md5sum, err
