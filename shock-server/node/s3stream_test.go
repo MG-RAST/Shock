@@ -422,11 +422,92 @@ func TestS3StreamNotUsed(t *testing.T) {
 	}
 	a.gate <- true
 	r := <-done
-	if r != nil {
+	if assert.NotNil(t, r) {
 		_, ok := r.(*os.File)
 		assert.True(t, ok, "got %T", r)
 		r.Close()
 	}
+
+	// a node that does not describe the content of the data owner (size,
+	// md5) does not follow its fetch
+	for name, change := range map[string]func(n *Node){
+		"other md5":  func(n *Node) { n.File.Checksum = map[string]string{"md5": md5Of("x")} },
+		"other size": func(n *Node) { n.File.Size++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := uid("s3stream-other")
+			n := s3StreamNode(t, gs, b, id, content)
+			a := &s3StreamAnswer{etag: md5Of(content), body: content, hold: 1000, gate: make(chan bool), begun: make(chan bool)}
+			s3StreamGate(b, a)
+			other := *n
+			change(&other)
+			done := make(chan DataReader, 1)
+			go func() {
+				r, err := other.FileStream(context.Background())
+				assert.NoError(t, err)
+				done <- r
+			}()
+			<-a.begun
+			select {
+			case r := <-done:
+				t.Fatalf("got %T before the fetch ended", r)
+			case <-time.After(100 * time.Millisecond):
+			}
+			a.gate <- true
+			if r := <-done; assert.NotNil(t, r) {
+				_, ok := r.(*os.File)
+				assert.True(t, ok, "got %T", r)
+				r.Close()
+			}
+		})
+	}
+
+	// without s3_go_client no fetch is registered
+	conf.S3_GO_CLIENT = false
+	assert.Nil(t, s3FetchStart("x", os.DevNull, n, "s3"))
+}
+
+// The bytes have the md5 of the node but not its sha256: the stream fails.
+// A file of one byte is held back whole.
+func TestS3StreamSHA256AndOneByte(t *testing.T) {
+	gs, b := s3StreamEnv(t)
+	content := s3StreamContent(64 << 10)
+	id := uid("s3stream-sha")
+	n := s3StreamNode(t, gs, b, id, content)
+	n.File.Checksum["sha256"] = "00" + n.File.Checksum["sha256"][2:]
+	a := &s3StreamAnswer{etag: md5Of(content), body: content, hold: 1000, gate: make(chan bool), begun: make(chan bool)}
+	s3StreamGate(b, a)
+	r, err := n.FileStream(context.Background())
+	mustOK(t, err)
+	defer r.Close()
+	if _, ok := r.(*s3Stream); !assert.True(t, ok, "got %T", r) {
+		a.gate <- true
+		return
+	}
+	a.gate <- true
+	got, err := io.ReadAll(r)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "sha256")
+	}
+	assert.Less(t, len(got), len(content))
+	assert.Error(t, StreamErr(r))
+	s3StreamInPlace(t, id, content) // the fetch compares the md5 only
+
+	id = uid("s3stream-one")
+	n = s3StreamNode(t, gs, b, id, "x")
+	a = &s3StreamAnswer{etag: md5Of("x"), body: "x", hold: 0, gate: make(chan bool), begun: make(chan bool)}
+	s3StreamGate(b, a)
+	r1, err := n.FileStream(context.Background())
+	mustOK(t, err)
+	defer r1.Close()
+	if _, ok := r1.(*s3Stream); !assert.True(t, ok, "got %T", r1) {
+		a.gate <- true
+		return
+	}
+	a.gate <- true
+	got, err = io.ReadAll(r1)
+	mustOK(t, err)
+	assert.Equal(t, "x", string(got))
 }
 
 // s3StreamServe answers as the download handler does (controller/node

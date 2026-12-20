@@ -105,7 +105,7 @@ func (ft *s3Fetch) announced(info s3store.Info) {
 	}
 	ft.mu.Lock()
 	ft.asStored = -1
-	if ft.etag != "" && info.ETag == ft.etag && info.Size == ft.size {
+	if ft.etag != "" && strings.EqualFold(info.ETag, ft.etag) && info.Size == ft.size {
 		ft.asStored = 1
 	}
 	ft.changed()
@@ -256,6 +256,9 @@ func (s *s3Stream) Read(p []byte) (int, error) {
 			}
 			if err != nil && err != io.EOF {
 				return 0, s.fail(fmt.Errorf("download of %s: reading the file: %w", ft.uuid, err))
+			}
+			if done {
+				return 0, s.fail(fmt.Errorf("download of %s: the file ends at %d of %d bytes", ft.uuid, s.off, ft.size))
 			}
 			// a new try truncated the file: wait for it
 		}

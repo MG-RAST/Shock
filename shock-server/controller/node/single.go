@@ -571,6 +571,9 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			} else {
 				nf, err = n.FileReader()
 			}
+			if err != nil && r.Context().Err() != nil {
+				return // the client went away while waiting for the fetch
+			}
 			if err != nil {
 				err_msg := "err:@node_Read: (node.FileReader) " + err.Error()
 				logger.Error(err_msg)
