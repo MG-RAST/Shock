@@ -313,11 +313,25 @@ func (c *Client) uploadParts(ctx context.Context, key string, uploadID *string, 
 // It is an error if the store sends fewer bytes than it announced. After an
 // error w may hold a part of the object.
 func (c *Client) Download(ctx context.Context, key string, w io.Writer) (Info, error) {
+	return c.DownloadAnnounced(ctx, key, w, nil)
+}
+
+// DownloadAnnounced is Download; before the first byte is written to w it
+// calls announced (if not nil) with what the store says about the object it
+// is about to send: the ETag and the size, -1 if the answer has no length.
+func (c *Client) DownloadAnnounced(ctx context.Context, key string, w io.Writer, announced func(Info)) (Info, error) {
 	out, err := c.api.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: &key})
 	if err != nil {
 		return Info{}, wrap("download", key, err)
 	}
 	defer out.Body.Close()
+	if announced != nil {
+		size := int64(-1)
+		if out.ContentLength != nil {
+			size = *out.ContentLength
+		}
+		announced(Info{Size: size, ETag: etag(out.ETag)})
+	}
 	n, err := io.Copy(w, out.Body)
 	if err != nil {
 		return Info{}, wrap("download", key, err)

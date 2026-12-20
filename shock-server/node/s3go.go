@@ -235,7 +235,8 @@ func (s *stallWriter) Write(p []byte) (int, error) {
 // s3DownloadOnce downloads the object name into the existing file path,
 // replacing its content, and returns the md5 (hex) of what it wrote. An
 // error of the file wraps errS3LocalFile.
-func s3DownloadOnce(ctx context.Context, c *s3store.Client, name string, path string) (md5sum string, err error) {
+func s3DownloadOnce(ctx context.Context, c *s3store.Client, name string, path string, fetch *s3Fetch) (md5sum string, err error) {
+	fetch.begin() // before the file is truncated
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errS3LocalFile, err)
@@ -248,7 +249,7 @@ func s3DownloadOnce(ctx context.Context, c *s3store.Client, name string, path st
 	defer timer.Stop()
 	h := md5.New()
 	w := &stallWriter{w: f, alive: func() { timer.Reset(s3DownloadStall) }}
-	_, err = c.Download(ctx, name, io.MultiWriter(w, h))
+	_, err = c.DownloadAnnounced(ctx, name, io.MultiWriter(w, h, fetch), fetch.announced)
 	if err != nil {
 		if w.err != nil {
 			return "", fmt.Errorf("%w: %w", errS3LocalFile, w.err)
@@ -264,8 +265,9 @@ func s3DownloadOnce(ctx context.Context, c *s3store.Client, name string, path st
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// s3DownloadGo is s3DownloadObject without the script.
-func s3DownloadGo(name string, path string, location *conf.LocationConfig, timeout time.Duration) (md5sum string, err error) {
+// s3DownloadGo is s3DownloadObject without the script. fetch (may be nil) is
+// told how far the file is written, for readers that follow it (s3stream.go).
+func s3DownloadGo(name string, path string, location *conf.LocationConfig, timeout time.Duration, fetch *s3Fetch) (md5sum string, err error) {
 	c, err := s3GoClient(location)
 	if err != nil {
 		return "", err
@@ -276,7 +278,7 @@ func s3DownloadGo(name string, path string, location *conf.LocationConfig, timeo
 	}
 	defer cancel()
 	for try := 1; ; try++ {
-		if md5sum, err = s3DownloadOnce(ctx, c, name, path); err == nil {
+		if md5sum, err = s3DownloadOnce(ctx, c, name, path, fetch); err == nil {
 			return md5sum, nil
 		}
 		if timeout > 0 && ctx.Err() != nil {
