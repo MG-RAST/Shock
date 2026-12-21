@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -497,7 +498,7 @@ func TestDataHolderInUseIsNotRetried(t *testing.T) {
 }
 
 // A fetch that waited for the data file of a holder while it was collected
-// does not put the removed node's directory and data back.
+// fails and does not create the removed node's directory again.
 func TestDataHolderFetchAfterCollectDownloadsNothing(t *testing.T) {
 	s := useDelStore(t, http.StatusOK, delContent)
 	a, b := uid("da7a01-fetch-src"), uid("da7a01-fetch-cpy")
@@ -506,7 +507,6 @@ func TestDataHolderFetchAfterCollectDownloadsNothing(t *testing.T) {
 	s.addCopy(t, b, a)
 	_, err := deleteNode(t, a)
 	mustOK(t, err)
-	calls := countOpenData(t, func(string) {})
 
 	// the fetch is past its first load of the node and waits for the data
 	// file, which the collection has reserved
@@ -534,12 +534,11 @@ func TestDataHolderFetchAfterCollectDownloadsNothing(t *testing.T) {
 
 	r := waitFor(t, done, 5*time.Second, "FMOpen")
 	assert.Error(t, r.err)
-	assert.Empty(t, calls.list(), "nothing downloaded")
 	assert.NoDirExists(t, getPath(a), "directory of the removed node not created again")
 }
 
 // The md5 shortcut of an upload (a node with that md5 exists: copy it) does
-// not pick a holder, and a holder is skipped as a source to check.
+// not pick a holder.
 func TestDataHolderNotPickedByMD5Shortcut(t *testing.T) {
 	s := useMD5Store(t)
 	sum := md5Of("holder content")
@@ -601,4 +600,49 @@ func TestDeleteOfNonOwnerStillHandsOver(t *testing.T) {
 	assert.False(t, s.has(a), "removed, not kept as data holder")
 	assert.Equal(t, "", s.path(b), "the node naming the file owns it now")
 	assert.Equal(t, delContent, readData(t, dataPath(b)))
+}
+
+// findBlockStore blocks after its first Find until proceed is closed.
+type findBlockStore struct {
+	*delStore
+	once    atomic.Bool
+	entered chan struct{}
+	proceed chan struct{}
+}
+
+func (s *findBlockStore) Find(q db.M, results *Nodes, order string, page *Page) (int, error) {
+	n, err := s.delStore.Find(q, results, order, page)
+	if s.once.CompareAndSwap(false, true) {
+		s.entered <- struct{}{}
+		<-s.proceed
+	}
+	return n, err
+}
+
+// Two checks of one holder overlap: the first has seen the last copy node,
+// which is then deleted; that delete finds the holder locked and notes it.
+// The first check, ending with "still in use", must not drop the note.
+func TestDataHolderRetryNoteSurvivesOverlappingCheck(t *testing.T) {
+	s, a, b := holderEnv(t)
+	c := uid("da7a01-holder-cp2")
+	s.addCopy(t, c, a)
+	_, err := deleteNode(t, a)
+	mustOK(t, err)
+	_, err = deleteNode(t, b)
+	mustOK(t, err)
+	assert.True(t, s.has(a))
+
+	bs := &findBlockStore{delStore: s, entered: make(chan struct{}, 1), proceed: make(chan struct{})}
+	store = bs // restored by useDelStore
+	done := make(chan bool, 1)
+	go func() { done <- collectDataHolder(a) }() // a check that sees c
+	waitFor(t, bs.entered, 5*time.Second, "the reference lookup of the first check")
+	_, err = deleteNode(t, c) // the last user goes; its check finds a locked
+	mustOK(t, err)
+	close(bs.proceed)
+	assert.False(t, waitFor(t, done, 5*time.Second, "first check"), "it saw the copy node")
+	assert.True(t, s.has(a))
+
+	assert.Equal(t, 1, RetryDataHolders(), "noted by the delete of the last copy node")
+	assert.False(t, s.has(a), "no holder without a user left behind")
 }

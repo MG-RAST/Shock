@@ -121,13 +121,11 @@ var (
 // RetryDataHolders.
 func collectDataHolder(id string) bool {
 	deleted, retry := tryCollectDataHolder(id)
-	pendingHoldersMu.Lock()
 	if retry {
+		pendingHoldersMu.Lock()
 		pendingHolders[id] = struct{}{}
-	} else {
-		delete(pendingHolders, id)
+		pendingHoldersMu.Unlock()
 	}
-	pendingHoldersMu.Unlock()
 	return deleted
 }
 
@@ -156,6 +154,14 @@ func tryCollectDataHolder(id string) (deleted bool, retry bool) {
 		return false, true
 	}
 	defer locker.NodeLockMgr.UnlockNode(id)
+
+	// The note is dropped here, under the lock and before the lookups, and
+	// never after them: a check that finds this lock taken from now on adds
+	// its note after this point, so it is not lost if this check still saw
+	// the node whose delete started that one.
+	pendingHoldersMu.Lock()
+	delete(pendingHolders, id)
+	pendingHoldersMu.Unlock()
 
 	// as the eviction guard: nothing else may work on the data file
 	TransitMapMutex.Lock()

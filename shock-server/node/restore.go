@@ -41,7 +41,7 @@ func RestoreRequest(w http.ResponseWriter, r *http.Request) {
 	// Load node by id; a change is made and saved under the node lock, on
 	// the node loaded after the lock was taken
 	var n *Node
-	admin := u != nil && u.Admin
+	admin := !conf.USE_AUTH || (u != nil && u.Admin)
 	if rmeth == "POST" {
 		n, err = loadForDataAdmin(nid, admin, true)
 		if err == nil {

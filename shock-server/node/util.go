@@ -146,7 +146,7 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	// The node may have been removed while this request waited (a data
 	// holder collected with the last node using it): nothing to download
 	// then, and nothing may be put back in its place.
-	if _, err = loadAny(uuid); err != nil {
+	if nodeInstance, err = loadAny(uuid); err != nil {
 		return nil, fmt.Errorf("(FMOpen) loading node %s again: %w", uuid, err)
 	}
 
