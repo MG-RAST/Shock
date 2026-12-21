@@ -593,7 +593,7 @@ func processNodeArchive(r nodeArchive, lc *conf.LocationConfig, now time.Time) (
 	// them must not replace the one that still holds them.
 	bucket, url := s3Address(lc)
 	if r.UploadedAt != nil && r.Location == lc.ID && r.Bucket == bucket && r.URL == url {
-		if n, lerr := Load(id); lerr == nil {
+		if n, lerr := loadAny(id); lerr == nil {
 			if lost := archiveWouldLose(n, r.Sha256); len(lost) > 0 {
 				return fail(fmt.Errorf("%s missing locally and not restored from the uploaded archive, which is not replaced by one without them", strings.Join(lost, ", ")), false)
 			}
@@ -603,7 +603,7 @@ func processNodeArchive(r nodeArchive, lc *conf.LocationConfig, now time.Time) (
 	if err := lockArchiveNode(id); err != nil {
 		return fail(fmt.Errorf("node lock: %w", err), false)
 	}
-	if _, err := Load(id); err != nil {
+	if _, err := loadAny(id); err != nil {
 		locker.NodeLockMgr.UnlockNode(id)
 		if !db.IsNotFound(err) {
 			return fail(fmt.Errorf("cannot load the node: %w", err), true)
@@ -664,7 +664,7 @@ func recordNodeArchive(id string, saves int64, up *nodeArchive) (done bool, stop
 		naInfof("(NodeArchive) uploaded the archive %s to %s (%d bytes, sha256 %s)", archiveObjectName(id), up.Location, up.Size, up.Sha256)
 		return true, false
 	}
-	if _, err = Load(id); !db.IsNotFound(err) {
+	if _, err = loadAny(id); !db.IsNotFound(err) {
 		naErrorf("(NodeArchive) the archive of node %s was uploaded but its record is gone (node lookup: %v)", id, err)
 		return false, false
 	}

@@ -123,7 +123,7 @@ func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err 
 		}
 		ownerNode := src
 		if owner != src.Id {
-			if ownerNode, err = Load(owner); err != nil {
+			if ownerNode, err = loadAny(owner); err != nil {
 				if db.IsNotFound(err) {
 					// a dangling reference: nothing to restore through it
 					return src, unlock, nil

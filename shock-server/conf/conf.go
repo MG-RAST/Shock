@@ -164,6 +164,10 @@ var (
 	GOMAXPROCS    string
 	MAX_REVISIONS int // max number of node revisions to keep; values < 0 mean keep all
 
+	// COLLECT_DATA_HOLDERS lets the node reaper remove data holders that no
+	// node uses any more (node.SweepDataHolders)
+	COLLECT_DATA_HOLDERS bool
+
 	// limits of one archive unpack (unpack_node); 0 means no limit
 	MAX_UNPACK_ENTRIES int // archive entries
 	MAX_UNPACK_BYTES   int // uncompressed bytes written
@@ -470,6 +474,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 
 	// Runtime
 	c_store.AddInt(&EXPIRE_WAIT, 60, "Runtime", "expire_wait", "", "")
+	c_store.AddBool(&COLLECT_DATA_HOLDERS, false, "Runtime", "collect_data_holders", "", "let the node reaper remove deleted nodes kept as data holders once no node uses their data file any more (older than a day)")
 	c_store.AddString(&GOMAXPROCS, "", "Runtime", "GOMAXPROCS", "", "")
 	c_store.AddInt(&MAX_REVISIONS, 3, "Runtime", "max_revisions", "", "")
 	c_store.AddInt(&MAX_UNPACK_ENTRIES, 100000, "Runtime", "max_unpack_entries", "", "most entries (files, directories and others) an archive unpacked into nodes (unpack_node) may have; 0 means no limit")

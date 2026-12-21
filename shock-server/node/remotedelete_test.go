@@ -352,11 +352,9 @@ func TestRdelKeepOnNodeDelete(t *testing.T) {
 	assert.Equal(t, []string{id + "@s3"}, e.deleted(), "no delete at s3keep")
 }
 
-// A copy node's delete queues nothing (it has no object of its own, even if
-// its locations say stored). Deleting the node whose data file a copy node
-// uses hands the data file over and keeps the object; the copy reads the
-// data, also after a cache reaper pass, and deleting the copy (which has no
-// location) queues nothing either: the object stays.
+// Copy nodes never queue the data file object. A node deleted while a copy
+// node uses its data file stays as the data holder with its object; when the
+// last copy node is deleted, the holder goes and its object is deleted.
 func TestRdelCopyNodeKeepsObject(t *testing.T) {
 	e := rdelEnv(t)
 	src, cp, cp2 := uid("rdel-copied"), uid("rdel-copy"), uid("rdel-copy2")
@@ -378,32 +376,36 @@ func TestRdelCopyNodeKeepsObject(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, e.ds.has(cp2))
 	assert.Zero(t, e.m.count(), "copy node: nothing queued")
+	assert.False(t, isDataHolder(src), "another copy node uses the data file")
 
 	deleted, err := deleteNode(t, src)
 	assert.NoError(t, err)
 	assert.True(t, deleted)
-	assert.Equal(t, "", e.ds.path(cp), "data file handed over to the copy")
-	assert.Zero(t, e.m.count(), "handed over: nothing queued")
+	assert.True(t, isDataHolder(src), "kept as data holder")
+	_, err = Load(src)
+	assert.True(t, db.IsNotFound(err), "not found for the API")
+	assert.Equal(t, dataPath(src), e.ds.path(cp), "copy node unchanged")
+	assert.Zero(t, e.m.count(), "data holder: nothing queued")
 	assert.Equal(t, s3pContent, rdelRead(t, cp))
 
-	// a cache reaper pass: the cached copy of src is kept (its node is gone,
-	// its cache dir pinned for cp), cp has no cached copy of its own
-	inPass(t, append(storeIDs(e.gs.memStore), src)...)
+	// a cache reaper pass: the cached copy of the holder is kept, a node
+	// uses it
+	inPass(t, storeIDs(e.gs.memStore)...)
 	d, release := cacheEvictionGuard(src)
-	assert.Equal(t, cache.GuardDrop, d)
-	assert.Nil(t, release)
-	d, release = cacheEvictionGuard(cp)
 	assert.NotEqual(t, cache.GuardEvict, d)
+	assert.NotEqual(t, cache.GuardDrop, d)
 	assert.Nil(t, release)
 	assert.Equal(t, s3pContent, rdelRead(t, cp), "the copy still reads")
 	assert.Empty(t, e.b.downloads)
 
 	_, err = deleteNode(t, cp)
 	assert.NoError(t, err)
+	assert.False(t, e.ds.has(src), "holder removed with its last copy node")
+	assert.NoDirExists(t, getPath(src))
 	_, err = RunRemoteDeletes(time.Now())
 	assert.NoError(t, err)
-	assert.Empty(t, e.deleted())
-	assert.True(t, e.hasObject(src), "object of the handed-over node kept")
+	assert.Equal(t, []string{src + "@s3"}, e.deleted())
+	assert.False(t, e.hasObject(src), "object of the holder deleted")
 }
 
 // A failed remote delete does not fail the node delete; the record stays

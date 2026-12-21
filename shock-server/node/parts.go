@@ -69,6 +69,10 @@ func (node *Node) addVirtualParts(ids []string) (err error) {
 	}
 	node.File.Virtual = true
 	for _, n := range nodes {
+		if n.DataHolderSince != nil {
+			// deleted, kept only as the holder of data other nodes use
+			return errors.New("unable to load all node ids.")
+		}
 		if n.HasFile() && !n.HasFileLock() {
 			node.File.VirtualParts = append(node.File.VirtualParts, n.Id)
 		} else {

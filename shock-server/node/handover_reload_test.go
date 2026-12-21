@@ -50,7 +50,7 @@ func holdLock(t *testing.T, id string) (unlock func()) {
 // nodes using o's data file and now waits for the lock of a copy node.
 func startDeleteWaitingOn(t *testing.T, s *delStore, o string) chan deleteResult {
 	t.Helper()
-	del := startDelete(t, o)
+	del := startHandOver(t, o)
 	assertWaiting(t, del, "Delete while a copy node is locked")
 	assert.Equal(t, 1, s.refQueries(), "Delete looked up the copy nodes before waiting")
 	return del
@@ -143,7 +143,7 @@ func TestDeleteHandsOverToCopyWithFile(t *testing.T) {
 	s.addFileless(t, x, o)
 	s.addCopy(t, y, o)
 
-	ok, err := deleteNode(t, o)
+	ok, err := handOverNode(t, o)
 	mustOK(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, "", s.path(y))
@@ -247,7 +247,7 @@ func TestDeleteHandOverDoesNotResurrectDeletedCopy(t *testing.T) {
 	bs := &blockOneDelete{delStore: s, id: x, entered: make(chan struct{}, 1), proceed: make(chan struct{})}
 	store = bs
 
-	delX := startDelete(t, x)
+	delX := startHandOver(t, x)
 	waitFor(t, bs.entered, time.Second, "Delete of "+x+" holding its lock")
 	delO := startDeleteWaitingOn(t, s, o)
 	close(bs.proceed)

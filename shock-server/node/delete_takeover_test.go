@@ -29,18 +29,39 @@ import (
 type delStore struct {
 	*guardStore
 	findErr    error
+	virtual    map[string]string // part id -> a virtual node that has it
+	virtualErr error
 	failSave   map[string]error
 	saveScript map[string][]error
 	deleteErr  error
 }
 
 func (s *delStore) Find(q db.M, results *Nodes, order string, page *Page) (int, error) {
-	if _, ok := q["file.virtual_parts"]; ok {
+	if part, ok := q["file.virtual_parts"]; ok {
 		*results = Nodes{}
+		if s.virtualErr != nil {
+			return 0, s.virtualErr
+		}
+		if v := s.virtual[part.(string)]; v != "" {
+			*results = Nodes{&Node{Id: v}}
+		}
 		return 0, nil
 	}
 	if s.findErr != nil {
 		return 0, s.findErr
+	}
+	// the query of the data holder sweep
+	if h, ok := q["data_holder_since"].(db.M); ok {
+		cutoff := h["$lt"].(time.Time)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		*results = Nodes{}
+		for _, n := range s.nodes {
+			if n.DataHolderSince != nil && n.DataHolderSince.Before(cutoff) {
+				*results = append(*results, copyNode(n))
+			}
+		}
+		return len(*results), nil
 	}
 	count, err := s.guardStore.Find(q, results, order, page)
 	sort.Slice(*results, func(i, j int) bool { return (*results)[i].Id < (*results)[j].Id })
@@ -184,9 +205,9 @@ func noOpenData(t *testing.T) {
 	t.Cleanup(func() { openData = prev })
 }
 
-// Delete does not download: if the node has a file that other nodes use and
-// its data file is missing (evicted, also a dangling link), it is refused with
-// ErrDataFileMissing (HTTP 409) before anything changes.
+// Delete does not download and does not need the data file: a node that
+// other nodes use is kept as their data holder also if its data file is
+// missing (evicted, also a dangling link). Nothing is moved.
 func TestDeleteWithCopiesRefusedWhenDataMissing(t *testing.T) {
 	for _, state := range []string{"no cache dir", "empty cache dir", "dangling link", "pinned dangling link"} {
 		t.Run(state, func(t *testing.T) {
@@ -210,17 +231,11 @@ func TestDeleteWithCopiesRefusedWhenDataMissing(t *testing.T) {
 			t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
 
 			deleted, err := deleteNode(t, a)
-			assert.False(t, deleted)
-			if assert.ErrorIs(t, err, ErrDataFileMissing) {
-				if pinned {
-					// reading the node cannot restore it: no download into a pinned dir
-					assert.Contains(t, err.Error(), "node "+a+" not deleted: data file "+dataPath(a)+" missing, used by 2 node(s) ["+b+","+c+"]; its cache directory is pinned")
-					assert.NotContains(t, err.Error(), "GET ?download")
-				} else {
-					assert.Contains(t, err.Error(), "node "+a+" not deleted: data file "+dataPath(a)+" missing (evicted?), used by 2 node(s) ["+b+","+c+"]; read it once (GET ?download) and retry")
-				}
-			}
-			assert.True(t, s.has(a), "node kept")
+			assert.NoError(t, err)
+			assert.True(t, deleted)
+			assert.True(t, isDataHolder(a), "kept as data holder")
+			_, lerr := Load(a)
+			assert.True(t, db.IsNotFound(lerr), "not found for the API")
 			assert.DirExists(t, uuid2Path(a))
 			for _, id := range []string{b, c} {
 				assert.Equal(t, dataPath(a), s.path(id), "copy node unchanged: "+id)
@@ -233,6 +248,14 @@ func TestDeleteWithCopiesRefusedWhenDataMissing(t *testing.T) {
 			}
 			assert.Equal(t, pinned, cache.Pinned(a), "pin unchanged")
 			assert.True(t, lockFree(a), "node lock released")
+
+			// a second delete finds nothing to do
+			h, err := loadAny(a)
+			mustOK(t, err)
+			deleted, err = h.Delete()
+			assert.NoError(t, err)
+			assert.True(t, deleted)
+			assert.True(t, isDataHolder(a))
 		})
 	}
 }
@@ -409,7 +432,7 @@ func TestDeleteSaveFailureUndoesHandOver(t *testing.T) {
 			// a transient failure: the save fails, its restore works
 			s.saveScript[failing] = []error{errors.New("write conflict")}
 
-			deleted, err := deleteNode(t, a)
+			deleted, err := handOverNode(t, a)
 			assert.False(t, deleted)
 			if assert.Error(t, err) {
 				assert.Contains(t, err.Error(), "hand-over undone")
@@ -441,7 +464,7 @@ func TestDeletePinsAfterLockingAndUnpinsOnFailure(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		n, _ := Load(a)
-		_, err := n.Delete()
+		_, err := n.deleteByHandOver()
 		done <- err
 	}()
 	time.Sleep(300 * time.Millisecond)
@@ -462,7 +485,7 @@ func TestDeletePinsAfterLockingAndUnpinsOnFailure(t *testing.T) {
 	mustOK(t, os.RemoveAll(uuid2Path(d)))
 	cachedCopyOf(t, c)
 	t.Cleanup(func() { os.RemoveAll(uuid2CachePath(c)) })
-	deleted, err := deleteNode(t, c)
+	deleted, err := handOverNode(t, c)
 	assert.False(t, deleted)
 	assert.Error(t, err)
 	assert.False(t, cache.Pinned(c), "no pin leaked")
@@ -481,7 +504,7 @@ func TestHandOverKeepsExistingPin(t *testing.T) {
 	mustOK(t, cache.Keep(a))
 	s.failSave[b] = errors.New("write conflict")
 
-	_, err := deleteNode(t, a)
+	_, err := handOverNode(t, a)
 	assert.Error(t, err)
 	assert.True(t, cache.Pinned(a))
 }
@@ -531,7 +554,7 @@ func TestDeleteRestoreFailureLeavesFileWithCopy(t *testing.T) {
 			t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
 			s.saveScript[b], s.saveScript[c] = tc.b, tc.c
 
-			deleted, err := deleteNode(t, a)
+			deleted, err := handOverNode(t, a)
 			assert.False(t, deleted)
 			if assert.Error(t, err) {
 				assert.Contains(t, err.Error(), "could not be fully undone")
@@ -541,7 +564,7 @@ func TestDeleteRestoreFailureLeavesFileWithCopy(t *testing.T) {
 
 			// retry with a working database: aborts without a download, nothing is lost
 			noOpenData(t)
-			deleted, err = deleteNode(t, a)
+			deleted, err = handOverNode(t, a)
 			assert.False(t, deleted)
 			assert.ErrorIs(t, err, ErrDataFileMissing)
 			assertLeftWithCopy(t, s, a, b)
@@ -561,14 +584,14 @@ func TestDeleteDBFailureAfterHandOverKeepsPin(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
 	s.deleteErr = errors.New("mongo down")
 
-	deleted, err := deleteNode(t, a)
+	deleted, err := handOverNode(t, a)
 	assert.False(t, deleted)
 	assert.Error(t, err)
 	assert.Equal(t, "", s.path(b))
 	assertLeftWithCopy(t, s, a, b)
 
 	s.deleteErr = nil
-	deleted, err = deleteNode(t, a)
+	deleted, err = handOverNode(t, a)
 	mustOK(t, err)
 	assert.True(t, deleted)
 	assert.True(t, cache.Pinned(a))

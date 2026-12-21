@@ -269,7 +269,7 @@ func cacheEvictionGuard(id string) (d cache.Decision, release func()) {
 	}
 
 	start := time.Now()
-	n, err := Load(id)
+	n, err := loadAny(id)
 	if err != nil {
 		if db.IsNotFound(err) {
 			return decide(cache.GuardDrop, "node not in the database (orphan, left to the cleanup tool)")
@@ -366,6 +366,8 @@ func (nr *NodeReaper) pass() {
 			}
 		}
 	}
+
+	SweepDataHolders(time.Now())
 
 	// garbage collection: remove old nodes from Lockers, value is hours old
 	locker.NodeLockMgr.RemoveOld(1)

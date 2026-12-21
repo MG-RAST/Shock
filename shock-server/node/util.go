@@ -124,7 +124,7 @@ func FMOpen(filepath string) (f *os.File, err error) {
 		return nil, fmt.Errorf("(FMOpen) data file of node %s is missing and its cache directory is pinned for a copy node, not downloading", uuid)
 	}
 
-	nodeInstance, err := Load(uuid)
+	nodeInstance, err := loadAny(uuid)
 	if err != nil {
 		return nil, fmt.Errorf("(FMOpen) loading node %s: %w", uuid, err)
 	}

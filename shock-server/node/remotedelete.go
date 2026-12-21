@@ -312,7 +312,7 @@ func (node *Node) queueRemoteDeletes(refs int, newOwner string) {
 		}
 		return
 	}
-	cur, err := Load(node.Id)
+	cur, err := loadAny(node.Id)
 	if err != nil {
 		if db.IsNotFound(err) {
 			logger.Debug(2, "(Node->Delete) %s is gone already, no remote objects queued", node.Id)
@@ -428,7 +428,7 @@ func processRemoteDelete(r remoteDelete, now time.Time) (done bool, stop bool) {
 		return false, stop
 	}
 
-	if _, err := Load(r.NodeId); err == nil {
+	if _, err := loadAny(r.NodeId); err == nil {
 		return drop("the node exists (its delete failed)")
 	} else if !db.IsNotFound(err) {
 		return fail(fmt.Errorf("cannot look up the node: %w", err), true)
@@ -439,6 +439,12 @@ func processRemoteDelete(r remoteDelete, now time.Time) (done bool, stop bool) {
 		ref, err := findRemoteDeleteRef(r.NodeId)
 		if err != nil {
 			return fail(fmt.Errorf("cannot look up the nodes that refer to its data file: %w", err), true)
+		}
+		if ref == "" {
+			// a virtual node made while the node was deleted still reads it
+			if ref, err = virtualReference(r.NodeId); err != nil {
+				return fail(fmt.Errorf("cannot look up the virtual nodes that use it: %w", err), true)
+			}
 		}
 		if ref != "" {
 			if len(objects) == 1 {

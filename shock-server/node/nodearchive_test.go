@@ -919,9 +919,10 @@ func TestNaDeleteQueuesArchive(t *testing.T) {
 	assert.Zero(t, r.m.count())
 }
 
-// The archive belongs to the node id alone: a copy node's delete and the
-// delete of a node whose data file is handed over queue the archive only;
-// the data file object is kept.
+// The archive belongs to the node id alone: a copy node's delete queues its
+// archive only. A node kept as data holder keeps its archive record (the
+// archive is uploaded again without the user's metadata); archive and data
+// file object are queued when the holder goes with its last copy node.
 func TestNaDeleteCopyAndHandOverQueueArchiveOnly(t *testing.T) {
 	r, _, deletedObjects := naRdelEnv(t)
 	src, cp := uid("na-del-src"), uid("na-del-copy")
@@ -949,19 +950,26 @@ func TestNaDeleteCopyAndHandOverQueueArchiveOnly(t *testing.T) {
 
 	_, err = deleteNode(t, src)
 	assert.NoError(t, err)
-	assert.Equal(t, "", r.ds.path(cp), "handed over")
-	rec, ok = r.m.get(src, "s3")
-	if assert.True(t, ok, "handed over: archive queued") {
-		assert.Equal(t, []string{src + ".node.zip"}, rec.Objects)
-	}
+	assert.True(t, isDataHolder(src))
+	assert.Equal(t, dataPath(src), r.ds.path(cp), "copy node unchanged")
+	_, ok = r.m.get(src, "s3")
+	assert.False(t, ok, "data holder: nothing queued")
 
 	_, err = RunRemoteDeletes(time.Now())
 	assert.NoError(t, err)
 	assert.Empty(t, r.deleted(), "no data file object deleted")
 	assert.True(t, r.hasObject(src), "data file object kept")
+	assert.Equal(t, []string{cp2 + ".node.zip@s3"}, deletedObjects())
+
+	_, err = deleteNode(t, cp)
+	assert.NoError(t, err)
+	assert.False(t, r.ds.has(src), "holder removed with its last copy node")
+	_, err = RunRemoteDeletes(time.Now())
+	assert.NoError(t, err)
+	assert.Equal(t, []string{src + "@s3"}, r.deleted(), "data file object of the holder")
 	got := deletedObjects()
 	sort.Strings(got)
-	want := []string{cp2 + ".node.zip@s3", src + ".node.zip@s3"}
+	want := []string{cp + ".node.zip@s3", cp2 + ".node.zip@s3", src + ".node.zip@s3"}
 	sort.Strings(want)
 	assert.Equal(t, want, got)
 }
