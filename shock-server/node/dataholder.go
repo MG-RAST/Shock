@@ -3,6 +3,7 @@ package node
 import (
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
@@ -32,10 +33,11 @@ var dataHolderGrace = 24 * time.Hour
 // markDataHolder turns node, deleted while refs other nodes use its data
 // file, into a data holder and saves it. The caller holds the node lock and
 // loaded node under it. Kept: the file description (size, checksums,
-// format), the locations, the pending-upload mark, the type and the indexes
-// with their files (an index built through a copy node is stored with the
-// owner). Removed: attributes, ACL, tags, linkages, revisions, expiration,
-// priority, the restore flag and the file name. If the save fails the
+// format), the locations, the pending-upload mark, the priority and the
+// restore flag (the location API lists and moves the data of a holder as
+// that of any node), the type and the indexes with their files (an index
+// built through a copy node is stored with the owner). Removed: attributes,
+// ACL, tags, linkages, revisions, expiration and the file name. If the save fails the
 // sidecar is written back as it was and the node is unchanged.
 func (node *Node) markDataHolder(refs int) error {
 	orig := *node
@@ -46,18 +48,16 @@ func (node *Node) markDataHolder(refs int) error {
 	node.Linkages = nil
 	node.Revisions = nil
 	node.Expiration = time.Time{}
-	node.Priority = 0
-	node.Restore = false
 	node.File.Name = ""
 	node.DataHolderSince = &now
 
 	sidecar := fmt.Sprintf("%s/%s.bson", node.Path(), node.Id)
 	before, rerr := os.ReadFile(sidecar)
 	if err := node.saveAsIs(); err != nil {
-		if rerr == nil {
-			if werr := os.WriteFile(sidecar, before, 0600); werr != nil {
-				logger.Errorf("(Node->Delete) cannot write back the sidecar of %s after the failed save: %s", node.Id, werr.Error())
-			}
+		if rerr != nil {
+			os.Remove(sidecar) // there was none
+		} else if werr := os.WriteFile(sidecar, before, 0600); werr != nil {
+			logger.Errorf("(Node->Delete) cannot write back the sidecar of %s after the failed save: %s", node.Id, werr.Error())
 		}
 		*node = orig
 		return fmt.Errorf("(Node->Delete) node %s left unchanged: %d node(s) use its data file and marking it as their data holder failed: %s", node.Id, refs, err.Error())
@@ -103,16 +103,57 @@ func virtualReference(id string) (string, error) {
 	return nodes[0].Id, nil
 }
 
+// pendingHolders are the ids collectDataHolder could not decide on (lock
+// taken, data file in transit, a failed lookup or removal). The node reaper
+// tries them again in every pass (RetryDataHolders). In memory only: after a
+// restart such a holder is left to SweepDataHolders.
+var (
+	pendingHolders   = map[string]struct{}{}
+	pendingHoldersMu sync.Mutex
+)
+
 // collectDataHolder removes node id if it is a data holder that no node uses
 // any more, and reports whether it did. It never waits and never fails a
-// request: the holder is left for a later call (the delete of another node
-// using it, or SweepDataHolders) if its lock is taken, its data file is in
-// transit (a fetch or an upload is running), a node still names its data
-// file or has it as a virtual part, or any lookup fails.
+// request. A holder that a node still names in its file.path, or has as a
+// virtual part, is left for the delete of that node. If nothing could be
+// decided (the lock is taken, the data file is in transit: a fetch or an
+// upload is running, a lookup or the removal failed), the id is noted for
+// RetryDataHolders.
 func collectDataHolder(id string) bool {
+	deleted, retry := tryCollectDataHolder(id)
+	pendingHoldersMu.Lock()
+	if retry {
+		pendingHolders[id] = struct{}{}
+	} else {
+		delete(pendingHolders, id)
+	}
+	pendingHoldersMu.Unlock()
+	return deleted
+}
+
+// RetryDataHolders tries the ids noted by collectDataHolder again and
+// returns the number of holders removed. Called by the node reaper in every
+// pass, with or without [Runtime] collect_data_holders: these are holders
+// whose last user was deleted by a request.
+func RetryDataHolders() (collected int) {
+	pendingHoldersMu.Lock()
+	ids := make([]string, 0, len(pendingHolders))
+	for id := range pendingHolders {
+		ids = append(ids, id)
+	}
+	pendingHoldersMu.Unlock()
+	for _, id := range ids {
+		if collectDataHolder(id) {
+			collected++
+		}
+	}
+	return collected
+}
+
+func tryCollectDataHolder(id string) (deleted bool, retry bool) {
 	if !locker.NodeLockMgr.TryLockNode(id) {
 		logger.Infof("(DataHolder) %s is locked, not collected now", id)
-		return false
+		return false, true
 	}
 	defer locker.NodeLockMgr.UnlockNode(id)
 
@@ -121,7 +162,7 @@ func collectDataHolder(id string) bool {
 	if _, busy := conf.TransitMap[id]; busy {
 		TransitMapMutex.Unlock()
 		logger.Infof("(DataHolder) the data file of %s is in transit, not collected now", id)
-		return false
+		return false, true
 	}
 	conf.TransitMap[id] = struct{}{}
 	TransitMapMutex.Unlock()
@@ -135,45 +176,46 @@ func collectDataHolder(id string) bool {
 	if err != nil {
 		if !db.IsNotFound(err) {
 			logger.Errorf("(DataHolder) cannot load %s, not collected: %s", id, err.Error())
+			return false, true
 		}
-		return false
+		return false, false
 	}
 	if n.DataHolderSince == nil {
-		return false
+		return false, false
 	}
-	refs, err := findCopies(id)
+	ref, err := findRemoteDeleteRef(id) // one node naming the data file is enough
 	if err != nil {
 		logger.Errorf("(DataHolder) cannot look up the nodes that use the data file of %s, not collected: %s", id, err.Error())
-		return false
+		return false, true
 	}
-	if len(refs) != 0 {
-		return false
+	if ref != "" {
+		return false, false
 	}
 	v, err := virtualReference(id)
 	if err != nil {
 		logger.Errorf("(DataHolder) cannot look up the virtual nodes that use %s, not collected: %s", id, err.Error())
-		return false
+		return false, true
 	}
 	if v != "" {
 		logger.Infof("(DataHolder) %s is a part of virtual node %s, not collected", id, v)
-		return false
+		return false, false
 	}
 
 	dataFilePath := fmt.Sprintf("%s/%s.data", getPath(n.Id), n.Id)
 	ownsCacheDir := cache.LinksInto(dataFilePath, n.Id) || !cache.HoldsData(n.Id)
-	deleted, err := n.remove(0, "", false, ownsCacheDir)
+	deleted, err = n.remove(0, "", false, ownsCacheDir)
 	if err != nil {
 		logger.Errorf("(DataHolder) removing %s failed: %s", id, err.Error())
 	}
 	if deleted {
 		logger.Infof("(DataHolder) %s removed: no node uses its data file any more (holder since %s)", id, n.DataHolderSince.Format(time.RFC3339))
 	}
-	return deleted
+	return deleted, !deleted
 }
 
 // SweepDataHolders collects the data holders older than dataHolderGrace that
-// no node uses any more (left behind when collectDataHolder could not run:
-// a crash, a busy lock). Only with [Runtime] collect_data_holders; it reads
+// no node uses any more (left behind when neither collectDataHolder nor
+// RetryDataHolders could remove them before a restart or crash). Only with [Runtime] collect_data_holders; it reads
 // the holders with a query on data_holder_since, which has no index.
 func SweepDataHolders(now time.Time) (collected int) {
 	if !conf.COLLECT_DATA_HOLDERS {

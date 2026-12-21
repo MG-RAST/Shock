@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,8 +137,8 @@ func TestDataHolderKeepsDataDropsUserFields(t *testing.T) {
 	assert.Empty(t, h.Linkages)
 	assert.Empty(t, h.Revisions)
 	assert.True(t, h.Expiration.IsZero())
-	assert.Zero(t, h.Priority)
-	assert.False(t, h.Restore)
+	assert.Equal(t, 3, h.Priority, "kept: the location API lists by priority")
+	assert.True(t, h.Restore, "kept: a requested restore still stands")
 	assert.Equal(t, "", h.File.Name)
 	// kept
 	assert.Equal(t, int64(len(delContent)), h.File.Size)
@@ -377,8 +378,9 @@ func TestSweepDataHolders(t *testing.T) {
 	assert.False(t, s.has(a))
 }
 
-// A holder is no source for a virtual node, and the md5 shortcut does not
-// pick it; listings leave it out.
+// A holder is no source for a virtual node; the filter that listings and
+// distinct queries add (GetAll, GetPaginated, DbFindDistinct) leaves holders
+// out and does not change the caller's query.
 func TestDataHolderHiddenFromQueries(t *testing.T) {
 	_, a, _ := holderEnv(t)
 	_, err := deleteNode(t, a)
@@ -401,4 +403,202 @@ func TestDataHolderHiddenFromQueries(t *testing.T) {
 		assert.Contains(t, err.Error(), "unable to load all node ids")
 	}
 	assert.Empty(t, v.File.VirtualParts)
+}
+
+// upsertBlockStore blocks the first save of node id until proceed is closed.
+type upsertBlockStore struct {
+	*delStore
+	id      string
+	once    sync.Once
+	entered chan struct{}
+	proceed chan struct{}
+}
+
+func (s *upsertBlockStore) Upsert(n *Node) error {
+	if n.Id == s.id {
+		s.once.Do(func() { s.entered <- struct{}{}; <-s.proceed })
+	}
+	return s.delStore.Upsert(n)
+}
+
+// A node and its only copy node deleted at the same time: the copy node's
+// delete finds the node locked (it is being marked), so the node checks
+// itself once its own delete is done. No holder without a user is left.
+func TestDataHolderOwnerAndOnlyCopyDeletedTogether(t *testing.T) {
+	s, a, b := holderEnv(t)
+	bs := &upsertBlockStore{delStore: s, id: a, entered: make(chan struct{}, 1), proceed: make(chan struct{})}
+	store = bs // restored by useDelStore
+	delA := startDelete(t, a)
+	waitFor(t, bs.entered, 5*time.Second, "delete of the node reaching the save of the marker")
+	deleted, err := deleteNode(t, b)
+	mustOK(t, err)
+	assert.True(t, deleted)
+	assert.True(t, s.has(a), "locked: not collected by the copy node's delete")
+	close(bs.proceed)
+	r := waitFor(t, delA, 5*time.Second, "delete of the node")
+	mustOK(t, r.err)
+	assert.True(t, r.deleted)
+	assert.False(t, s.has(a), "no holder without a user left behind")
+	assert.NoDirExists(t, getPath(a))
+}
+
+// The last copy node deleted while the holder is busy (lock taken by the
+// archive worker or the uploader, or its data file being fetched): the
+// holder is noted and removed by the next reaper pass, with the sweep off.
+func TestDataHolderBusyAtLastDeleteIsRetried(t *testing.T) {
+	for _, busy := range []string{"locked", "in transit"} {
+		t.Run(busy, func(t *testing.T) {
+			s, a, b := holderEnv(t)
+			prev := conf.COLLECT_DATA_HOLDERS
+			conf.COLLECT_DATA_HOLDERS = false
+			t.Cleanup(func() { conf.COLLECT_DATA_HOLDERS = prev })
+			_, err := deleteNode(t, a)
+			mustOK(t, err)
+			free := func() {}
+			if busy == "locked" {
+				mustOK(t, locker.NodeLockMgr.LockNode(a))
+				free = func() { locker.NodeLockMgr.UnlockNode(a) }
+			} else {
+				TransitMapMutex.Lock()
+				conf.TransitMap[a] = struct{}{}
+				TransitMapMutex.Unlock()
+				free = func() {
+					TransitMapMutex.Lock()
+					delete(conf.TransitMap, a)
+					TransitMapMutex.Unlock()
+				}
+			}
+			_, err = deleteNode(t, b)
+			mustOK(t, err)
+			assert.True(t, s.has(a), "busy: left for later")
+			assert.Zero(t, RetryDataHolders(), "still busy")
+			assert.True(t, s.has(a))
+			free()
+
+			assert.Equal(t, 1, RetryDataHolders())
+			assert.False(t, s.has(a), "removed by the retry")
+			assert.Zero(t, RetryDataHolders(), "nothing left to retry")
+		})
+	}
+}
+
+// A holder that still has a user is not kept on the retry list: the delete
+// of that user collects it.
+func TestDataHolderInUseIsNotRetried(t *testing.T) {
+	s, a, _ := holderEnv(t)
+	_, err := deleteNode(t, a)
+	mustOK(t, err)
+	assert.False(t, collectDataHolder(a))
+	pendingHoldersMu.Lock()
+	_, pending := pendingHolders[a]
+	pendingHoldersMu.Unlock()
+	assert.False(t, pending)
+	assert.True(t, s.has(a))
+}
+
+// A fetch that waited for the data file of a holder while it was collected
+// does not put the removed node's directory and data back.
+func TestDataHolderFetchAfterCollectDownloadsNothing(t *testing.T) {
+	s := useDelStore(t, http.StatusOK, delContent)
+	a, b := uid("da7a01-fetch-src"), uid("da7a01-fetch-cpy")
+	s.addNode(t, a, "") // evicted: no local data file
+	t.Cleanup(func() { os.RemoveAll(uuid2CachePath(a)) })
+	s.addCopy(t, b, a)
+	_, err := deleteNode(t, a)
+	mustOK(t, err)
+	calls := countOpenData(t, func(string) {})
+
+	// the fetch is past its first load of the node and waits for the data
+	// file, which the collection has reserved
+	TransitMapMutex.Lock()
+	conf.TransitMap[a] = struct{}{}
+	TransitMapMutex.Unlock()
+	type res struct{ err error }
+	done := make(chan res, 1)
+	go func() {
+		f, err := FMOpen(dataPath(a))
+		if f != nil {
+			f.Close()
+		}
+		done <- res{err}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	s.mu.Lock()
+	delete(s.nodes, a) // collected meanwhile
+	delete(s.nodes, b)
+	s.mu.Unlock()
+	mustOK(t, os.RemoveAll(getPath(a)))
+	TransitMapMutex.Lock()
+	delete(conf.TransitMap, a)
+	TransitMapMutex.Unlock()
+
+	r := waitFor(t, done, 5*time.Second, "FMOpen")
+	assert.Error(t, r.err)
+	assert.Empty(t, calls.list(), "nothing downloaded")
+	assert.NoDirExists(t, getPath(a), "directory of the removed node not created again")
+}
+
+// The md5 shortcut of an upload (a node with that md5 exists: copy it) does
+// not pick a holder, and a holder is skipped as a source to check.
+func TestDataHolderNotPickedByMD5Shortcut(t *testing.T) {
+	s := useMD5Store(t)
+	sum := md5Of("holder content")
+	h := s.addSource(t, "u1", []string{"public"}, sum)
+	now := time.Now()
+	s.mu.Lock()
+	s.nodes[h.Id].DataHolderSince = &now
+	s.mu.Unlock()
+
+	n, err := CreateNodeUpload(copyAdmin, map[string]string{"checksum-md5": sum}, file.FormFiles{})
+	mustOK(t, err)
+	t.Cleanup(func() { os.RemoveAll(n.Path()) })
+	assert.Equal(t, "", n.File.Path, "no copy of the holder")
+	assert.False(t, n.HasFile())
+}
+
+// The requests that manage where a data file is stored (locations, restore)
+// get a holder for an admin only.
+func TestDataHolderLoadForDataAdmin(t *testing.T) {
+	_, a, b := holderEnv(t)
+	_, err := deleteNode(t, a)
+	mustOK(t, err)
+
+	for _, lock := range []bool{false, true} {
+		_, err = loadForDataAdmin(a, false, lock)
+		assert.True(t, db.IsNotFound(err), "holder, not an admin")
+		assert.True(t, lockFree(a), "lock released")
+
+		h, err := loadForDataAdmin(a, true, lock)
+		mustOK(t, err)
+		assert.NotNil(t, h.DataHolderSince)
+		assert.Equal(t, !lock, lockFree(a))
+		if lock {
+			locker.NodeLockMgr.UnlockNode(a)
+		}
+
+		n, err := loadForDataAdmin(b, false, lock)
+		mustOK(t, err)
+		assert.Equal(t, b, n.Id, "a live node for everybody")
+		if lock {
+			locker.NodeLockMgr.UnlockNode(b)
+		}
+	}
+}
+
+// What is left of the hand-over in Delete: a node that does not own the data
+// file other nodes name (it has a file.path of its own) but has a file at
+// its place. That file goes to the node naming it; no holder is kept.
+func TestDeleteOfNonOwnerStillHandsOver(t *testing.T) {
+	s := useDelStore(t, http.StatusOK, delContent)
+	a, b := uid("da7a01-nonowner-src"), uid("da7a01-nonowner-cpy")
+	s.addNode(t, a, "/elsewhere/kept/file.dat") // keep_file: not the owner of dataPath(a)
+	writeRegular(t, a)
+	s.addCopy(t, b, a)
+
+	deleted, err := deleteNode(t, a)
+	mustOK(t, err)
+	assert.True(t, deleted)
+	assert.False(t, s.has(a), "removed, not kept as data holder")
+	assert.Equal(t, "", s.path(b), "the node naming the file owns it now")
+	assert.Equal(t, delContent, readData(t, dataPath(b)))
 }

@@ -176,6 +176,9 @@ func CheckSourcesReadable(u *user.User, ids []string) (err error) {
 				continue
 			}
 			seen[n.Id] = true
+			if n.DataHolderSince != nil {
+				continue // as an unknown id
+			}
 			if !n.CanRead(u) {
 				logger.Error("err@CheckSourcesReadable: (Authenticate) id=" + n.Id + ": " + e.UnAuth)
 				return fmt.Errorf("%w: source node %s", ErrSourceUnauthorized, n.Id)
@@ -691,11 +694,27 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 // manager (RemoveOld drops it later): a request waiting for it gets it and
 // finds the node gone, and later lockers of the id wait for the same lock.
 func (node *Node) Delete() (deleted bool, err error) {
-	owner, external := dataOwner(node)
-	if deleted, err = node.delete(false); deleted && owner != node.Id && !external {
-		collectDataHolder(owner)
+	deleted, err = node.delete(false)
+	if deleted {
+		node.collectAfterDelete()
 	}
 	return
+}
+
+// collectAfterDelete runs after a successful delete of node, with the node
+// lock released and node as it was loaded under that lock. A node that used
+// the data file of another may have been the last one using a data holder.
+// A node that became a data holder itself is checked as well: the nodes that
+// used its data file may have been deleted while it was being marked, and
+// their check of this node found it locked.
+func (node *Node) collectAfterDelete() {
+	if node.DataHolderSince != nil {
+		collectDataHolder(node.Id)
+		return
+	}
+	if owner, external := dataOwner(node); owner != node.Id && !external {
+		collectDataHolder(owner)
+	}
 }
 
 // errNotExpired is returned by DeleteExpired for a node that no longer
@@ -707,9 +726,9 @@ var errNotExpired = errors.New("no longer expired")
 // expiration was changed meanwhile), or is gone, nothing is done and an error
 // wrapping errNotExpired is returned.
 func (node *Node) DeleteExpired() (deleted bool, err error) {
-	owner, external := dataOwner(node)
-	if deleted, err = node.delete(true); deleted && owner != node.Id && !external {
-		collectDataHolder(owner)
+	deleted, err = node.delete(true)
+	if deleted {
+		node.collectAfterDelete()
 	}
 	return
 }

@@ -25,7 +25,8 @@ func TestLoadCallersAreClassified(t *testing.T) {
 	want := []string{
 		// internal: must see a data holder
 		"node/copysource.go lockCopySource loadAny", // the node owning the data file of the source
-		"node/dataholder.go collectDataHolder loadAny",
+		"node/dataholder.go tryCollectDataHolder loadAny",
+		"node/db.go loadForDataAdmin loadAny", // locations and restore requests: a holder for an admin only
 		"node/expire.go cacheEvictionGuard loadAny",
 		"node/node.go delete loadAny", // under the lock: gone or holder ends the delete
 		"node/nodearchive.go processNodeArchive loadAny",
@@ -35,6 +36,7 @@ func TestLoadCallersAreClassified(t *testing.T) {
 		"node/remotedelete.go queueRemoteDeletes loadAny",
 		"node/uploader.go processUpload loadAny",
 		"node/util.go FMOpen loadAny",
+		"node/util.go FMOpen loadAny", // again, once the data file is reserved
 		// API: a data holder is not found
 		"controller/node/acl/acl.go AclRequest Load",
 		"controller/node/acl/acl.go AclTypedRequest Load",
@@ -52,12 +54,10 @@ func TestLoadCallersAreClassified(t *testing.T) {
 		"node/fs.go SetFileFromSubset Load",
 		"node/index.go AsyncIndexer Load",
 		"node/index.go AsyncIndexer Load",
-		"node/locations.go LocationsRequest Load",
 		"node/node.go LockAndLoad Load",
 		"node/node.go CreateNodesFromArchiveFor Load",
 		"node/node.go handOverDataFile Load", // a copy node
 		"node/nodearchive_restore.go restoreSourceFiles Load",
-		"node/restore.go RestoreRequest Load",
 	}
 	var got []string
 	for _, root := range []string{".", "../controller", "../location"} {

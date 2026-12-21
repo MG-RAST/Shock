@@ -367,6 +367,7 @@ func (nr *NodeReaper) pass() {
 		}
 	}
 
+	RetryDataHolders()
 	SweepDataHolders(time.Now())
 
 	// garbage collection: remove old nodes from Lockers, value is hours old

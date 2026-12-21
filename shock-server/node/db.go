@@ -7,6 +7,7 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
+	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -232,6 +233,26 @@ func Load(id string) (n *Node, err error) {
 // the node itself.
 func loadAny(id string) (*Node, error) {
 	return store.Load(id)
+}
+
+// loadForDataAdmin is Load for the requests that manage where the data file
+// of a node is stored (locations, restore): an admin also gets a data
+// holder, whose data file is managed like that of any node. With lock the
+// node lock is taken first and held on success.
+func loadForDataAdmin(id string, admin bool, lock bool) (*Node, error) {
+	if lock {
+		if err := locker.NodeLockMgr.LockNode(id); err != nil {
+			return nil, err
+		}
+	}
+	n, err := loadAny(id)
+	if err == nil && n.DataHolderSince != nil && !admin {
+		n, err = nil, db.ErrNotFound
+	}
+	if err != nil && lock {
+		locker.NodeLockMgr.UnlockNode(id)
+	}
+	return n, err
 }
 
 // withoutDataHolders returns q restricted to nodes that are not data holders
