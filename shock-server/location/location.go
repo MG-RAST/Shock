@@ -73,25 +73,25 @@ func LocRequest(w http.ResponseWriter, r *http.Request) {
 
 	case "missing":
 		// list all nodes without Location set or marked as Location.stored==false  MongoDB
-		nodes.GetAll(missingQuery(locationID, MinPrio))
+		nodes.GetAllWithDataHolders(missingQuery(locationID, MinPrio))
 		responder.RespondWithData(w, r, nodes)
 		return
 
 	// 	list all nodes marked as stored==true in Location in MongoDB
 	case "present":
-		nodes.GetAll(presentQuery(locationID))
+		nodes.GetAllWithDataHolders(presentQuery(locationID))
 		responder.RespondWithData(w, r, nodes)
 		return
 
 		// // list all nodes marked as Location.stored==false and priority
 	case "inflight":
-		nodes.GetAll(inflightQuery(locationID, MinPrio))
+		nodes.GetAllWithDataHolders(inflightQuery(locationID, MinPrio))
 		responder.RespondWithData(w, r, nodes)
 		return
 
 		// list all nodes that need to be restored from tape
 	case "restore":
-		nodes.GetAll(restoreQuery())
+		nodes.GetAllWithDataHolders(restoreQuery())
 		responder.RespondWithData(w, r, nodes)
 		return
 

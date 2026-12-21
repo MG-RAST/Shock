@@ -124,7 +124,7 @@ func FMOpen(filepath string) (f *os.File, err error) {
 		return nil, fmt.Errorf("(FMOpen) data file of node %s is missing and its cache directory is pinned for a copy node, not downloading", uuid)
 	}
 
-	nodeInstance, err := Load(uuid)
+	nodeInstance, err := loadAny(uuid)
 	if err != nil {
 		return nil, fmt.Errorf("(FMOpen) loading node %s: %w", uuid, err)
 	}
@@ -142,6 +142,13 @@ func FMOpen(filepath string) (f *os.File, err error) {
 	TransitMapMutex.Unlock()
 
 	defer nodeInstance.UnSetInTransitLocked() // this is locked internally
+
+	// The node may have been removed while this request waited (a data
+	// holder collected with the last node using it): nothing to download
+	// then, and nothing may be put back in its place.
+	if nodeInstance, err = loadAny(uuid); err != nil {
+		return nil, fmt.Errorf("(FMOpen) loading node %s again: %w", uuid, err)
+	}
 
 	// Another request may have restored the file since the open above: one
 	// this request waited for, or one that ended before this one checked.

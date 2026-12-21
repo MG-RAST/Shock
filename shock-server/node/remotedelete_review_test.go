@@ -176,7 +176,7 @@ func TestRdelHandOverToNobodyQueuesObject(t *testing.T) {
 		mustOK(t, e.gs.memStore.Upsert(c))
 
 		unlock := holdLock(t, cp)
-		del := startDelete(t, src)
+		del := startHandOver(t, src)
 		assertWaiting(t, del, "Delete while the copy node is locked")
 		if how == "deleted" {
 			mustOK(t, e.ds.Delete(db.M{"id": cp}))

@@ -49,6 +49,13 @@ type Node struct {
 	// good (markUploadPending, finishUpload); the recovery sweep queues the
 	// nodes still marked again (SweepUploads, sparse index upload_pending_1).
 	UploadPending *time.Time `bson:"upload_pending,omitempty" json:"-"`
+	// DataHolderSince is set when the node was deleted while other nodes
+	// (copy and subset nodes) still used its data file: the node stays,
+	// stripped of what belonged to its user, only as the holder of that data
+	// (markDataHolder). Load does not return such a node (loadAny does); it
+	// is removed when the last node using its data file is deleted
+	// (collectDataHolder).
+	DataHolderSince *time.Time `bson:"data_holder_since,omitempty" json:"-"`
 }
 
 // Location a data type to represent storage locations (defined in LocationConfig) and status of data in flight
@@ -169,6 +176,9 @@ func CheckSourcesReadable(u *user.User, ids []string) (err error) {
 				continue
 			}
 			seen[n.Id] = true
+			if n.DataHolderSince != nil {
+				continue // as an unknown id
+			}
 			if !n.CanRead(u) {
 				logger.Error("err@CheckSourcesReadable: (Authenticate) id=" + n.Id + ": " + e.UnAuth)
 				return fmt.Errorf("%w: source node %s", ErrSourceUnauthorized, n.Id)
@@ -226,7 +236,7 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 		}
 
 		for _, matchingNode := range matchingNodes {
-			if matchingNode.CanRead(u) {
+			if matchingNode.DataHolderSince == nil && matchingNode.CanRead(u) {
 				params["copy_data"] = matchingNode.Id
 				delete(params, "path")
 				break
@@ -668,13 +678,13 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 
 // ExpireNode -- delete the node from Mongo and Disk
 //
-// Nodes whose file.path names the data file of node (copy and subset nodes)
-// take the data file over first (see handOverDataFile). If node has a file,
-// owns its data file (see dataOwner) and that file is missing (evicted from
-// the cache, also a dangling link), nothing is changed and an error wrapping
-// ErrDataFileMissing is returned: Delete does not download; reading the node
-// once restores the file. The cache dir is removed only if the node owned it
-// (see ownsCacheDir).
+// If other nodes name the data file of node in their file.path (copy and
+// subset nodes) and node owns that file, node is not removed: it stays as
+// the holder of the data, hidden from the API (see markDataHolder), until
+// the last of those nodes is deleted (see collectDataHolder, called here
+// after the delete of a node that used the data file of another). Nothing is
+// moved or downloaded for that. The cache dir is removed only if the node
+// owned it (see ownsCacheDir).
 //
 // With [Cache] delete_remote the objects of the node at its S3 locations are
 // queued for deletion right before the node record is removed (see
@@ -684,21 +694,51 @@ func (node *Node) handOverDataFile(fn string, dataFilePath string, copies Nodes)
 // manager (RemoveOld drops it later): a request waiting for it gets it and
 // finds the node gone, and later lockers of the id wait for the same lock.
 func (node *Node) Delete() (deleted bool, err error) {
-	return node.delete(false)
+	deleted, err = node.delete(false)
+	if deleted {
+		node.collectAfterDelete()
+	}
+	return
+}
+
+// collectAfterDelete runs after a successful delete of node, with the node
+// lock released and node as it was loaded under that lock. A node that used
+// the data file of another may have been the last one using a data holder.
+// A node that became a data holder itself is checked as well: the nodes that
+// used its data file may have been deleted while it was being marked, and
+// their check of this node found it locked.
+func (node *Node) collectAfterDelete() {
+	if node.DataHolderSince != nil {
+		collectDataHolder(node.Id)
+		return
+	}
+	if owner, external := dataOwner(node); owner != node.Id && !external {
+		collectDataHolder(owner)
+	}
 }
 
 // errNotExpired is returned by DeleteExpired for a node that no longer
 // exists or is no longer expired.
 var errNotExpired = errors.New("no longer expired")
 
-// DeleteExpired is Delete for the node reaper, which read node before: once
-// the node lock is taken, the node is loaded again, and if it is gone, has no
-// expiration or is not expired (its expiration was changed meanwhile),
-// nothing is done and an error wrapping errNotExpired is returned.
+// DeleteExpired is Delete for the node reaper, which read node before: if the
+// node, loaded again under its lock, has no expiration or is not expired (its
+// expiration was changed meanwhile), or is gone, nothing is done and an error
+// wrapping errNotExpired is returned.
 func (node *Node) DeleteExpired() (deleted bool, err error) {
-	return node.delete(true)
+	deleted, err = node.delete(true)
+	if deleted {
+		node.collectAfterDelete()
+	}
+	return
 }
 
+// delete deletes node, which the caller loaded before: under the node lock
+// it is loaded again and node is set to that state, so that nothing here
+// acts on, or saves, what another request changed meanwhile (a location
+// recorded by the uploader, a delete that ran first). A node that is gone, or
+// is a data holder already, is left alone: deleted is true without an error
+// (for the reaper: errNotExpired).
 func (node *Node) delete(expiredOnly bool) (deleted bool, err error) {
 	// lock node
 	err = locker.NodeLockMgr.LockNode(node.Id)
@@ -707,22 +747,33 @@ func (node *Node) delete(expiredOnly bool) (deleted bool, err error) {
 	}
 	defer locker.NodeLockMgr.UnlockNode(node.Id)
 
-	if expiredOnly {
-		cur, lerr := Load(node.Id)
-		if lerr != nil {
-			if db.IsNotFound(lerr) {
-				err = fmt.Errorf("(Node->Delete) node %s is gone: %w", node.Id, errNotExpired)
-			} else {
-				err = fmt.Errorf("(Node->Delete) node %s not deleted: cannot load it again to check its expiration: %s", node.Id, lerr.Error())
-			}
+	cur, lerr := loadAny(node.Id)
+	if lerr != nil {
+		if !db.IsNotFound(lerr) {
+			err = fmt.Errorf("(Node->Delete) node %s not deleted: cannot load it again under its lock: %s", node.Id, lerr.Error())
 			return
 		}
+		if expiredOnly {
+			err = fmt.Errorf("(Node->Delete) node %s is gone: %w", node.Id, errNotExpired)
+			return
+		}
+		return true, nil
+	}
+	if cur.DataHolderSince != nil {
+		if expiredOnly {
+			err = fmt.Errorf("(Node->Delete) node %s is gone (kept as data holder): %w", node.Id, errNotExpired)
+			return
+		}
+		return true, nil
+	}
+	if expiredOnly {
 		// as NodeReaper.getQuery
 		if cur.Expiration.IsZero() || !cur.Expiration.Before(time.Now()) {
 			err = fmt.Errorf("(Node->Delete) node %s not deleted, its expiration is now %s: %w", node.Id, cur.Expiration.Format(time.RFC3339), errNotExpired)
 			return
 		}
 	}
+	*node = *cur
 
 	// check to make sure this node isn't referenced by a vnode
 	virtualNodes := Nodes{}
@@ -741,42 +792,40 @@ func (node *Node) delete(expiredOnly bool) (deleted bool, err error) {
 	// of a copy node that an older takeover (without a pin) pointed at it.
 	ownsCacheDir := cache.LinksInto(dataFilePath, node.Id) || !cache.HoldsData(node.Id)
 
-	// Check to see if this node has a data file and if it's referenced by another node.
-	// If it is, we will move the data file to the first node we find, and point all other nodes to that node's path
+	// The nodes whose file.path names the data file of this node (copy and
+	// subset nodes).
 	copiedNodes, err := node.dataReferences("Delete")
 	if err != nil {
 		return
 	}
-	// the nodes that use the data file: after a hand-over, those that still
-	// did when it loaded them again
 	newOwner, pinned, refs := "", false, len(copiedNodes)
 	if len(copiedNodes) != 0 {
-		// the data file may have been evicted from the cache: keep the node,
-		// since the copy nodes would lose their data. Only if the node owns
-		// it: with a file.path of its own (a copy of another node, or a
-		// keep_file path) reading the node restores nothing there, and the
-		// node is deleted without a hand-over.
-		if owner, external := dataOwner(node); !dataFileExists(dataFilePath) && node.HasFile() && owner == node.Id && !external {
-			ids := make([]string, 0, len(copiedNodes))
-			for _, c := range copiedNodes {
-				ids = append(ids, c.Id)
+		if node.HasFile() && node.OwnsDataFile() {
+			// the node stays as the holder of the data: nothing is moved or
+			// downloaded, also if the data file was evicted from the cache
+			if err = node.markDataHolder(len(copiedNodes)); err != nil {
+				return false, err
 			}
-			if cache.Pinned(node.Id) {
-				// FMOpen does not download into a pinned cache dir: reading
-				// the node would not restore the file
-				err = fmt.Errorf("(Node->Delete) %w: node %s not deleted: data file %s missing, used by %d node(s) [%s]; its cache directory is pinned for a copy node, so it cannot be downloaded again; an administrator has to restore the data file", ErrDataFileMissing, node.Id, dataFilePath, len(ids), strings.Join(ids, ","))
-				return
-			}
-			err = fmt.Errorf("(Node->Delete) %w: node %s not deleted: data file %s missing (evicted?), used by %d node(s) [%s]; read it once (GET ?download) and retry", ErrDataFileMissing, node.Id, dataFilePath, len(ids), strings.Join(ids, ","))
-			return
+			return true, nil
 		}
+		// a node that does not own the data file other nodes name (a
+		// file.path of its own: a copy of another node, or a keep_file
+		// path): as before, the file found at its place is handed over
 		if dataFileExists(dataFilePath) {
 			if newOwner, pinned, refs, err = node.handOverDataFile("Delete", dataFilePath, copiedNodes); err != nil {
 				return
 			}
 		}
 	}
+	return node.remove(refs, newOwner, pinned, ownsCacheDir)
+}
 
+// remove removes the node record, the node directory and, if ownsCacheDir,
+// the cache directory of node; with [Cache] delete_remote the remote objects
+// are queued for deletion first. refs, newOwner and pinned are the result of
+// a hand-over of the data file (0, "", false without one). The caller holds
+// the node lock.
+func (node *Node) remove(refs int, newOwner string, pinned bool, ownsCacheDir bool) (deleted bool, err error) {
 	// [Cache] delete_remote: the records of the remote deletes are written
 	// before the node record goes; never fails the delete. The node archive
 	// belongs to this id alone, also after a hand-over.

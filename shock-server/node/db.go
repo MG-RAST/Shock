@@ -7,6 +7,7 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
+	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -212,11 +213,56 @@ func dbFind(q db.M, results *Nodes, order string, options map[string]int) (count
 
 // DbFindDistinct returns the distinct values of attributes.<d> among the matching nodes.
 func DbFindDistinct(q db.M, d string) (results interface{}, err error) {
-	return store.Distinct(q, "attributes."+d)
+	return store.Distinct(withoutDataHolders(q), "attributes."+d)
 }
 
+// Load returns node id as the API sees it: a node kept only as the holder of
+// data that other nodes use (DataHolderSince) is not found (db.ErrNotFound).
 func Load(id string) (n *Node, err error) {
+	if n, err = store.Load(id); err != nil {
+		return nil, err
+	}
+	if n.DataHolderSince != nil {
+		return nil, db.ErrNotFound
+	}
+	return n, nil
+}
+
+// loadAny returns node id also if it is a data holder: for the code that
+// serves, stores or removes the data file of id, never for an API request on
+// the node itself.
+func loadAny(id string) (*Node, error) {
 	return store.Load(id)
+}
+
+// loadForDataAdmin is Load for the requests that manage where the data file
+// of a node is stored (locations, restore): an admin also gets a data
+// holder, whose data file is managed like that of any node. With lock the
+// node lock is taken first and held on success.
+func loadForDataAdmin(id string, admin bool, lock bool) (*Node, error) {
+	if lock {
+		if err := locker.NodeLockMgr.LockNode(id); err != nil {
+			return nil, err
+		}
+	}
+	n, err := loadAny(id)
+	if err == nil && n.DataHolderSince != nil && !admin {
+		n, err = nil, db.ErrNotFound
+	}
+	if err != nil && lock {
+		locker.NodeLockMgr.UnlockNode(id)
+	}
+	return n, err
+}
+
+// withoutDataHolders returns q restricted to nodes that are not data holders
+// (q itself is not changed).
+func withoutDataHolders(q db.M) db.M {
+	r := db.M{"data_holder_since": nil}
+	for k, v := range q {
+		r[k] = v
+	}
+	return r
 }
 
 func LoadNodes(ids []string) (n Nodes, err error) {

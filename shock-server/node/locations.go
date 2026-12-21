@@ -43,13 +43,14 @@ func LocationsRequest(w http.ResponseWriter, r *http.Request) {
 	// Load node by id; a change is made and saved under the node lock, on
 	// the node loaded after the lock was taken
 	var n *Node
+	admin := !conf.USE_AUTH || (u != nil && u.Admin)
 	if rmeth == "POST" || rmeth == "DELETE" {
-		n, err = LockAndLoad(nid)
+		n, err = loadForDataAdmin(nid, admin, true)
 		if err == nil {
 			defer locker.NodeLockMgr.UnlockNode(nid)
 		}
 	} else {
-		n, err = Load(nid)
+		n, err = loadForDataAdmin(nid, admin, false)
 	}
 	if err != nil {
 		if db.IsNotFound(err) {

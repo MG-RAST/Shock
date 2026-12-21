@@ -26,6 +26,9 @@ var (
 	// subset node, or the node owning its data file, cannot be loaded for a
 	// reason other than not existing (database error, HTTP 500).
 	ErrSourceLookup = errors.New("source node lookup failed")
+	// No longer returned by Delete for a node that owns its data file (such
+	// a node stays as data holder, see markDataHolder); kept for the
+	// hand-over of a data file found at the place of a node that does not.
 	// ErrDataFileMissing is returned (wrapped) by Delete when other nodes use
 	// the node's data file and that file is missing locally (HTTP 409).
 	ErrDataFileMissing = errors.New("data file missing")
@@ -123,7 +126,7 @@ func lockCopySource(selfID string, srcID string) (src *Node, unlock func(), err 
 		}
 		ownerNode := src
 		if owner != src.Id {
-			if ownerNode, err = Load(owner); err != nil {
+			if ownerNode, err = loadAny(owner); err != nil {
 				if db.IsNotFound(err) {
 					// a dangling reference: nothing to restore through it
 					return src, unlock, nil

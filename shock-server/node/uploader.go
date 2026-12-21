@@ -259,7 +259,7 @@ func (um *UploadManager) processUpload(nodeId string, workerId int) {
 	defer locker.NodeLockMgr.UnlockNode(nodeId)
 
 	// Load the node
-	node, err := Load(nodeId)
+	node, err := loadAny(nodeId)
 	if err != nil {
 		logger.Errorf("(UploadManager) Failed to load node %s: %s", nodeId, err.Error())
 		return

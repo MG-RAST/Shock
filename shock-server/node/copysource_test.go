@@ -421,7 +421,7 @@ func TestDeleteReleasesLockToWaiter(t *testing.T) {
 	for _, aborts := range []bool{true, false} {
 		name := "deleted"
 		if aborts {
-			name = "aborted"
+			name = "kept as data holder"
 		}
 		t.Run(name, func(t *testing.T) {
 			s := useDelStore(t, http.StatusOK, delContent)
@@ -429,7 +429,7 @@ func TestDeleteReleasesLockToWaiter(t *testing.T) {
 			a, b := "c0f1e2-waiter-src", "c0f1e2-waiter-cpy"
 			s.addNode(t, a, "")
 			if aborts {
-				s.addCopy(t, b, a) // with a's data file missing: ErrDataFileMissing
+				s.addCopy(t, b, a) // a is kept as data holder
 			} else {
 				writeRegular(t, a)
 			}
@@ -444,9 +444,12 @@ func TestDeleteReleasesLockToWaiter(t *testing.T) {
 			r := waitFor(t, del, 5*time.Second, "Delete")
 			mustOK(t, waitFor(t, got, time.Second, "waiter"))
 			if aborts {
-				assert.ErrorIs(t, r.err, ErrDataFileMissing)
+				// kept as data holder: gone for the waiter all the same
+				mustOK(t, r.err)
+				assert.True(t, r.deleted)
+				assert.True(t, isDataHolder(a))
 				_, err := Load(a)
-				assert.NoError(t, err)
+				assert.True(t, db.IsNotFound(err), "waiter sees the node gone")
 			} else {
 				mustOK(t, r.err)
 				assert.True(t, r.deleted)
@@ -460,8 +463,8 @@ func TestDeleteReleasesLockToWaiter(t *testing.T) {
 }
 
 // D11a: Delete of the source starts while a copy downloads the source's data
-// file. Delete waits for the copy, finds the new copy node and hands the
-// restored data file over to it.
+// file. Delete waits for the copy, finds the new copy node and keeps the
+// source as its data holder; nothing is moved.
 func TestRaceCopyRestoringThenDelete(t *testing.T) {
 	s := useDelStore(t, http.StatusOK, delContent)
 	a := "c0f1e2-race-src"
@@ -486,10 +489,10 @@ func TestRaceCopyRestoringThenDelete(t *testing.T) {
 	r := waitFor(t, del, 10*time.Second, "Delete")
 	mustOK(t, r.err)
 	assert.True(t, r.deleted)
-	assert.False(t, s.has(a))
-	assert.Equal(t, "", s.path(c.n.Id), "copy node owns the data file now")
-	assert.Equal(t, delContent, readData(t, dataPath(c.n.Id)))
-	assert.True(t, cache.Pinned(a), "cache dir pinned for the copy node")
+	assert.True(t, isDataHolder(a), "source kept as data holder")
+	assert.Equal(t, dataPath(a), s.path(c.n.Id), "copy node unchanged")
+	assert.Equal(t, delContent, readData(t, dataPath(a)))
+	assert.False(t, cache.Pinned(a), "no pin")
 	assert.True(t, lockFree(c.n.Id))
 }
 
@@ -656,7 +659,7 @@ func TestCopyOntoCopyWhileOwnerDeleted(t *testing.T) {
 	s.nodes[x].File.Size, s.nodes[x].File.Checksum = 0, nil // copied while o was empty
 
 	entered, release := blockDeleteInFind(t, s)
-	del := startDelete(t, o)
+	del := startHandOver(t, o)
 	<-entered
 	locked, put := startUpdate(t, x, map[string]string{"copy_data": o})
 	waitFor(t, locked, time.Second, "PUT taking the lock of "+x)
