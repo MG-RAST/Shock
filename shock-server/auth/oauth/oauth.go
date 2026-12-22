@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/MG-RAST/Shock/shock-server/util"
 	"io/ioutil"
 	"net/http"
 	"strings"
@@ -62,7 +63,7 @@ func Auth(header string) (*user.User, error) {
 	} else if found_url {
 		return authToken(strings.Split(header, " ")[1], oauth_url)
 	} else {
-		return nil, errors.New("(oauth) Invalid authentication header, unknown bearer token: " + bearer)
+		return nil, errors.New("(oauth) Invalid authentication header, unknown bearer token: " + util.Truncate(bearer, 40))
 	}
 }
 

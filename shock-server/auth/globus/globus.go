@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/MG-RAST/Shock/shock-server/util"
 	"io/ioutil"
 	"net/http"
 	"strings"
@@ -84,7 +85,7 @@ func Auth(header string) (usr *user.User, err error) {
 	} else if (bearer == "globus-goauthtoken") || (bearer == "globus") || (bearer == "goauth") {
 		return fetchProfile(strings.Split(header, " ")[1])
 	} else {
-		return nil, errors.New("(globus) Invalid authentication header, unknown bearer token: " + bearer)
+		return nil, errors.New("(globus) Invalid authentication header, unknown bearer token: " + util.Truncate(bearer, 40))
 	}
 }
 

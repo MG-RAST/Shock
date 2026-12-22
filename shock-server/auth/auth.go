@@ -55,6 +55,7 @@ func exclusive(f authMethod) authMethod {
 // Initialize _
 func Initialize() error {
 	authCache = cache{m: make(map[string]cacheValue)}
+	authRejected.reset()
 	authMethods = []authMethod{}
 	if conf.AUTH_SERVICE_TOKENS_FILE != "" {
 		if err := service.Load(conf.AUTH_SERVICE_TOKENS_FILE); err != nil {
@@ -66,10 +67,10 @@ func Initialize() error {
 		authMethods = append(authMethods, exclusive(bvbrc.Auth))
 	}
 	if len(conf.AUTH_OAUTH) > 0 {
-		authMethods = append(authMethods, noExpiry(oauth.Auth))
+		authMethods = append(authMethods, remote(noExpiry(oauth.Auth)))
 	}
 	if conf.AUTH_GLOBUS_TOKEN_URL != "" && conf.AUTH_GLOBUS_PROFILE_URL != "" {
-		authMethods = append(authMethods, noExpiry(globus.Auth))
+		authMethods = append(authMethods, remote(noExpiry(globus.Auth)))
 	}
 
 	if conf.AUTH_BASIC {
@@ -96,11 +97,16 @@ var (
 // format rejected it (even if another method was unavailable), else
 // ErrUnavailable when a method could not check it, else
 // ErrInvalidCredentials when a method rejected it, else e.InvalidAuth.
-// Only successful logins are cached.
+// Successful logins are cached; a header that was refused (not one that
+// could not be checked) is refused again for rejectedTTL without asking the
+// methods. Methods that ask a remote server are wrapped with remote.
 func Authenticate(header string) (u *user.User, err error) {
 	u = authCache.lookup(header)
 	if u != nil {
 		return
+	}
+	if err = authRejected.lookup(header); err != nil {
+		return nil, err
 	}
 
 	rejected, unavailable, badCredentials := false, false, false
@@ -153,6 +159,9 @@ func Authenticate(header string) (u *user.User, err error) {
 	}
 	if conf.DEBUG_AUTH {
 		err = fmt.Errorf("(Authenticate) No authMethod matched (count: %d): %w", len(authMethods), err)
+	}
+	if rejected || !unavailable {
+		authRejected.add(header, err)
 	}
 	return nil, err
 }

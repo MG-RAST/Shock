@@ -78,9 +78,10 @@ func requestLogger(next http.Handler) http.Handler {
 			suffix += " Content-Length: " + l[0]
 		}
 		uri := request.LogURI(r)
-		logger.Infof("%s REQ RECEIVED \"%s %s%s\"", host, r.Method, uri, suffix)
+		method := util.Truncate(r.Method, 16)
+		logger.Infof("%s REQ RECEIVED \"%s %s%s\"", host, method, uri, suffix)
 		next.ServeHTTP(w, r)
-		logger.Infof("RESPONDED TO %s \"%s %s%s\"", host, r.Method, uri, suffix)
+		logger.Infof("RESPONDED TO %s \"%s %s%s\"", host, method, uri, suffix)
 	})
 }
 
@@ -139,10 +140,26 @@ func requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// newAPIServer returns the server for the API: a client has
+// readHeaderTimeout to send its request headers; after that only a lack of
+// progress ends a request (stallMiddleware in newRouter), since a transfer
+// may take hours.
+func newAPIServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
 func newRouter() chi.Router {
 	router := chi.NewRouter()
+	router.Use(stallMiddleware(stallTimeout()))
 	router.Use(requestLogger)
 	router.Use(corsMiddleware)
+	router.Use(limitRequests(conf.MAX_REQUESTS))
 
 	// Specific sub-resource routes first
 	router.HandleFunc("/preauth/{id}", pcon.PreAuthRequest)
@@ -539,13 +556,7 @@ func main() {
 
 	Address := fmt.Sprintf("%s:%d", conf.API_IP, conf.API_PORT)
 
-	s := &http.Server{
-		Addr:           ":" + Address,
-		Handler:        newRouter(),
-		ReadTimeout:    48 * time.Hour,
-		WriteTimeout:   48 * time.Hour,
-		MaxHeaderBytes: 1 << 20,
-	}
+	s := newAPIServer(Address, newRouter())
 
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt)

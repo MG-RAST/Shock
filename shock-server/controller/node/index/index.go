@@ -332,7 +332,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			_, files, err = request.ParseMultipartForm(r)
 			defer file.RemoveAllFormFiles(files)
 			if err != nil {
-				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+				responder.RespondWithError(w, r, request.UploadErrorStatus(err, http.StatusBadRequest), err.Error())
 				return
 			}
 			indexUpload, hasIndexUpload := files["upload"]
@@ -407,7 +407,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			if perr != nil {
 				indices.Remove()
 				logger.Error("err@node_Index: (index/subset) id=" + nid + ": " + perr.Error())
-				responder.RespondWithError(w, r, http.StatusBadRequest, perr.Error())
+				responder.RespondWithError(w, r, request.UploadErrorStatus(perr, http.StatusBadRequest), perr.Error())
 				return
 			}
 			subset = &node.SubsetIndexParams{
