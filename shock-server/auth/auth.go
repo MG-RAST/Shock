@@ -67,10 +67,10 @@ func Initialize() error {
 		authMethods = append(authMethods, exclusive(bvbrc.Auth))
 	}
 	if len(conf.AUTH_OAUTH) > 0 {
-		authMethods = append(authMethods, noExpiry(oauth.Auth))
+		authMethods = append(authMethods, remote(noExpiry(oauth.Auth)))
 	}
 	if conf.AUTH_GLOBUS_TOKEN_URL != "" && conf.AUTH_GLOBUS_PROFILE_URL != "" {
-		authMethods = append(authMethods, noExpiry(globus.Auth))
+		authMethods = append(authMethods, remote(noExpiry(globus.Auth)))
 	}
 
 	if conf.AUTH_BASIC {
@@ -99,8 +99,7 @@ var (
 // ErrInvalidCredentials when a method rejected it, else e.InvalidAuth.
 // Successful logins are cached; a header that was refused (not one that
 // could not be checked) is refused again for rejectedTTL without asking the
-// methods. At most maxAuthChecks headers are checked at the same time; one
-// beyond that gets ErrUnavailable.
+// methods. Methods that ask a remote server are wrapped with remote.
 func Authenticate(header string) (u *user.User, err error) {
 	u = authCache.lookup(header)
 	if u != nil {
@@ -108,12 +107,6 @@ func Authenticate(header string) (u *user.User, err error) {
 	}
 	if err = authRejected.lookup(header); err != nil {
 		return nil, err
-	}
-	select {
-	case authChecks <- struct{}{}:
-		defer func() { <-authChecks }()
-	default:
-		return nil, errTooManyChecks
 	}
 
 	rejected, unavailable, badCredentials := false, false, false

@@ -168,6 +168,62 @@ func TestStallResponseWriteTimesOut(t *testing.T) {
 	}
 }
 
+// drainFast shortens the time the server waits for the rest of a body after
+// the answer.
+func drainFast(t *testing.T) {
+	t.Helper()
+	old := drainTimeout
+	t.Cleanup(func() { drainTimeout = old })
+	drainTimeout = 200 * time.Millisecond
+}
+
+// closedAfterAnswer sends request (a body announced but not sent), reads the
+// answer and reports whether the server then closes the connection.
+func closedAfterAnswer(t *testing.T, srv *httptest.Server, request string) bool {
+	t.Helper()
+	c := dial(t, srv)
+	fmt.Fprint(c, request)
+	br := bufio.NewReader(c)
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := br.ReadString('\n'); err != nil {
+		t.Errorf("no answer to %q: %v", strings.SplitN(request, "\r\n", 2)[0], err)
+		return false
+	}
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, err := io.Copy(io.Discard, br)
+	// io.Copy returns nil at the end of the stream, a timeout if the server
+	// kept the connection
+	return err == nil
+}
+
+// A client that announces a body, gets its answer and never sends the body
+// does not keep its connection: with and without a stall timeout, and also
+// for an answer of the real router to a request without token.
+func TestConnectionReleasedWhenBodyNeverComes(t *testing.T) {
+	drainFast(t)
+	early := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusUnauthorized)
+	})
+	for name, h := range map[string]http.Handler{
+		"stall timeout on":  stallMiddleware(time.Hour)(early),
+		"stall timeout off": stallMiddleware(0)(early),
+		"router":            newRouter(),
+	} {
+		srv := httptest.NewServer(h)
+		for _, req := range []string{
+			"POST /node HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nstart",
+			"GET /node/x HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n",
+			"POST /node HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+		} {
+			if !closedAfterAnswer(t, srv, req) {
+				t.Errorf("%s: connection still open after the answer to %q", name, strings.SplitN(req, "\r\n", 2)[0])
+			}
+		}
+		srv.CloseClientConnections() // do not wait for one that stayed open
+		srv.Close()
+	}
+}
+
 // With the stall time 0 the handler is not wrapped.
 func TestStallOff(t *testing.T) {
 	var sawWrapper bool

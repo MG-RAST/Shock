@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -150,5 +152,98 @@ func TestDataUploadFailureLeavesNoTempFile(t *testing.T) {
 	left, _ := os.ReadDir(filepath.Join(conf.PATH_DATA, "temp"))
 	if len(left) != 0 {
 		t.Fatalf("%d temp files left", len(left))
+	}
+}
+
+// multiFileRequest builds a multipart POST with the given file parts, in order.
+func multiFileRequest(t *testing.T, parts [][2]string) *http.Request {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for _, p := range parts {
+		fw, err := mw.CreateFormFile(p[0], "f.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(fw, p[1])
+	}
+	mw.Close()
+	r := httptest.NewRequest("POST", "/node", &body)
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	return r
+}
+
+func tempFileCount(t *testing.T) int {
+	t.Helper()
+	left, err := os.ReadDir(filepath.Join(conf.PATH_DATA, "temp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(left)
+}
+
+// The limit is for all files of a request together.
+func TestUploadLimitIsPerRequest(t *testing.T) {
+	uploadLimit(t, 100)
+	sixty := strings.Repeat("a", 60)
+	_, files, err := ParseMultipartForm(multiFileRequest(t, [][2]string{{"1", sixty}, {"2", sixty}}))
+	if !errors.Is(err, ErrUploadTooLarge) {
+		t.Fatalf("two files of 60 bytes with a limit of 100: %v, want ErrUploadTooLarge", err)
+	}
+	file.RemoveAllFormFiles(files)
+	if n := tempFileCount(t); n != 0 {
+		t.Fatalf("%d temp files left", n)
+	}
+	_, files, err = ParseMultipartForm(multiFileRequest(t, [][2]string{{"1", sixty}, {"2", "b"}}))
+	if err != nil {
+		t.Fatalf("61 bytes in two files: %v", err)
+	}
+	file.RemoveAllFormFiles(files)
+}
+
+// A file sent twice under one name leaves no temp file the caller does not
+// know of.
+func TestRepeatedFileFieldLeavesNoTempFile(t *testing.T) {
+	uploadLimit(t, 0)
+	_, files, err := ParseMultipartForm(multiFileRequest(t, [][2]string{{"upload", "one"}, {"upload", "two"}, {"upload", "three"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := tempFileCount(t); n != 1 {
+		t.Fatalf("%d temp files for one field name, want 1", n)
+	}
+	if b, _ := os.ReadFile(files["upload"].Path); string(b) != "three" {
+		t.Fatalf("kept file holds %q, want the last one sent", b)
+	}
+	file.RemoveAllFormFiles(files)
+	if n := tempFileCount(t); n != 0 {
+		t.Fatalf("%d temp files left after cleanup", n)
+	}
+}
+
+// A request with more than MaxFormFiles files is refused, and its files can
+// be removed by the caller.
+func TestTooManyFilesRefused(t *testing.T) {
+	uploadLimit(t, 0)
+	parts := make([][2]string, MaxFormFiles+1)
+	for i := range parts {
+		parts[i] = [2]string{strconv.Itoa(i + 1), "x"}
+	}
+	_, files, err := ParseMultipartForm(multiFileRequest(t, parts))
+	if err == nil {
+		t.Fatalf("%d files accepted", len(parts))
+	}
+	file.RemoveAllFormFiles(files)
+	if n := tempFileCount(t); n != 0 {
+		t.Fatalf("%d temp files left", n)
+	}
+}
+
+// Long names from the request are cut in error texts.
+func TestFormNamesCutInErrors(t *testing.T) {
+	uploadLimit(t, 0)
+	_, _, err := ParseMultipartForm(formRequest(t, [][2]string{{strings.Repeat("n", 5000), "v"}}))
+	if err == nil || len(err.Error()) > 300 {
+		t.Fatalf("error for a 5000-byte field name has %d bytes", len(fmt.Sprint(err)))
 	}
 }

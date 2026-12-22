@@ -50,25 +50,42 @@ func limitRequests(max int) func(http.Handler) http.Handler {
 	}
 }
 
+// drainTimeout is the time a client has, once its request is answered, to
+// send what the server still reads of the request body before it closes or
+// reuses the connection.
+var drainTimeout = 30 * time.Second
+
 // stallMiddleware fails a request whose client neither sends request body
 // nor takes response data for d: every read of the body and every write of
 // the response gets its own deadline. Time in which the server itself works
 // (checking an upload, fetching a file from a remote location) does not
-// count. d <= 0 means no limit.
+// count. d <= 0 means no such limit.
+//
+// With or without d, it bounds what the server does on the connection after
+// the handler: sending the buffered end of the response, and reading the
+// rest of a body that the handler left (an early error answer, a client that
+// stopped sending). It is the outermost middleware, so that this holds for
+// every answer.
 func stallMiddleware(d time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
-		if d <= 0 {
-			return next
-		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rc := http.NewResponseController(w)
+			// a deadline the previous request on this connection left
+			rc.SetWriteDeadline(time.Time{})
+			defer func() {
+				// the server may wait for the rest of the body before it
+				// sends the answer, so the answer gets more time
+				rc.SetReadDeadline(time.Now().Add(drainTimeout))
+				rc.SetWriteDeadline(time.Now().Add(2 * drainTimeout))
+			}()
+			if d <= 0 {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if r.Body != nil && r.Body != http.NoBody {
 				r.Body = &stallBody{ReadCloser: r.Body, rc: rc, d: d}
 			}
 			next.ServeHTTP(&stallWriter{ResponseWriter: w, rc: rc, d: d}, r)
-			// for what the server still sends after the handler (the
-			// buffered end of the response)
-			rc.SetWriteDeadline(time.Now().Add(d))
 		})
 	}
 }

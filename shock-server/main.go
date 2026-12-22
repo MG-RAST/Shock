@@ -78,9 +78,10 @@ func requestLogger(next http.Handler) http.Handler {
 			suffix += " Content-Length: " + l[0]
 		}
 		uri := request.LogURI(r)
-		logger.Infof("%s REQ RECEIVED \"%s %s%s\"", host, r.Method, uri, suffix)
+		method := util.Truncate(r.Method, 16)
+		logger.Infof("%s REQ RECEIVED \"%s %s%s\"", host, method, uri, suffix)
 		next.ServeHTTP(w, r)
-		logger.Infof("RESPONDED TO %s \"%s %s%s\"", host, r.Method, uri, suffix)
+		logger.Infof("RESPONDED TO %s \"%s %s%s\"", host, method, uri, suffix)
 	})
 }
 
@@ -155,10 +156,10 @@ func newAPIServer(addr string, h http.Handler) *http.Server {
 
 func newRouter() chi.Router {
 	router := chi.NewRouter()
+	router.Use(stallMiddleware(stallTimeout()))
 	router.Use(requestLogger)
 	router.Use(corsMiddleware)
 	router.Use(limitRequests(conf.MAX_REQUESTS))
-	router.Use(stallMiddleware(stallTimeout()))
 
 	// Specific sub-resource routes first
 	router.HandleFunc("/preauth/{id}", pcon.PreAuthRequest)

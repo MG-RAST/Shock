@@ -491,3 +491,41 @@ func TestVerifier_CancelledFetchIsNotRemembered(t *testing.T) {
 		t.Fatal("key server never asked")
 	}
 }
+
+// A key is cached, the issuer has rotated to a new key and its key server is
+// down: a token signed with the new key is unchecked (ErrKeyUnavailable),
+// not refused, also for the tokens after the one whose refetch failed.
+func TestVerifier_RotatedKeyWhileKeyServerDown(t *testing.T) {
+	keyA, keyB := genKey(t), genKey(t)
+	var down atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"pubkey": pemPKIX(t, &keyA.PublicKey)})
+	}))
+	defer srv.Close()
+
+	// the refetch after a failed signature is allowed at once (minRefetch
+	// counts from the fetch of the cached key), a failed fetch is remembered
+	v := NewVerifier(WithAllowlist(srv.URL), WithMinRefetch(time.Millisecond))
+	v.minRefetch = time.Minute
+	fields, order := standardFields("alice", srv.URL, time.Now().Add(time.Hour))
+	if _, err := v.Verify(context.Background(), mintTestToken(t, keyA, fields, order)); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	v.mu.Lock()
+	c := v.keys[srv.URL]
+	c.fetchedAt = time.Now().Add(-2 * time.Minute) // past minRefetch, within the TTL
+	v.keys[srv.URL] = c
+	v.mu.Unlock()
+
+	down.Store(true)
+	tokenB := mintTestToken(t, keyB, fields, order)
+	for i := 0; i < 3; i++ {
+		if _, err := v.Verify(context.Background(), tokenB); !errors.Is(err, ErrKeyUnavailable) {
+			t.Fatalf("token %d signed with the rotated key: %v, want ErrKeyUnavailable", i, err)
+		}
+	}
+}

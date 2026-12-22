@@ -312,10 +312,8 @@ func (v *Verifier) refreshKey(ctx context.Context, url string) (*rsa.PublicKey, 
 		return nil, nil
 	}
 	if err := v.recentFailure(url); err != nil {
-		if ok {
-			// as when the rate limit suppresses the refetch: no new key
-			return nil, nil
-		}
+		// not "no new key": the token may be signed with a rotated key
+		// that could not be fetched, so it is unchecked, not refused
 		return nil, err
 	}
 	return v.fetchKeyLocked(ctx, url)

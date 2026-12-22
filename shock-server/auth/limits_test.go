@@ -107,49 +107,83 @@ func TestRejectedCacheBounded(t *testing.T) {
 		v.until = time.Now().Add(-time.Second)
 		c.m[k] = v
 	}
+	c.add("another header", ErrInvalidCredentials)
+	if len(c.m) != rejectedMaxEntries {
+		t.Fatal("a full cache was searched again within a second")
+	}
+	c.lastSweep = time.Now().Add(-2 * time.Second)
 	c.add("new header", ErrInvalidCredentials)
 	if len(c.m) != 1 || c.lookup("new header") == nil {
 		t.Fatalf("%d entries after expiry and one add, want only the new one", len(c.m))
 	}
 }
 
-// At most maxAuthChecks headers are checked at a time; one more gets
-// ErrUnavailable and is not remembered as refused.
-func TestAuthChecksLimited(t *testing.T) {
+// At most maxRemoteChecks headers are checked by a remote method at a time.
+// One more waits for a place; when none comes free in remoteCheckWait it
+// gets ErrUnavailable and is not remembered as refused. A local method is
+// not held up meanwhile.
+func TestRemoteChecksLimited(t *testing.T) {
+	oldWait := remoteCheckWait
+	t.Cleanup(func() { remoteCheckWait = oldWait })
+	remoteCheckWait = 100 * time.Millisecond
+
 	release := make(chan struct{})
 	var in atomic.Int64
-	authstSetup(t, func(string) (*user.User, time.Time, error) {
+	slow := remote(func(h string) (*user.User, time.Time, error) {
+		if h == "Local ok" {
+			return nil, time.Time{}, authstNotMine
+		}
 		in.Add(1)
 		<-release
 		return nil, time.Time{}, authstBadToken
 	})
+	local := func(h string) (*user.User, time.Time, error) {
+		if h == "Local ok" {
+			return &user.User{Username: "local"}, time.Time{}, nil
+		}
+		return nil, time.Time{}, authstNotMine
+	}
+	authstSetup(t, local, slow)
+
 	var wg sync.WaitGroup
-	for i := 0; i < maxAuthChecks; i++ {
+	for i := 0; i < maxRemoteChecks; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			Authenticate("OAuth t" + string(rune('A'+i)))
 		}(i)
 	}
-	for deadline := time.Now().Add(5 * time.Second); in.Load() < maxAuthChecks; {
+	for deadline := time.Now().Add(5 * time.Second); in.Load() < maxRemoteChecks; {
 		if time.Now().After(deadline) {
 			t.Fatalf("only %d checks started", in.Load())
 		}
 		time.Sleep(time.Millisecond)
 	}
+
+	if u, err := Authenticate("Local ok"); err != nil || u == nil {
+		t.Fatalf("local login while the remote method is busy: %v", err)
+	}
 	if _, err := Authenticate("OAuth one more"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("check beyond the limit: %v, want ErrUnavailable", err)
 	}
-	if got := in.Load(); got != maxAuthChecks {
-		t.Fatalf("%d checks started, want %d", got, maxAuthChecks)
+	if got := in.Load(); got != maxRemoteChecks {
+		t.Fatalf("%d checks started, want %d", got, maxRemoteChecks)
 	}
-	close(release)
-	wg.Wait()
 	if authRejected.lookup("OAuth one more") != nil {
 		t.Fatal("a header that was not checked is remembered as refused")
 	}
-	// slots are free again
-	if _, err := Authenticate("OAuth one more"); !errors.Is(err, ErrInvalidCredentials) {
-		t.Fatalf("after the others ended: %v, want ErrInvalidCredentials", err)
+
+	// a place that comes free within the wait is used
+	remoteCheckWait = 5 * time.Second
+	done := make(chan error, 1)
+	go func() {
+		_, err := Authenticate("OAuth waits")
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if err := <-done; !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("header that waited for a place: %v, want it checked (ErrInvalidCredentials)", err)
 	}
 }
