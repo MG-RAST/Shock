@@ -50,9 +50,10 @@ func limitRequests(max int) func(http.Handler) http.Handler {
 	}
 }
 
-// drainTimeout is the time a client has, once its request is answered, to
-// send what the server still reads of the request body before it closes or
-// reuses the connection.
+// drainTimeout is the time a client has to send what is left of a request
+// body once the server answers without having read it all (an early error
+// answer, a client that stopped sending). The server reads that rest before
+// it sends the answer or closes the connection.
 var drainTimeout = 30 * time.Second
 
 // stallMiddleware fails a request whose client neither sends request body
@@ -61,62 +62,79 @@ var drainTimeout = 30 * time.Second
 // (checking an upload, fetching a file from a remote location) does not
 // count. d <= 0 means no such limit.
 //
-// With or without d, it bounds what the server does on the connection after
-// the handler: sending the buffered end of the response, and reading the
-// rest of a body that the handler left (an early error answer, a client that
-// stopped sending). It is the outermost middleware, so that this holds for
-// every answer.
+// With or without d, a body that the handler did not read to its end is
+// awaited for drainTimeout only (see there). It is the outermost middleware,
+// so that this holds for every answer.
 func stallMiddleware(d time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rc := http.NewResponseController(w)
-			// a deadline the previous request on this connection left
-			rc.SetWriteDeadline(time.Time{})
-			defer func() {
-				// the server may wait for the rest of the body before it
-				// sends the answer, so the answer gets more time
-				rc.SetReadDeadline(time.Now().Add(drainTimeout))
-				rc.SetWriteDeadline(time.Now().Add(2 * drainTimeout))
-			}()
-			if d <= 0 {
-				next.ServeHTTP(w, r)
-				return
-			}
+			sw := &stallWriter{ResponseWriter: w, rc: rc, d: d}
 			if r.Body != nil && r.Body != http.NoBody {
-				r.Body = &stallBody{ReadCloser: r.Body, rc: rc, d: d}
+				sw.body = &stallBody{ReadCloser: r.Body, rc: rc, d: d}
+				r.Body = sw.body
 			}
-			next.ServeHTTP(&stallWriter{ResponseWriter: w, rc: rc, d: d}, r)
+			defer func() {
+				// what the server still does on the connection after the
+				// handler: it reads the rest of the body, then sends the
+				// buffered end of the response
+				if sw.bodyUnread() {
+					rc.SetReadDeadline(time.Now().Add(drainTimeout))
+				}
+				if d > 0 {
+					rc.SetWriteDeadline(time.Now().Add(max(d, 2*drainTimeout)))
+				}
+			}()
+			next.ServeHTTP(sw, r)
 		})
 	}
 }
 
-// stallBody gives every Read its own deadline, which is cleared when the
-// Read returns: it limits only the time a Read waits for the client, not
-// what the server reads from the connection later (after the body it waits
-// there for the next request, and an expired deadline would end that wait
-// and cancel the context of a request whose handler is still working).
+// stallBody gives every Read its own deadline (with d > 0), which is cleared
+// when the Read returns: it limits only the time a Read waits for the
+// client. No read deadline may be left on the connection once the body is
+// read: the server then waits there for the next request, and a deadline
+// that expires ends that wait and cancels the context of the request, also
+// for later requests on the connection.
 type stallBody struct {
 	io.ReadCloser
-	rc *http.ResponseController
-	d  time.Duration
+	rc    *http.ResponseController
+	d     time.Duration
+	ended bool // a Read returned io.EOF: the body is read to its end
 }
 
 func (b *stallBody) Read(p []byte) (int, error) {
-	b.rc.SetReadDeadline(time.Now().Add(b.d))
+	if b.d > 0 {
+		b.rc.SetReadDeadline(time.Now().Add(b.d))
+		defer b.rc.SetReadDeadline(time.Time{})
+	}
 	n, err := b.ReadCloser.Read(p)
-	b.rc.SetReadDeadline(time.Time{})
+	if err == io.EOF {
+		b.ended = true
+	}
 	return n, err
 }
 
-// stallWriter gives every Write its own deadline.
+// stallWriter gives every Write its own deadline (with d > 0). While the
+// request body is not read to its end, a Write can make the server read the
+// rest of it first; that read gets drainTimeout.
 type stallWriter struct {
 	http.ResponseWriter
-	rc *http.ResponseController
-	d  time.Duration
+	rc   *http.ResponseController
+	d    time.Duration
+	body *stallBody // nil for a request without body
 }
 
+func (w *stallWriter) bodyUnread() bool { return w.body != nil && !w.body.ended }
+
 func (w *stallWriter) Write(p []byte) (int, error) {
-	w.rc.SetWriteDeadline(time.Now().Add(w.d))
+	if w.bodyUnread() {
+		w.rc.SetReadDeadline(time.Now().Add(drainTimeout))
+		defer w.rc.SetReadDeadline(time.Time{})
+	}
+	if w.d > 0 {
+		w.rc.SetWriteDeadline(time.Now().Add(w.d))
+	}
 	return w.ResponseWriter.Write(p)
 }
 

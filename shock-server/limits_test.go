@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -204,10 +205,23 @@ func TestConnectionReleasedWhenBodyNeverComes(t *testing.T) {
 	early := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no", http.StatusUnauthorized)
 	})
+	// an answer larger than the server's buffer is sent while the handler
+	// still runs
+	large := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(bytes.Repeat([]byte("a"), 100000))
+	})
+	// reads what is there (or fails after the stall time), then answers
+	partRead := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body.Read(make([]byte, 3))
+		w.Write(bytes.Repeat([]byte("a"), 100000))
+	})
 	for name, h := range map[string]http.Handler{
-		"stall timeout on":  stallMiddleware(time.Hour)(early),
-		"stall timeout off": stallMiddleware(0)(early),
-		"router":            newRouter(),
+		"stall timeout on":               stallMiddleware(time.Hour)(early),
+		"stall timeout off":              stallMiddleware(0)(early),
+		"large answer, timeout on":       stallMiddleware(time.Hour)(large),
+		"large answer, timeout off":      stallMiddleware(0)(large),
+		"body read in part, then answer": stallMiddleware(testStall)(partRead),
+		"router":                         newRouter(),
 	} {
 		srv := httptest.NewServer(h)
 		for _, req := range []string{
@@ -224,15 +238,43 @@ func TestConnectionReleasedWhenBodyNeverComes(t *testing.T) {
 	}
 }
 
-// With the stall time 0 the handler is not wrapped.
-func TestStallOff(t *testing.T) {
-	var sawWrapper bool
-	h := stallMiddleware(0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, sawWrapper = w.(*stallWriter)
-	}))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
-	if sawWrapper {
-		t.Fatal("stall wrapper used with timeout 0")
+// A connection is reused across requests with and without body, with idle
+// times and handler times longer than drainTimeout: no deadline of one
+// request reaches the next, and no request's context is cancelled.
+func TestNoDeadlineLeftForNextRequest(t *testing.T) {
+	drainFast(t)
+	for name, d := range map[string]time.Duration{"stall timeout on": testStall, "stall timeout off": 0} {
+		srv := httptest.NewServer(stallMiddleware(d)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			// longer than every deadline a request could leave behind
+			select {
+			case <-r.Context().Done():
+				http.Error(w, "context cancelled", http.StatusInternalServerError)
+			case <-time.After(3 * drainTimeout):
+				fmt.Fprint(w, "ok")
+			}
+		})))
+		c := dial(t, srv)
+		br := bufio.NewReader(c)
+		for i, req := range []string{
+			"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody",
+			"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+			"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody",
+		} {
+			time.Sleep(2 * drainTimeout) // idle on the connection
+			fmt.Fprint(c, req)
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("%s, request %d: %v", name, i+1, err)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s, request %d on the connection: %d %s", name, i+1, resp.StatusCode, b)
+			}
+		}
+		srv.Close()
 	}
 }
 

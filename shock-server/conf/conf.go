@@ -174,7 +174,7 @@ var (
 
 	// limits of the API server; 0 means no limit
 	MAX_REQUESTS     int // requests served at the same time
-	MAX_UPLOAD_BYTES int // bytes of one uploaded file, counted as stored (after decompression)
+	MAX_UPLOAD_BYTES int // bytes of the files of one request, counted as stored (after decompression)
 	IO_STALL_TIMEOUT int // seconds a client may neither send request body nor take response data
 
 	// Logs
@@ -485,7 +485,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddInt(&MAX_UNPACK_ENTRIES, 100000, "Runtime", "max_unpack_entries", "", "most entries (files, directories and others) an archive unpacked into nodes (unpack_node) may have; 0 means no limit")
 	c_store.AddInt(&MAX_UNPACK_BYTES, 1<<40, "Runtime", "max_unpack_bytes", "", "most uncompressed bytes one archive unpack (unpack_node) may write; 0 means no limit")
 	c_store.AddInt(&MAX_REQUESTS, 0, "Runtime", "max_requests", "", "most requests served at the same time; a further request is answered 503 with Retry-After; 0 means no limit")
-	c_store.AddInt(&MAX_UPLOAD_BYTES, 0, "Runtime", "max_upload_bytes", "", "most bytes one uploaded file may have, counted as stored (after decompression); a larger upload is answered 413; 0 means no limit")
+	c_store.AddInt(&MAX_UPLOAD_BYTES, 0, "Runtime", "max_upload_bytes", "", "most bytes the files of one request may have together, counted as stored (after decompression); a larger upload is answered 413; 0 means no limit")
 	c_store.AddInt(&IO_STALL_TIMEOUT, 3600, "Runtime", "io_stall_timeout", "", "seconds after which a request fails whose client neither sends request body nor takes response data; 0 means no limit")
 
 	// Log
