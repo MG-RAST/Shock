@@ -332,7 +332,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 			_, files, err = request.ParseMultipartForm(r)
 			defer file.RemoveAllFormFiles(files)
 			if err != nil {
-				responder.RespondWithError(w, r, http.StatusBadRequest, err.Error())
+				responder.RespondWithError(w, r, request.UploadErrorStatus(err, http.StatusBadRequest), err.Error())
 				return
 			}
 			indexUpload, hasIndexUpload := files["upload"]

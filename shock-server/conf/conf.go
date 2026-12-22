@@ -172,6 +172,11 @@ var (
 	MAX_UNPACK_ENTRIES int // archive entries
 	MAX_UNPACK_BYTES   int // uncompressed bytes written
 
+	// limits of the API server; 0 means no limit
+	MAX_REQUESTS     int // requests served at the same time
+	MAX_UPLOAD_BYTES int // bytes of one uploaded file, counted as stored (after decompression)
+	IO_STALL_TIMEOUT int // seconds a client may neither send request body nor take response data
+
 	// Logs
 	LOG_PERF    bool // Indicates whether performance logs should be stored
 	LOG_ROTATE  bool // Indicates whether logs should be rotated daily
@@ -479,6 +484,9 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddInt(&MAX_REVISIONS, 3, "Runtime", "max_revisions", "", "")
 	c_store.AddInt(&MAX_UNPACK_ENTRIES, 100000, "Runtime", "max_unpack_entries", "", "most entries (files, directories and others) an archive unpacked into nodes (unpack_node) may have; 0 means no limit")
 	c_store.AddInt(&MAX_UNPACK_BYTES, 1<<40, "Runtime", "max_unpack_bytes", "", "most uncompressed bytes one archive unpack (unpack_node) may write; 0 means no limit")
+	c_store.AddInt(&MAX_REQUESTS, 0, "Runtime", "max_requests", "", "most requests served at the same time; a further request is answered 503 with Retry-After; 0 means no limit")
+	c_store.AddInt(&MAX_UPLOAD_BYTES, 0, "Runtime", "max_upload_bytes", "", "most bytes one uploaded file may have, counted as stored (after decompression); a larger upload is answered 413; 0 means no limit")
+	c_store.AddInt(&IO_STALL_TIMEOUT, 3600, "Runtime", "io_stall_timeout", "", "seconds after which a request fails whose client neither sends request body nor takes response data; 0 means no limit")
 
 	// Log
 	c_store.AddBool(&LOG_PERF, false, "Log", "perf_log", "", "")
@@ -651,6 +659,9 @@ func ParseConfiguration() (err error) {
 
 	if MAX_UNPACK_ENTRIES < 0 || MAX_UNPACK_BYTES < 0 {
 		return errors.New("invalid [Runtime] max_unpack_entries or max_unpack_bytes: must be 0 (no limit) or positive")
+	}
+	if MAX_REQUESTS < 0 || MAX_UPLOAD_BYTES < 0 || IO_STALL_TIMEOUT < 0 {
+		return errors.New("invalid [Runtime] max_requests, max_upload_bytes or io_stall_timeout: must be 0 (no limit) or positive")
 	}
 
 	return

@@ -89,6 +89,9 @@ Changes from the parser used before Shock switched to go-ini:
 | max_revisions | int | 3 | Maximum number of node revisions to keep (values < 0 mean keep all) |
 | max_unpack_entries | int | 100000 | Most entries an archive unpacked into nodes (`POST /node` with `unpack_node`) may have. Every entry counts: files, directories, hidden files and links (the last two are skipped). An archive with more entries is refused with 400 and nothing is created. 0 means no limit; negative values stop the server at startup |
 | max_unpack_bytes | int | 1099511627776 (1 TiB) | Most bytes one archive unpack may write, counted on the uncompressed data actually written (not on the sizes in the archive headers). When the limit is passed the unpack stops, the files written so far are removed, no node is created and the request gets 400. 0 means no limit; negative values stop the server at startup |
+| max_requests | int | 0 | Most requests served at the same time. A further request is not queued; it is answered `503` with a `Retry-After` header. `0` means no limit. Long uploads and downloads count for as long as they run, so set it well above the number of transfers expected in parallel. |
+| max_upload_bytes | int | 0 | Most bytes one uploaded file may have, counted on the data as stored (after decompression of a `gzip` or `bzip2` upload, and for a file fetched with `upload_url`). A larger upload is answered `413` and nothing of it is kept. `0` means no limit. |
+| io_stall_timeout | int | 3600 | Seconds after which a request fails whose client neither sends request body nor takes response data. The time of a whole request is not limited, and time in which the server itself works (checking an upload, fetching a file from a remote location) does not count. `0` means no limit. Independent of this, a client has 30 seconds to send its request headers and an idle keep-alive connection is closed after 2 minutes. |
 
 ### [Log]
 | Option | Type | Default | Description |

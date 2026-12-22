@@ -55,6 +55,7 @@ func exclusive(f authMethod) authMethod {
 // Initialize _
 func Initialize() error {
 	authCache = cache{m: make(map[string]cacheValue)}
+	authRejected.reset()
 	authMethods = []authMethod{}
 	if conf.AUTH_SERVICE_TOKENS_FILE != "" {
 		if err := service.Load(conf.AUTH_SERVICE_TOKENS_FILE); err != nil {
@@ -96,11 +97,23 @@ var (
 // format rejected it (even if another method was unavailable), else
 // ErrUnavailable when a method could not check it, else
 // ErrInvalidCredentials when a method rejected it, else e.InvalidAuth.
-// Only successful logins are cached.
+// Successful logins are cached; a header that was refused (not one that
+// could not be checked) is refused again for rejectedTTL without asking the
+// methods. At most maxAuthChecks headers are checked at the same time; one
+// beyond that gets ErrUnavailable.
 func Authenticate(header string) (u *user.User, err error) {
 	u = authCache.lookup(header)
 	if u != nil {
 		return
+	}
+	if err = authRejected.lookup(header); err != nil {
+		return nil, err
+	}
+	select {
+	case authChecks <- struct{}{}:
+		defer func() { <-authChecks }()
+	default:
+		return nil, errTooManyChecks
 	}
 
 	rejected, unavailable, badCredentials := false, false, false
@@ -153,6 +166,9 @@ func Authenticate(header string) (u *user.User, err error) {
 	}
 	if conf.DEBUG_AUTH {
 		err = fmt.Errorf("(Authenticate) No authMethod matched (count: %d): %w", len(authMethods), err)
+	}
+	if rejected || !unavailable {
+		authRejected.add(header, err)
 	}
 	return nil, err
 }

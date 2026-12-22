@@ -31,6 +31,8 @@ func authstSetup(t *testing.T, methods ...authMethod) {
 	oldMethods, oldCache, oldDebug := authMethods, authCache.m, conf.DEBUG_AUTH
 	t.Cleanup(func() { authMethods, authCache.m, conf.DEBUG_AUTH = oldMethods, oldCache, oldDebug })
 	authCache.m = make(map[string]cacheValue)
+	authRejected.reset()
+	t.Cleanup(authRejected.reset)
 	authMethods = methods
 }
 
@@ -229,7 +231,8 @@ func TestAuthenticateRealMethods(t *testing.T) {
 	authCache.m = make(map[string]cacheValue)
 	_, err = Authenticate("OAuth " + secret)
 	assert.Equal(t, "unavailable", authstClass(err))
-	// basic auth with MongoDB down
+	// basic auth with MongoDB down (the refusal above is still remembered)
+	authRejected.reset()
 	basic.MockFindByUsernamePassword = func(string, string) (*user.User, error) {
 		return nil, errors.New("server selection timeout")
 	}

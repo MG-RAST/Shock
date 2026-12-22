@@ -11,6 +11,7 @@ import (
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
+	"github.com/MG-RAST/Shock/shock-server/node/file"
 	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
@@ -107,6 +108,13 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 
 	if !validAclTypes[rtype] {
 		responder.RespondWithError(w, r, http.StatusBadRequest, "Invalid acl type")
+		return
+	}
+
+	// without a token only a GET with [Anonymous] read can be allowed; refuse
+	// anything else before the node is looked up
+	if u == nil && !(rmeth == "GET" && conf.ANON_READ) {
+		responder.RespondWithError(w, r, http.StatusUnauthorized, e.NoAuth)
 		return
 	}
 
@@ -355,7 +363,9 @@ func saveNode(w http.ResponseWriter, r *http.Request, n *node.Node) bool {
 func parseAclRequestTyped(r *http.Request, create bool) (ids []string, err error) {
 	var users []string
 	query := r.URL.Query()
-	params, _, err := request.ParseMultipartForm(r)
+	params, files, err := request.ParseMultipartForm(r)
+	// only values are used; do not keep files a client sent along
+	file.RemoveAllFormFiles(files)
 	if _, ok := query["users"]; ok && err != nil && strings.Contains(err.Error(), http.ErrNotMultipart.ErrorString) {
 		users = strings.Split(query.Get("users"), ",")
 	} else if params["users"] != "" {

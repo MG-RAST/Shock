@@ -43,8 +43,9 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 	// Parse uploaded form
 	// all POSTed files writen to temp dir
 	params, files, err := request.ParseMultipartForm(r)
-	// clean up temp dir !!
-	defer file.RemoveAllFormFiles(files)
+	// clean up temp dir !! (files as it is at the end: DataUpload below
+	// replaces it)
+	defer func() { file.RemoveAllFormFiles(files) }()
 	if err != nil {
 		if !strings.Contains(err.Error(), http.ErrNotMultipart.ErrorString) {
 			// Some error other than request encoding. Theoretically
@@ -52,7 +53,7 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 			// Blame the user, Its probaby their fault anyway.
 			err_msg := "err@node_Create: unable to parse form: " + err.Error()
 			logger.Error(err_msg)
-			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+			responder.RespondWithError(w, r, request.UploadErrorStatus(err, http.StatusBadRequest), err_msg)
 			return
 		}
 
@@ -72,7 +73,7 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				err_msg := "err@node_Create: (request.DataUpload) " + err.Error()
 				logger.Error(err_msg)
-				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
+				responder.RespondWithError(w, r, request.UploadErrorStatus(err, http.StatusInternalServerError), err_msg)
 				return
 			}
 		}

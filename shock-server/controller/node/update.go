@@ -81,7 +81,7 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		err_msg := "err@node_Update: (ParseMultipartForm) id=" + id + ": " + err.Error()
 		logger.Error(err_msg)
-		responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+		responder.RespondWithError(w, r, request.UploadErrorStatus(err, http.StatusBadRequest), err_msg)
 		return
 	}
 

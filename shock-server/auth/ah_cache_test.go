@@ -144,9 +144,9 @@ func TestAhCacheSweepsExpired(t *testing.T) {
 	assert.Equal(t, 2, len(c.m))
 }
 
-// TestAhRejectedLoginNotCached checks that a rejected login is not cached:
-// every request with the header is checked again, and nothing is stored.
-// This pins behaviour that already held before the cache was bounded.
+// TestAhRejectedLoginNotCached checks that a rejected login never enters the
+// login cache: it stays rejected. (It is remembered as refused for
+// rejectedTTL, so the method is asked once; see limits_test.go.)
 func TestAhRejectedLoginNotCached(t *testing.T) {
 	calls := 0
 	authstSetup(t, func(string) (*user.User, time.Time, error) {
@@ -158,6 +158,6 @@ func TestAhRejectedLoginNotCached(t *testing.T) {
 		assert.Nil(t, u)
 		assert.Equal(t, "invalid", authstClass(err))
 	}
-	assert.Equal(t, 3, calls)
+	assert.Equal(t, 1, calls)
 	assert.Empty(t, authCache.m)
 }

@@ -439,3 +439,55 @@ func TestVerifier_KeyServerDown(t *testing.T) {
 		}
 	})
 }
+
+// While the key server of an issuer fails, tokens naming it cause one fetch
+// per minRefetch, not one each; after that time it is tried again.
+func TestVerifier_FailedKeyFetchIsNotRepeated(t *testing.T) {
+	priv := genKey(t)
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	fields, order := standardFields("alice", srv.URL, time.Now().Add(time.Hour))
+	token := mintTestToken(t, priv, fields, order)
+	v := NewVerifier(WithAllowlist(srv.URL), WithMinRefetch(200*time.Millisecond))
+	for i := 0; i < 10; i++ {
+		if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeyUnavailable) {
+			t.Fatalf("Verify %d: %v, want ErrKeyUnavailable", i, err)
+		}
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("key server asked %d times for 10 tokens, want 1", got)
+	}
+	time.Sleep(250 * time.Millisecond)
+	v.Verify(context.Background(), token)
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("key server asked %d times after minRefetch, want 2", got)
+	}
+}
+
+// A fetch that ended because the caller gave up is not counted as a failure
+// of the key server: the next token is checked.
+func TestVerifier_CancelledFetchIsNotRemembered(t *testing.T) {
+	priv := genKey(t)
+	srv, hits := newKeyServer(t, &priv.PublicKey, modeJSON)
+	defer srv.Close()
+	fields, order := standardFields("alice", srv.URL, time.Now().Add(time.Hour))
+	token := mintTestToken(t, priv, fields, order)
+	v := NewVerifier(WithAllowlist(srv.URL))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := v.Verify(ctx, token); err == nil {
+		t.Fatal("Verify with a cancelled context succeeded")
+	}
+	if _, err := v.Verify(context.Background(), token); err != nil {
+		t.Fatalf("Verify after a cancelled one: %v", err)
+	}
+	if hits.Load() == 0 {
+		t.Fatal("key server never asked")
+	}
+}

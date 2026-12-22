@@ -94,6 +94,25 @@ type Verifier struct {
 
 	mu   sync.Mutex
 	keys map[string]cachedKey
+	// failed holds, per issuer URL, when a key fetch last failed and with
+	// what; for minRefetch after it the URL is not fetched again
+	failed map[string]failedFetch
+}
+
+type failedFetch struct {
+	at  time.Time
+	err error
+}
+
+// recentFailure returns the error of a key fetch for url that failed less
+// than minRefetch ago, else nil. Callers hold v.mu. Without it every token
+// naming an issuer that cannot be reached would start a new fetch, and since
+// v.mu is held across a fetch, all other logins would wait for each of them.
+func (v *Verifier) recentFailure(url string) error {
+	if f, ok := v.failed[url]; ok && time.Since(f.at) < v.minRefetch {
+		return f.err
+	}
+	return nil
 }
 
 // VerifierOption configures a Verifier.
@@ -259,7 +278,11 @@ func (v *Verifier) publicKey(ctx context.Context, url string) (*rsa.PublicKey, e
 		return cached.key, nil
 	}
 
-	key, err := v.fetchKeyLocked(ctx, url)
+	err := v.recentFailure(url)
+	var key *rsa.PublicKey
+	if err == nil {
+		key, err = v.fetchKeyLocked(ctx, url)
+	}
 	if err != nil {
 		if ok {
 			v.logger.Warn("bvbrc: using stale cached issuer key after refetch failure",
@@ -288,6 +311,13 @@ func (v *Verifier) refreshKey(ctx context.Context, url string) (*rsa.PublicKey, 
 	if ok && time.Since(cached.fetchedAt) < v.minRefetch {
 		return nil, nil
 	}
+	if err := v.recentFailure(url); err != nil {
+		if ok {
+			// as when the rate limit suppresses the refetch: no new key
+			return nil, nil
+		}
+		return nil, err
+	}
 	return v.fetchKeyLocked(ctx, url)
 }
 
@@ -295,6 +325,25 @@ func (v *Verifier) refreshKey(ctx context.Context, url string) (*rsa.PublicKey, 
 // updates the cache. Callers must hold v.mu. url is always a member of the
 // pinned allowlist here, never a value taken from the token.
 func (v *Verifier) fetchKeyLocked(ctx context.Context, url string) (*rsa.PublicKey, error) {
+	key, err := v.fetchKey(ctx, url)
+	if err != nil {
+		if ctx.Err() != nil {
+			// the caller gave up; says nothing about the key server
+			return nil, err
+		}
+		if v.failed == nil {
+			v.failed = make(map[string]failedFetch)
+		}
+		v.failed[url] = failedFetch{at: time.Now(), err: err}
+		return nil, err
+	}
+	delete(v.failed, url)
+	v.keys[url] = cachedKey{key: key, fetchedAt: time.Now()}
+	return key, nil
+}
+
+// fetchKey fetches and parses the issuer public key from url.
+func (v *Verifier) fetchKey(ctx context.Context, url string) (*rsa.PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: build key request: %v", ErrKeyUnavailable, err)
@@ -323,7 +372,6 @@ func (v *Verifier) fetchKeyLocked(ctx context.Context, url string) (*rsa.PublicK
 		return nil, fmt.Errorf("%w: issuer key at %s: %v", ErrKeyUnavailable, url, err)
 	}
 
-	v.keys[url] = cachedKey{key: key, fetchedAt: time.Now()}
 	return key, nil
 }
 

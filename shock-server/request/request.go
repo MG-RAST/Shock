@@ -112,7 +112,9 @@ func DataUpload(r *http.Request) (params map[string]string, files file.FormFiles
 		defer tmpFile.Close()
 		hasher := file.NewHasher()
 		dst := io.MultiWriter(tmpFile, hasher)
-		if _, err = io.Copy(dst, r.Body); err != nil {
+		if _, err = copyUpload(dst, r.Body); err != nil {
+			// the caller gets no files to remove
+			os.Remove(tmpPath)
 			return nil, nil, err
 		}
 		hasher.SetChecksums(files["upload"].Checksum)
@@ -121,6 +123,34 @@ func DataUpload(r *http.Request) (params map[string]string, files file.FormFiles
 	}
 
 	return
+}
+
+// ErrUploadTooLarge is returned by DataUpload and ParseMultipartForm for a
+// file larger than [Runtime] max_upload_bytes.
+var ErrUploadTooLarge = errors.New("the uploaded file is larger than the limit of this server ([Runtime] max_upload_bytes)")
+
+// UploadErrorStatus returns 413 for ErrUploadTooLarge and status otherwise.
+func UploadErrorStatus(err error, status int) int {
+	if errors.Is(err, ErrUploadTooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return status
+}
+
+// copyUpload copies src to dst like io.Copy and fails with ErrUploadTooLarge
+// when src has more than conf.MAX_UPLOAD_BYTES bytes (0: no limit). src is
+// the data as it will be stored, so a compressed upload is counted after
+// decompression.
+func copyUpload(dst io.Writer, src io.Reader) (int64, error) {
+	max := int64(conf.MAX_UPLOAD_BYTES)
+	if max <= 0 {
+		return io.Copy(dst, src)
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, max+1))
+	if err == nil && n > max {
+		err = ErrUploadTooLarge
+	}
+	return n, err
 }
 
 // MaxFormValueBytes is the largest non-file multipart value ParseMultipartForm
@@ -220,12 +250,12 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 				if err != nil {
 					return nil, files, errors.New("unable to stream url: " + err.Error())
 				}
-				_, err = io.Copy(dst, body)
+				_, err = copyUpload(dst, body)
 				if cerr := body.Close(); err == nil && cerr != nil {
 					err = cerr // e.g. FTP transfer not confirmed complete
 				}
 				if err != nil {
-					err = fmt.Errorf("(ParseMultipartForm) url download failed: %s", err.Error())
+					err = fmt.Errorf("(ParseMultipartForm) url download failed: %w", err)
 					return nil, files, err
 				}
 				tmpform.Name = fileName
@@ -284,8 +314,8 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 					ucErr = fmt.Errorf("(ParseMultipartForm) archive.UncompressReader returned: %s", ucErr.Error())
 					return nil, files, ucErr
 				}
-				if _, err = io.Copy(dst, ucReader); err != nil {
-					err = fmt.Errorf("(ParseMultipartForm) io.Copy returned: %s", err.Error())
+				if _, err = copyUpload(dst, ucReader); err != nil {
+					err = fmt.Errorf("(ParseMultipartForm) io.Copy returned: %w", err)
 					return nil, files, err
 				}
 				if archive.IsValidUncompress(part.FormName()) {
@@ -295,8 +325,8 @@ func ParseMultipartForm(r *http.Request) (params map[string]string, files file.F
 				files[part.FormName()] = tmpform
 			} else {
 				// handle file where md5 not needed
-				if _, err = io.Copy(tmpFile, part); err != nil {
-					err = fmt.Errorf("(ParseMultipartForm) io.Copy returned: %s", err.Error())
+				if _, err = copyUpload(tmpFile, part); err != nil {
+					err = fmt.Errorf("(ParseMultipartForm) io.Copy returned: %w", err)
 					return nil, files, err
 				}
 			}
@@ -441,10 +471,13 @@ func LogURI(req *http.Request) string {
 		if req.URL.RawQuery != "" {
 			uri += "?" + req.URL.RawQuery
 		}
-		return uri
+		return util.Truncate(uri, MaxLogURIBytes)
 	}
 	if req.RequestURI != "" {
-		return req.RequestURI
+		return util.Truncate(req.RequestURI, MaxLogURIBytes)
 	}
-	return req.URL.RequestURI()
+	return util.Truncate(req.URL.RequestURI(), MaxLogURIBytes)
 }
+
+// MaxLogURIBytes is the most of a request URI that goes into a log line.
+const MaxLogURIBytes = 2048
