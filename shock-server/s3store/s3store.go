@@ -277,7 +277,9 @@ func (c *Client) headUploaded(ctx context.Context, key string, uploaded string) 
 		}
 		select {
 		case <-ctx.Done():
-			return info, nil
+			// with the error of ctx, so that the caller reports why the
+			// upload ended (its time limit) and not the old answer
+			return Info{}, fmt.Errorf("s3 upload %s: the store accepted the upload, but still answers with an older object: %w", key, ctx.Err())
 		case <-time.After(wait):
 		}
 		wait *= 2

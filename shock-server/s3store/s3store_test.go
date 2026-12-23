@@ -631,6 +631,7 @@ func TestUploadOverStaleHead(t *testing.T) {
 		{"one request, fresh at the last try", 700, StaleHeadTries, true},
 		{"one request, never fresh", 700, 100, false},
 		{"parts, fresh after two", 5000, 2, true},
+		{"parts, fresh at the last try", 5000, StaleHeadTries, true},
 		{"parts, never fresh", 5000, 100, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -679,5 +680,24 @@ func TestUploadWithoutETagAsksOnce(t *testing.T) {
 	info, err := c.Upload(context.Background(), "k", bytes.NewReader(randomBytes(700)), 700, 1000, 400)
 	if err != nil || info.Size != 650 || heads != 1 {
 		t.Fatalf("info = %+v, err = %v, %d HEAD requests; want the 650 bytes of one answer", info, err, heads)
+	}
+}
+
+// The time limit of the caller ends the wait for a newer answer with the
+// error of the limit, not with the old answer.
+func TestUploadStaleHeadEndsWithContext(t *testing.T) {
+	StaleHeadWait = time.Hour
+	t.Cleanup(func() { StaleHeadWait = 500 * time.Millisecond })
+	f, c := newFake(t)
+	old := randomBytes(300)
+	if _, err := c.Upload(context.Background(), "k", bytes.NewReader(old), 300, 1000, 400); err != nil {
+		t.Fatal(err)
+	}
+	f.staleHeads("k", fakeObject{old, md5hex(old)}, 100)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	info, err := c.Upload(ctx, "k", bytes.NewReader(randomBytes(700)), 700, 1000, 400)
+	if !errors.Is(err, context.DeadlineExceeded) || info != (Info{}) {
+		t.Fatalf("info = %+v, err = %v; want the deadline error", info, err)
 	}
 }
