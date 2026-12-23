@@ -170,6 +170,7 @@ func newRouter() chi.Router {
 	router.HandleFunc("/node/{nid}/locations/", node.LocationsRequest)
 	router.HandleFunc("/node/{nid}/restore/{val}", node.RestoreRequest)
 	router.HandleFunc("/node/{nid}/restore/", node.RestoreRequest)
+	router.HandleFunc("/node/{nid}/undelete", node.UndeleteRequest)
 	router.HandleFunc("/location/{loc}/{function}", location.LocRequest)
 	router.HandleFunc("/types/{type}/{function}/", types.TypeRequest)
 
