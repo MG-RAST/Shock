@@ -597,3 +597,86 @@ func TestClientErrorIsErrRefused(t *testing.T) {
 		}
 	}
 }
+
+// staleHeads makes the fake answer the next n HEAD requests for key with
+// the object old (a store that is slow to show a replacement).
+func (f *fakeS3) staleHeads(key string, old fakeObject, n int) *int {
+	left := n
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodHead || !strings.HasSuffix(r.URL.Path, "/"+key) || left == 0 {
+			return false
+		}
+		left--
+		w.Header().Set("ETag", `"`+old.etag+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(old.data)))
+		return true
+	}
+	return &left
+}
+
+// The HEAD request after the replacement of an object may still be answered
+// with the old object. The upload is then not reported with the old size and
+// ETag at once: the store is asked again. If it keeps the old answer, that
+// is what the caller gets, never an upload the store did not confirm.
+func TestUploadOverStaleHead(t *testing.T) {
+	StaleHeadWait = time.Millisecond
+	t.Cleanup(func() { StaleHeadWait = 500 * time.Millisecond })
+	for _, tc := range []struct {
+		name  string
+		size  int
+		stale int
+		fresh bool
+	}{
+		{"one request, fresh after two", 700, 2, true},
+		{"one request, fresh at the last try", 700, StaleHeadTries, true},
+		{"one request, never fresh", 700, 100, false},
+		{"parts, fresh after two", 5000, 2, true},
+		{"parts, never fresh", 5000, 100, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := newFake(t)
+			old := randomBytes(300)
+			if _, err := c.Upload(context.Background(), "k", bytes.NewReader(old), int64(len(old)), 1000, 400); err != nil {
+				t.Fatal(err)
+			}
+			left := f.staleHeads("k", fakeObject{old, md5hex(old)}, tc.stale)
+			data := randomBytes(tc.size)
+			info, err := c.Upload(context.Background(), "k", bytes.NewReader(data), int64(len(data)), 1000, 400)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := Info{Size: int64(len(data)), ETag: expectedETag(data, 1000, 400)}
+			if !tc.fresh {
+				want = Info{Size: 300, ETag: md5hex(old)}
+				if asked := tc.stale - *left; asked != StaleHeadTries+1 {
+					t.Errorf("%d HEAD requests answered with the old object, want %d", asked, StaleHeadTries+1)
+				}
+			}
+			if info != want {
+				t.Errorf("info = %+v, want %+v", info, want)
+			}
+		})
+	}
+}
+
+// A store that gives no ETag for the upload is asked once.
+func TestUploadWithoutETagAsksOnce(t *testing.T) {
+	f, c := newFake(t)
+	heads := 0
+	f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.Method {
+		case http.MethodPut:
+			io.Copy(io.Discard, r.Body)
+			return true // 200 without ETag
+		case http.MethodHead:
+			heads++
+			w.Header().Set("Content-Length", "650")
+			return true
+		}
+		return false
+	}
+	info, err := c.Upload(context.Background(), "k", bytes.NewReader(randomBytes(700)), 700, 1000, 400)
+	if err != nil || info.Size != 650 || heads != 1 {
+		t.Fatalf("info = %+v, err = %v, %d HEAD requests; want the 650 bytes of one answer", info, err, heads)
+	}
+}

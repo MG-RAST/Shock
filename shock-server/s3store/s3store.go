@@ -210,14 +210,14 @@ func (c *Client) Upload(ctx context.Context, key string, r io.ReaderAt, size int
 		return Info{}, fmt.Errorf("s3 upload %s: size %d", key, size)
 	}
 	if size == 0 || size < threshold {
-		_, err := c.api.PutObject(ctx, &s3.PutObjectInput{
+		put, err := c.api.PutObject(ctx, &s3.PutObjectInput{
 			Bucket: &c.bucket, Key: &key,
 			Body: io.NewSectionReader(r, 0, size), ContentLength: aws.Int64(size),
 		})
 		if err != nil {
 			return Info{}, uploadErr(key, err)
 		}
-		return c.headUploaded(ctx, key)
+		return c.headUploaded(ctx, key, etag(put.ETag))
 	}
 	if partSize < 1 || (size-1)/partSize+1 > MaxParts {
 		return Info{}, fmt.Errorf("s3 upload %s: %d bytes in parts of %d bytes is not possible (at most %d parts)", key, size, partSize, MaxParts)
@@ -227,8 +227,9 @@ func (c *Client) Upload(ctx context.Context, key string, r io.ReaderAt, size int
 		return Info{}, uploadErr(key, err)
 	}
 	parts, err := c.uploadParts(ctx, key, created.UploadId, r, size, partSize)
+	var done *s3.CompleteMultipartUploadOutput
 	if err == nil {
-		_, err = c.api.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		done, err = c.api.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 			Bucket: &c.bucket, Key: &key, UploadId: created.UploadId,
 			MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
 		})
@@ -244,17 +245,43 @@ func (c *Client) Upload(ctx context.Context, key string, r io.ReaderAt, size int
 		}
 		return Info{}, uploadErr(key, err)
 	}
-	return c.headUploaded(ctx, key)
+	return c.headUploaded(ctx, key, etag(done.ETag))
 }
 
-// headUploaded is the HEAD request after an upload. Its failure is not
-// ErrNotFound for the caller: the upload itself was accepted.
-func (c *Client) headUploaded(ctx context.Context, key string) (Info, error) {
-	info, err := c.Head(ctx, key)
-	if err != nil {
-		return Info{}, fmt.Errorf("s3 upload %s: the store accepted the upload, but the request for size and ETag failed: %v", key, err)
+// A store may answer a HEAD request that follows the replacement of an
+// object with the object it had before (StorageGRID does, with its default
+// consistency). Such an answer is asked for again StaleHeadTries times,
+// StaleHeadWait apart at first and twice as long each further time.
+// Replaced in tests.
+var (
+	StaleHeadTries = 4
+	StaleHeadWait  = 500 * time.Millisecond
+)
+
+// headUploaded is the HEAD request after an upload for which the store gave
+// the ETag uploaded. Its failure is not ErrNotFound for the caller: the
+// upload itself was accepted. An answer with another ETag may be about an
+// older object of that name and is asked for again (see StaleHeadTries); the
+// last answer is returned as it is, so that the caller sees what the store
+// reports and never an upload the store did not confirm. A store that gave
+// no ETag for the upload is asked once.
+func (c *Client) headUploaded(ctx context.Context, key string, uploaded string) (Info, error) {
+	wait := StaleHeadWait
+	for try := 0; ; try++ {
+		info, err := c.Head(ctx, key)
+		if err != nil {
+			return Info{}, fmt.Errorf("s3 upload %s: the store accepted the upload, but the request for size and ETag failed: %v", key, err)
+		}
+		if uploaded == "" || info.ETag == uploaded || try == StaleHeadTries {
+			return info, nil
+		}
+		select {
+		case <-ctx.Done():
+			return info, nil
+		case <-time.After(wait):
+		}
+		wait *= 2
 	}
-	return info, nil
 }
 
 // uploadParts sends all parts, c.conc at a time, and returns them in order.
