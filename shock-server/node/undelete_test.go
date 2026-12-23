@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -391,29 +392,57 @@ func TestUndeleteCopyNode(t *testing.T) {
 	assert.True(t, u.r.ds.has(cp))
 }
 
-// A call that fails after it began to write leaves no node document (a
-// later reload of the data directory would store the node).
+// A call that fails after it wrote the document (the record cannot be
+// stored) leaves no node document: a later reload of the data directory
+// would store the node. A directory that was there is kept; one this call
+// made is removed. A document that was there is never replaced or removed.
 func TestUndeleteFailureLeavesNoDocument(t *testing.T) {
 	u := undelEnv(t)
-	prev := conf.MAX_UNPACK_BYTES
-	t.Cleanup(func() { conf.MAX_UNPACK_BYTES = prev })
 	id := uid("undel-fail")
 	n := &Node{Id: id, Indexes: Indexes{}, File: fileWith(map[string]string{}, "")}
-	u.undelArchive(t, id, n, map[string]string{"idx/record.idx": "more than eight bytes of index"})
-	conf.MAX_UNPACK_BYTES = 8
+	u.undelArchive(t, id, n, map[string]string{"idx/record.idx": "index"})
+	sidecar := filepath.Join(getPath(id), id+".bson")
+	t.Cleanup(func() { os.RemoveAll(getPath(id)) })
 
+	u.r.ds.failSave[id] = errors.New("write concern timeout")
 	_, err := Undelete(id, "s3")
-	assert.ErrorContains(t, err, "unpacking")
+	assert.ErrorContains(t, err, "storing the node")
 	assert.False(t, u.r.ds.has(id))
 	_, serr := os.Stat(getPath(id))
 	assert.True(t, os.IsNotExist(serr), "the node directory this call made is gone")
 
-	// a node directory that was there is kept, without a document
 	mustOK(t, os.MkdirAll(getPath(id), 0700))
-	t.Cleanup(func() { os.RemoveAll(getPath(id)) })
 	_, err = Undelete(id, "s3")
-	assert.Error(t, err)
+	assert.ErrorContains(t, err, "storing the node")
 	assert.DirExists(t, getPath(id))
-	_, serr = os.Stat(filepath.Join(getPath(id), id+".bson"))
-	assert.True(t, os.IsNotExist(serr))
+	_, serr = os.Stat(sidecar)
+	assert.True(t, os.IsNotExist(serr), "no document left")
+
+	// a document that is there is not touched, also when nothing fails
+	delete(u.r.ds.failSave, id)
+	mustOK(t, os.WriteFile(sidecar, []byte("local document"), 0600))
+	_, err = Undelete(id, "s3")
+	assert.ErrorIs(t, err, ErrUndeleteLocalDocument)
+	assert.False(t, u.r.ds.has(id))
+	got, rerr := os.ReadFile(sidecar)
+	mustOK(t, rerr)
+	assert.Equal(t, "local document", string(got))
+
+	mustOK(t, os.Remove(sidecar))
+	_, err = Undelete(id, "s3")
+	mustOK(t, err)
+	assert.True(t, u.r.ds.has(id))
+}
+
+// Only an id as this server writes it names a node.
+func TestUndeleteCanonicalID(t *testing.T) {
+	u := undelEnv(t)
+	id := uid("undel-canonical")
+	for _, spelled := range []string{"urn:uuid:" + id, strings.ToUpper(id), "{" + id + "}", id + "/", "../" + id} {
+		n := &Node{Id: spelled, Indexes: Indexes{}, File: fileWith(map[string]string{}, "")}
+		u.undelArchive(t, spelled, n, nil)
+		_, err := Undelete(spelled, "s3")
+		assert.ErrorIs(t, err, ErrUndeleteBadArchive, spelled)
+		assert.False(t, u.r.ds.has(spelled), spelled)
+	}
 }

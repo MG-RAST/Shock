@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
@@ -52,9 +54,15 @@ var (
 	// ErrUndeleteUntrusted: the archive cannot be checked and its node uses
 	// data that is not its own.
 	ErrUndeleteUntrusted = errors.New("no checksum of this node's archive is recorded (no pending delete with one), and its document uses the data of other nodes or a local path: not restored from the bucket alone")
+	// ErrUndeleteLocalDocument: the node directory has a document already.
+	ErrUndeleteLocalDocument = errors.New("the data directory holds a document of this node (left by a delete that did not finish, or by a restore); it is not replaced from the archive")
 	// ErrUndeleteBadArchive: the archive is not the archive of the node.
 	ErrUndeleteBadArchive = errors.New("the archive does not hold the document of this node")
 )
+
+// canonicalID is a node id as this server creates it. Other spellings of a
+// UUID would make a node (and a node directory) of that spelling.
+var canonicalID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // undeleteSource returns the S3 location to restore node id from, and the
 // pending delete of the node there if it lists the node's archive and the
@@ -170,31 +178,41 @@ func undeleteDataAt(n *Node) (string, error) {
 // may only be that of a node with a data file of its own or none: a
 // document from the bucket alone must not point this server at the data of
 // other nodes or at a local path.
-func undeleteDataCheck(n *Node, trusted bool) (dataAt string, err error) {
+//
+// For a node that uses the data file of another node, that node's lock is
+// taken and held until unlock is called (never nil): its Delete must see
+// the restored node as a user of the file, or wait.
+func undeleteDataCheck(n *Node, trusted bool) (dataAt string, unlock func(), err error) {
+	unlock = func() {}
 	if n.DataHolderSince != nil {
-		return "", fmt.Errorf("%w: it is the archive of a data holder, not of a node", ErrUndeleteBadArchive)
+		return "", unlock, fmt.Errorf("%w: it is the archive of a data holder, not of a node", ErrUndeleteBadArchive)
 	}
 	virtual := n.File.Virtual || len(n.File.VirtualParts) > 0
 	if n.OwnsDataFile() && !virtual {
 		if !n.HasFile() {
-			return "", nil
+			return "", unlock, nil
 		}
-		return undeleteDataAt(n)
+		dataAt, err = undeleteDataAt(n)
+		return dataAt, unlock, err
 	}
 	if !trusted {
-		return "", ErrUndeleteUntrusted
+		return "", unlock, ErrUndeleteUntrusted
 	}
 	for _, part := range n.File.VirtualParts {
 		if _, err = loadAny(part); err != nil {
-			return "", fmt.Errorf("%w: its virtual part %s: %s", ErrUndeleteNoData, part, err.Error())
+			return "", unlock, fmt.Errorf("%w: its virtual part %s: %s", ErrUndeleteNoData, part, err.Error())
 		}
 	}
 	if owner, external := dataOwner(n); !external && owner != n.Id {
+		if !tryLockUntil(owner, time.Now().Add(copySourceLockWait)) {
+			return "", unlock, fmt.Errorf("%w: node %s, whose data file it uses, is locked by another request; retry later", ErrUndeleteNoData, owner)
+		}
+		unlock = func() { locker.NodeLockMgr.UnlockNode(owner) }
 		if _, err = loadAny(owner); err != nil {
-			return "", fmt.Errorf("%w: it uses the data file of node %s: %s (undelete that node first)", ErrUndeleteNoData, owner, err.Error())
+			return "", unlock, fmt.Errorf("%w: it uses the data file of node %s: %s (undelete that node first)", ErrUndeleteNoData, owner, err.Error())
 		}
 	}
-	return "", nil
+	return "", unlock, nil
 }
 
 // Undelete puts the deleted node id back from its archive at an S3 location
@@ -202,10 +220,11 @@ func undeleteDataCheck(n *Node, trusted bool) (dataAt string, err error) {
 // pending deletes of its objects. Nothing is stored unless the archive is
 // the one recorded with the pending delete (if a checksum is recorded),
 // holds the node's document, and the node's data can be served
-// (undeleteDataCheck). A failed call leaves no node document in the node
-// directory.
+// (undeleteDataCheck). A node directory that holds a document already is
+// left alone. A failed call leaves no node document in the node directory;
+// index files it unpacked into a directory that existed stay.
 func Undelete(id string, location string) (n *Node, err error) {
-	if !util.IsUUID(id) {
+	if !canonicalID.MatchString(id) {
 		return nil, fmt.Errorf("%w: %q is not a node id", ErrUndeleteBadArchive, id)
 	}
 	if err = locker.NodeLockMgr.LockNode(id); err != nil {
@@ -257,7 +276,8 @@ func Undelete(id string, location string) (n *Node, err error) {
 	if n.Id != id {
 		return nil, fmt.Errorf("%w: it holds the document of node %q", ErrUndeleteBadArchive, n.Id)
 	}
-	dataAt, err := undeleteDataCheck(n, trusted)
+	dataAt, unlockOwner, err := undeleteDataCheck(n, trusted)
+	defer unlockOwner()
 	if err != nil {
 		return nil, err
 	}
@@ -268,11 +288,19 @@ func Undelete(id string, location string) (n *Node, err error) {
 	_, statErr := os.Lstat(dir)
 	created := errors.Is(statErr, fs.ErrNotExist)
 	sidecar := filepath.Join(dir, id+".bson")
+	if _, serr := os.Lstat(sidecar); serr == nil {
+		return nil, ErrUndeleteLocalDocument
+	} else if !errors.Is(serr, fs.ErrNotExist) {
+		return nil, serr
+	}
+	wrote := false
 	defer func() {
 		if err == nil {
 			return
 		}
-		os.Remove(sidecar)
+		if wrote {
+			os.Remove(sidecar)
+		}
 		if created {
 			os.RemoveAll(dir)
 		}
@@ -298,6 +326,7 @@ func Undelete(id string, location string) (n *Node, err error) {
 		os.Remove(tmp.Name())
 		return nil, err
 	}
+	wrote = true
 	// the record, from the document (legacy documents are upgraded); this
 	// also marks the node for an archive upload
 	if _, err = ReloadNode(dir); err != nil {
@@ -351,7 +380,7 @@ func UndeleteRequest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status := http.StatusInternalServerError
 		switch {
-		case errors.Is(err, ErrUndeleteExists), errors.Is(err, ErrUndeleteNoData), errors.Is(err, ErrUndeleteUntrusted):
+		case errors.Is(err, ErrUndeleteExists), errors.Is(err, ErrUndeleteNoData), errors.Is(err, ErrUndeleteUntrusted), errors.Is(err, ErrUndeleteLocalDocument):
 			status = http.StatusConflict
 		case errors.Is(err, ErrUndeleteNoSource), errors.Is(err, ErrUndeleteNoArchive):
 			status = http.StatusNotFound
