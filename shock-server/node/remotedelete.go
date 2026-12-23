@@ -38,10 +38,9 @@ import (
 //
 // With [Cache] delete_remote_delay a record is due that long after it was
 // written (remoteDeleteDue), so the objects of a deleted node stay at the
-// location meanwhile: a node deleted by mistake can be brought back from
-// them (scripts/restore-node-archives.py), and the worker then finds the
-// node and keeps the objects. The delay is the one configured when the
-// record was written.
+// location meanwhile. If a node record with that id exists when the record
+// is due, the worker keeps the objects. The delay is the one configured
+// when the record was written; add starts it again.
 
 // remoteDelete is a record of the collection RemoteDeletes. Bucket and URL
 // are the location's bucket and endpoint when the record was written (see

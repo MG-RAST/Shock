@@ -36,6 +36,7 @@ func TestRdelDelayKeepsObjectsUntilDue(t *testing.T) {
 	}
 	assert.WithinDuration(t, start, r.Queued, time.Minute, "queued when the node was deleted")
 	assert.Equal(t, r.Queued.Add(delay), r.NextTry, "due after the delay")
+	assert.ElementsMatch(t, []string{dataObject(id)}, r.objectNames())
 
 	for _, at := range []time.Time{start, start.Add(delay - time.Hour)} {
 		done, err := RunRemoteDeletes(at)
@@ -54,8 +55,7 @@ func TestRdelDelayKeepsObjectsUntilDue(t *testing.T) {
 	assert.Equal(t, []string{id + "@s3"}, e.deleted())
 }
 
-// A node that is back when its record is due keeps its objects: the delay
-// is the time to bring a deleted node back.
+// A node record that exists again when the record is due keeps its objects.
 func TestRdelDelayNodeBroughtBack(t *testing.T) {
 	e := rdelEnv(t)
 	rdelDelay(t, 24*time.Hour)
@@ -71,7 +71,7 @@ func TestRdelDelayNodeBroughtBack(t *testing.T) {
 		t.FailNow()
 	}
 
-	// the node record is restored (as restore-node-archives.py does)
+	// the node record is stored again
 	mustOK(t, e.gs.memStore.Upsert(n))
 
 	done, err := RunRemoteDeletes(r.NextTry.Add(time.Minute))
@@ -98,4 +98,37 @@ func TestRdelAddUpdateDueTime(t *testing.T) {
 	assert.Equal(t, now.Add(3*time.Hour), u["$set"].(db.M)["next_try"])
 	assert.Equal(t, now, u["$setOnInsert"].(db.M)["queued"])
 	assert.Equal(t, ", not before 2027-01-05T15:00:00Z", notBefore(now))
+}
+
+// A delete queued again for the same node starts the delay again, and a
+// failed try after the delay is tried again after the backoff, not after
+// the delay.
+func TestRdelDelayQueuedAgainAndFailed(t *testing.T) {
+	e := rdelEnv(t)
+	const delay = 48 * time.Hour
+	rdelDelay(t, delay)
+	id := uid("rdel-again")
+	e.rdelStored(t, id)
+	_, err := deleteNode(t, id)
+	assert.NoError(t, err)
+	first, _ := e.m.get(id, "s3")
+
+	later := first.Queued.Add(24 * time.Hour)
+	mustOK(t, e.m.add(id, remoteDeleteTarget{Location: "s3", Bucket: *first.Bucket, URL: *first.URL, Object: archiveObjectName(id)}, later))
+	r, _ := e.m.get(id, "s3")
+	assert.Equal(t, first.Queued, r.Queued, "queued time kept")
+	assert.Equal(t, later.Add(delay), r.NextTry, "the delay starts again")
+	assert.ElementsMatch(t, []string{dataObject(id), archiveObjectName(id)}, r.objectNames())
+
+	e.mu.Lock()
+	e.delErr = assert.AnError
+	e.mu.Unlock()
+	due := r.NextTry.Add(time.Minute)
+	done, err := RunRemoteDeletes(due)
+	assert.Error(t, err)
+	assert.Zero(t, done)
+	r, _ = e.m.get(id, "s3")
+	assert.Equal(t, 1, r.Tries)
+	assert.Equal(t, due.Add(remoteDeleteBackoff), r.NextTry, "next try after the backoff")
+	assert.True(t, e.hasObject(id))
 }
