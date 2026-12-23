@@ -96,19 +96,18 @@ func TestLoadRejects(t *testing.T) {
 // A name with several lines has several secrets; each logs in as that
 // account, and a secret that is not in the file does not.
 func TestSeveralSecretsForOneName(t *testing.T) {
+	mockUsers(t)
 	a, b := SecretPrefix+"first", SecretPrefix+"second"
 	if err := Load(writeTokens(t, "ragstack "+hashOf(a)+"\ngowe "+hashOf(SecretPrefix+"g")+"\nragstack "+hashOf(b)+"\n", 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{a, b} {
-		if got := names[hashOf(secret)]; got != "ragstack" {
-			t.Errorf("secret %q names %q, want ragstack", secret, got)
+	for _, tc := range []struct{ secret, want string }{{a, "ragstack"}, {b, "ragstack"}, {SecretPrefix + "g", "gowe"}} {
+		u, _, err := Auth("Bearer " + tc.secret)
+		if err != nil || u == nil || u.Username != tc.want || u.Uuid != "uuid-"+tc.want {
+			t.Errorf("Auth with %q = %+v, %v; want %s", tc.secret, u, err, tc.want)
 		}
 	}
-	if got := names[hashOf(SecretPrefix+"g")]; got != "gowe" {
-		t.Errorf("gowe's secret names %q", got)
-	}
-	if _, ok := names[hashOf(SecretPrefix+"third")]; ok {
-		t.Error("a secret that is not in the file is known")
+	if _, _, err := Auth("Bearer " + SecretPrefix + "third"); err == nil {
+		t.Error("a secret that is not in the file logs in")
 	}
 }
