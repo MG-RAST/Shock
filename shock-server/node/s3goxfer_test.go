@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/s3store"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -203,6 +204,9 @@ func TestS3GoUploadFails(t *testing.T) {
 	assert.Empty(t, b.parts, "the multipart upload was aborted")
 
 	// the store keeps another size than it was sent
+	prevWait := s3store.StaleHeadWait
+	s3store.StaleHeadWait = time.Millisecond
+	t.Cleanup(func() { s3store.StaleHeadWait = prevWait })
 	b.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Length", "5")
@@ -405,6 +409,9 @@ func TestS3GoUploadGuards(t *testing.T) {
 	assert.Equal(t, "0 "+md5Of(""), strings.TrimSpace(string(out)))
 
 	// a store without ETags: only the size
+	prevWait := s3store.StaleHeadWait
+	s3store.StaleHeadWait = time.Millisecond
+	t.Cleanup(func() { s3store.StaleHeadWait = prevWait })
 	b.setHook(func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Length", "0")
