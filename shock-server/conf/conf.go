@@ -245,6 +245,10 @@ var (
 	// delete the object of a deleted or expired node at its S3 locations
 	// (node.Delete, node.InitRemoteDeletes)
 	DELETE_REMOTE bool
+	// DELETE_REMOTE_DELAY is how long after the delete of a node its
+	// objects are kept at the S3 locations (a duration like cache_ttl;
+	// "" or 0: not kept). See DeleteRemoteDelay.
+	DELETE_REMOTE_DELAY string
 	// S3_GO_CLIENT makes the server talk to S3 locations itself (package
 	// s3store) and not with the boto3 scripts
 	S3_GO_CLIENT bool
@@ -437,7 +441,7 @@ func Print() {
 		fmt.Printf("##### Auto Upload #####\nauto_upload:\t%t\nauto_upload_release:\t%t\nauto_upload_node_dir:\t%t\ndefault_location:\t%s\nupload_workers:\t%d\n\n", AUTO_UPLOAD, AUTO_UPLOAD_RELEASE, AUTO_UPLOAD_NODE_DIR, DEFAULT_LOCATION, UPLOAD_WORKERS)
 	}
 	if DELETE_REMOTE {
-		fmt.Printf("##### Remote delete #####\ndelete_remote:\t%t\n\n", DELETE_REMOTE)
+		fmt.Printf("##### Remote delete #####\ndelete_remote:\t%t\ndelete_remote_delay:\t%s\n\n", DELETE_REMOTE, DELETE_REMOTE_DELAY)
 	}
 	if S3_GO_CLIENT {
 		fmt.Printf("##### S3 client #####\ns3_go_client:\t%t\n\n", S3_GO_CLIENT)
@@ -555,6 +559,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddBool(&AUTO_UPLOAD_NODE_DIR, true, "Cache", "auto_upload_node_dir", "", "with auto_upload to an S3 default_location, also upload <id>.node.zip (idx/, <id>.subset.idx, <id>.bson) of every node and upload it again when it changes")
 	c_store.AddString(&DEFAULT_LOCATION, "", "Cache", "default_location", "", "location ID for auto-upload target")
 	c_store.AddBool(&DELETE_REMOTE, false, "Cache", "delete_remote", "", "when a node is deleted or expires, delete its object <id>.data at the S3 locations where it is stored, in the background (not for copy/subset/virtual nodes, nodes whose data file other nodes use, or locations with KeepOnNodeDelete: true)")
+	c_store.AddString(&DELETE_REMOTE_DELAY, "", "Cache", "delete_remote_delay", "", "with delete_remote: keep the objects of a deleted or expired node at the S3 locations for this long before they are deleted, e.g. 14D, 24H, 30M or a number of hours (default: not kept)")
 	c_store.AddBool(&S3_GO_CLIENT, false, "Cache", "s3_go_client", "", "talk to S3 locations from the server itself (HEAD, delete, upload, download), not with the boto3 scripts; needs AuthKey and SecretKey in Locations.yaml")
 	c_store.AddInt(&UPLOAD_WORKERS, 4, "Cache", "upload_workers", "", "number of concurrent upload workers")
 
@@ -649,6 +654,9 @@ func ParseConfiguration() (err error) {
 		}
 	}
 
+	if err = CheckDeleteRemoteDelay(); err != nil {
+		return err
+	}
 	if err = checkHostMode(); err != nil {
 		return
 	}
@@ -785,6 +793,24 @@ func CheckAutoUploadRelease() error {
 	}
 	if PATH_CACHE == "" {
 		return errors.New("invalid [Cache] auto_upload_release=true: needs [Cache] cache_path (released data files are kept there as cached copies)")
+	}
+	return nil
+}
+
+// DeleteRemoteDelay is [Cache] delete_remote_delay as a duration, 0 if it is
+// not set.
+func DeleteRemoteDelay() time.Duration {
+	return ParseTTL(DELETE_REMOTE_DELAY)
+}
+
+// CheckDeleteRemoteDelay validates [Cache] delete_remote_delay: empty, or a
+// duration in the format of cache_ttl (0 is allowed and means no delay).
+func CheckDeleteRemoteDelay() error {
+	if DELETE_REMOTE_DELAY == "" {
+		return nil
+	}
+	if m := TTLRegex.FindStringSubmatch(DELETE_REMOTE_DELAY); m == nil || (ParseTTL(DELETE_REMOTE_DELAY) == 0 && strings.Trim(m[1], "0") != "") {
+		return fmt.Errorf("invalid [Cache] delete_remote_delay %q: expected a duration such as 14D, 24H, 30M or a number of hours", DELETE_REMOTE_DELAY)
 	}
 	return nil
 }

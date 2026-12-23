@@ -660,3 +660,25 @@ func TestParseTTL(t *testing.T) {
 		assert.Equal(t, want, conf.ParseTTL(in), in)
 	}
 }
+
+func TestDeleteRemoteDelay(t *testing.T) {
+	prev := conf.DELETE_REMOTE_DELAY
+	t.Cleanup(func() { conf.DELETE_REMOTE_DELAY = prev })
+	for value, want := range map[string]time.Duration{
+		"": 0, "0": 0, "0D": 0, "00H": 0, "14D": 14 * 24 * time.Hour, "36": 36 * time.Hour, "30M": 30 * time.Minute,
+	} {
+		conf.DELETE_REMOTE_DELAY = value
+		if err := conf.CheckDeleteRemoteDelay(); err != nil {
+			t.Errorf("%q: %v", value, err)
+		}
+		if got := conf.DeleteRemoteDelay(); got != want {
+			t.Errorf("%q: %s, want %s", value, got, want)
+		}
+	}
+	for _, value := range []string{"14 days", "2W", "-1D", "1.5H", "d", "99999999999999999999D", "9999999999999D"} {
+		conf.DELETE_REMOTE_DELAY = value
+		if err := conf.CheckDeleteRemoteDelay(); err == nil {
+			t.Errorf("%q is accepted (as %s)", value, conf.DeleteRemoteDelay())
+		}
+	}
+}
