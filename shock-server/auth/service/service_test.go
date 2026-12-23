@@ -70,13 +70,13 @@ func TestLoadRejects(t *testing.T) {
 		mode    os.FileMode
 		want    string
 	}{
-		"group readable": {"gowe " + h + "\n", 0o640, "must not be accessible"},
-		"bad name @":     {"a@bvbrc " + h + "\n", 0o600, "invalid service name"},
-		"bad name upper": {"Gowe " + h + "\n", 0o600, "invalid service name"},
-		"short hash":     {"gowe abc\n", 0o600, "64 hex digits"},
-		"three fields":   {"gowe " + h + " extra\n", 0o600, "want"},
-		"duplicate name": {"gowe " + h + "\ngowe " + hashOf("y") + "\n", 0o600, "duplicate service name"},
-		"shared secret":  {"gowe " + h + "\nragstack " + h + "\n", 0o600, "already used"},
+		"group readable":  {"gowe " + h + "\n", 0o640, "must not be accessible"},
+		"bad name @":      {"a@bvbrc " + h + "\n", 0o600, "invalid service name"},
+		"bad name upper":  {"Gowe " + h + "\n", 0o600, "invalid service name"},
+		"short hash":      {"gowe abc\n", 0o600, "64 hex digits"},
+		"three fields":    {"gowe " + h + " extra\n", 0o600, "want"},
+		"same line twice": {"gowe " + h + "\ngowe " + h + "\n", 0o600, "already used"},
+		"shared secret":   {"gowe " + h + "\nragstack " + h + "\n", 0o600, "already used"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := Load(writeTokens(t, tc.content, tc.mode))
@@ -90,5 +90,24 @@ func TestLoadRejects(t *testing.T) {
 	}
 	if err := Load("/nonexistent/service-tokens"); err == nil {
 		t.Error("missing file: want error")
+	}
+}
+
+// A name with several lines has several secrets; each logs in as that
+// account, and a secret that is not in the file does not.
+func TestSeveralSecretsForOneName(t *testing.T) {
+	mockUsers(t)
+	a, b := SecretPrefix+"first", SecretPrefix+"second"
+	if err := Load(writeTokens(t, "ragstack "+hashOf(a)+"\ngowe "+hashOf(SecretPrefix+"g")+"\nragstack "+hashOf(b)+"\n", 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ secret, want string }{{a, "ragstack"}, {b, "ragstack"}, {SecretPrefix + "g", "gowe"}} {
+		u, _, err := Auth("Bearer " + tc.secret)
+		if err != nil || u == nil || u.Username != tc.want || u.Uuid != "uuid-"+tc.want {
+			t.Errorf("Auth with %q = %+v, %v; want %s", tc.secret, u, err, tc.want)
+		}
+	}
+	if _, _, err := Auth("Bearer " + SecretPrefix + "third"); err == nil {
+		t.Error("a secret that is not in the file logs in")
 	}
 }
