@@ -1003,7 +1003,11 @@ func queueArchiveDelete(id string, r *nodeArchive) {
 		return
 	}
 	now := time.Now()
-	if err := rdStore.add(id, remoteDeleteTarget{Location: r.Location, Bucket: bucket, URL: url, Object: obj}, now); err != nil {
+	target := remoteDeleteTarget{Location: r.Location, Bucket: bucket, URL: url, Object: obj}
+	if r.UploadedAt != nil {
+		target.ArchiveSha256, target.ArchiveSize = r.Sha256, r.Size
+	}
+	if err := rdStore.add(id, target, now); err != nil {
 		rdErrorf("(Node->Delete) cannot queue the delete of the object %s at %s, it is left behind: %s", obj, r.Location, err.Error())
 		return
 	}

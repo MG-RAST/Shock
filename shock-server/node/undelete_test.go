@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/md5"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -61,6 +62,40 @@ func (u *undelT) undelDeleted(t *testing.T, id string) {
 	}
 }
 
+// undelNoChecksum removes the archive checksum from the pending delete of
+// id (a record written before checksums were recorded).
+func (u *undelT) undelNoChecksum(id string) {
+	u.r.m.mu.Lock()
+	defer u.r.m.mu.Unlock()
+	r := u.r.m.recs[rdelKey(id, "s3")]
+	r.ArchiveSha256, r.ArchiveSize = "", 0
+}
+
+// undelArchive puts an archive with the document of n (and the entries
+// extra) under the archive name of id into the bucket and returns it.
+func (u *undelT) undelArchive(t *testing.T, id string, n *Node, extra map[string]string) []byte {
+	t.Helper()
+	doc, err := encodeSidecar(n)
+	mustOK(t, err)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create(n.Id + ".bson")
+	mustOK(t, err)
+	_, err = w.Write(doc)
+	mustOK(t, err)
+	for name, body := range extra {
+		w, err = zw.Create(name)
+		mustOK(t, err)
+		_, err = w.Write([]byte(body))
+		mustOK(t, err)
+	}
+	mustOK(t, zw.Close())
+	u.e.b.mu.Lock()
+	u.e.b.objects[archiveObjectName(id)] = buf.Bytes()
+	u.e.b.mu.Unlock()
+	return buf.Bytes()
+}
+
 // A node deleted with a delay comes back from its archive with its
 // attributes and its location; the pending delete is dropped and its
 // objects stay when the delay is over.
@@ -73,6 +108,9 @@ func TestUndeleteDuringDelay(t *testing.T) {
 	if !assert.True(t, ok, "delete queued") {
 		t.FailNow()
 	}
+	body, _ := u.e.b.object(archiveObjectName(id))
+	assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256(body)), rec.ArchiveSha256, "the delete records the archive")
+	assert.Equal(t, int64(len(body)), rec.ArchiveSize)
 	_, err := os.Stat(filepath.Join(getPath(id), id+".bson"))
 	assert.True(t, os.IsNotExist(err), "local node document gone")
 
@@ -169,6 +207,17 @@ func TestUndeleteRefusals(t *testing.T) {
 	assert.ErrorContains(t, err, "bytes")
 	assert.False(t, u.r.ds.has(otherSize))
 
+	// the data file object is not the one the node had (ETag)
+	otherTag := uid("undel-etag")
+	u.undelDeleted(t, otherTag)
+	u.r.b.mu.Lock()
+	u.r.b.etags[otherTag] = "0123456789abcdef0123456789abcdef"
+	u.r.b.mu.Unlock()
+	_, err = Undelete(otherTag, "")
+	assert.ErrorIs(t, err, ErrUndeleteNoData)
+	assert.ErrorContains(t, err, "ETag")
+	assert.False(t, u.r.ds.has(otherTag))
+
 	// the archive of another node under this node's name
 	wrong, other := uid("undel-wrong"), uid("undel-other")
 	u.undelDeleted(t, wrong)
@@ -179,6 +228,13 @@ func TestUndeleteRefusals(t *testing.T) {
 	u.e.b.mu.Unlock()
 	_, err = Undelete(wrong, "")
 	assert.ErrorIs(t, err, ErrUndeleteBadArchive)
+	assert.ErrorContains(t, err, "not the one recorded", "refused by the checksum of the pending delete")
+	assert.False(t, u.r.ds.has(wrong))
+	// the same without a recorded checksum: refused by its content
+	u.undelNoChecksum(wrong)
+	_, err = Undelete(wrong, "")
+	assert.ErrorIs(t, err, ErrUndeleteBadArchive)
+	assert.ErrorContains(t, err, "no entry")
 	assert.False(t, u.r.ds.has(wrong))
 
 	// a document of another node inside the archive
@@ -248,4 +304,116 @@ func TestUndeleteRequest(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), id)
 	assert.True(t, u.r.ds.has(id))
 	assert.Equal(t, http.StatusConflict, serve("POST", "/node/"+id+"/undelete").Code)
+}
+
+// An archive from the bucket alone (no checksum recorded) must not make a
+// node that uses the data of another node, a local path or virtual parts;
+// the archive of a data holder is never a node.
+func TestUndeleteUntrustedArchive(t *testing.T) {
+	u := undelEnv(t)
+	victim := uid("undel-victim")
+	u.r.rdelStored(t, victim)
+
+	for name, doc := range map[string]func(n *Node){
+		"data file of another node": func(n *Node) { n.File.Path = dataPath(victim); n.File.Size = 3 },
+		"virtual parts":             func(n *Node) { n.File.Virtual = true; n.File.VirtualParts = []string{victim}; n.File.Size = 3 },
+		"local path":                func(n *Node) { n.File.Path = "/etc/hostname"; n.File.Size = 3 },
+	} {
+		id := uid("undel-untrusted-" + name)
+		n := &Node{Id: id, Indexes: Indexes{}, File: fileWith(map[string]string{"md5": md5Of("abc")}, "")}
+		n.Acl.Read = []string{"public"}
+		doc(n)
+		u.undelArchive(t, id, n, nil)
+		_, err := Undelete(id, "s3")
+		assert.ErrorIs(t, err, ErrUndeleteUntrusted, name)
+		assert.False(t, u.r.ds.has(id), name)
+		_, serr := os.Stat(getPath(id))
+		assert.True(t, os.IsNotExist(serr), name+": nothing left in the data directory")
+	}
+
+	holder := uid("undel-holder")
+	since := time.Now()
+	u.undelArchive(t, holder, &Node{Id: holder, Indexes: Indexes{}, DataHolderSince: &since}, nil)
+	_, err := Undelete(holder, "s3")
+	assert.ErrorIs(t, err, ErrUndeleteBadArchive)
+	assert.False(t, u.r.ds.has(holder))
+
+	// a node without a file comes back from the bucket alone
+	plain := uid("undel-plain")
+	p := &Node{Id: plain, Indexes: Indexes{}, File: fileWith(map[string]string{}, "")}
+	p.Attributes = map[string]interface{}{"k": "v"}
+	u.undelArchive(t, plain, p, nil)
+	t.Cleanup(func() { os.RemoveAll(getPath(plain)) })
+	n, err := Undelete(plain, "s3")
+	mustOK(t, err)
+	assert.Equal(t, map[string]interface{}{"k": "v"}, n.Attributes)
+}
+
+// A copy node comes back with a recorded checksum if the node whose data
+// file it uses exists, and not if that node is gone.
+func TestUndeleteCopyNode(t *testing.T) {
+	u := undelEnv(t)
+	rdelDelay(t, 24*time.Hour)
+	src, cp := uid("undel-src"), uid("undel-copy")
+	u.r.rdelStored(t, src)
+	c := &Node{Id: cp, Indexes: Indexes{}, File: fileWith(map[string]string{"md5": md5Of(s3pContent)}, dataPath(src))}
+	c.File.Size = int64(len(s3pContent))
+	mustOK(t, c.Mkdir())
+	t.Cleanup(func() { os.RemoveAll(getPath(cp)) })
+	mustOK(t, c.Save())
+	_, err := RunNodeArchives(time.Now().Add(2 * time.Minute))
+	mustOK(t, err)
+	deleted, err := deleteNode(t, cp)
+	mustOK(t, err)
+	assert.True(t, deleted)
+	rec, ok := u.r.m.get(cp, "s3")
+	if !assert.True(t, ok) || !assert.NotEmpty(t, rec.ArchiveSha256) {
+		t.FailNow()
+	}
+
+	// the source is gone
+	srcNode := s3pLoad(t, u.r.gs, src)
+	u.r.gs.mu.Lock()
+	delete(u.r.gs.nodes, src)
+	u.r.gs.mu.Unlock()
+	_, err = Undelete(cp, "")
+	assert.ErrorIs(t, err, ErrUndeleteNoData)
+	assert.ErrorContains(t, err, src)
+	assert.False(t, u.r.ds.has(cp))
+	_, serr := os.Stat(filepath.Join(getPath(cp), cp+".bson"))
+	assert.True(t, os.IsNotExist(serr))
+
+	// the source exists
+	mustOK(t, u.r.gs.memStore.Upsert(srcNode))
+	n, err := Undelete(cp, "")
+	mustOK(t, err)
+	assert.Equal(t, dataPath(src), n.File.Path)
+	assert.True(t, u.r.ds.has(cp))
+}
+
+// A call that fails after it began to write leaves no node document (a
+// later reload of the data directory would store the node).
+func TestUndeleteFailureLeavesNoDocument(t *testing.T) {
+	u := undelEnv(t)
+	prev := conf.MAX_UNPACK_BYTES
+	t.Cleanup(func() { conf.MAX_UNPACK_BYTES = prev })
+	id := uid("undel-fail")
+	n := &Node{Id: id, Indexes: Indexes{}, File: fileWith(map[string]string{}, "")}
+	u.undelArchive(t, id, n, map[string]string{"idx/record.idx": "more than eight bytes of index"})
+	conf.MAX_UNPACK_BYTES = 8
+
+	_, err := Undelete(id, "s3")
+	assert.ErrorContains(t, err, "unpacking")
+	assert.False(t, u.r.ds.has(id))
+	_, serr := os.Stat(getPath(id))
+	assert.True(t, os.IsNotExist(serr), "the node directory this call made is gone")
+
+	// a node directory that was there is kept, without a document
+	mustOK(t, os.MkdirAll(getPath(id), 0700))
+	t.Cleanup(func() { os.RemoveAll(getPath(id)) })
+	_, err = Undelete(id, "s3")
+	assert.Error(t, err)
+	assert.DirExists(t, getPath(id))
+	_, serr = os.Stat(filepath.Join(getPath(id), id+".bson"))
+	assert.True(t, os.IsNotExist(serr))
 }

@@ -48,15 +48,20 @@ import (
 // the objects to delete; a record without them (written before they were
 // recorded) stands for <node id>.data.
 type remoteDelete struct {
-	NodeId    string    `bson:"node_id"`
-	Location  string    `bson:"location"`
-	Bucket    *string   `bson:"bucket"`
-	URL       *string   `bson:"url"`
-	Objects   []string  `bson:"objects,omitempty"`
-	Queued    time.Time `bson:"queued"`
-	Tries     int       `bson:"tries"`
-	LastError string    `bson:"last_error,omitempty"`
-	NextTry   time.Time `bson:"next_try"`
+	NodeId   string   `bson:"node_id"`
+	Location string   `bson:"location"`
+	Bucket   *string  `bson:"bucket"`
+	URL      *string  `bson:"url"`
+	Objects  []string `bson:"objects,omitempty"`
+	// ArchiveSha256 and ArchiveSize describe the node archive among Objects
+	// as it was last uploaded before the node was deleted ("" and 0 if that
+	// is not known): Undelete takes the archive only if it is that one.
+	ArchiveSha256 string    `bson:"archive_sha256,omitempty"`
+	ArchiveSize   int64     `bson:"archive_size,omitempty"`
+	Queued        time.Time `bson:"queued"`
+	Tries         int       `bson:"tries"`
+	LastError     string    `bson:"last_error,omitempty"`
+	NextTry       time.Time `bson:"next_try"`
 }
 
 // remoteDeleteTarget is an object to delete: at location, addressed by
@@ -67,6 +72,10 @@ type remoteDeleteTarget struct {
 	Bucket   string
 	URL      string
 	Object   string
+	// ArchiveSha256 and ArchiveSize of a node archive object, see
+	// remoteDelete ("" if not known).
+	ArchiveSha256 string
+	ArchiveSize   int64
 }
 
 // dataObject is the name of the data file object of node id.
@@ -189,8 +198,12 @@ func (mongoRemoteDeletes) add(nodeId string, target remoteDeleteTarget, now time
 // rdAddUpdate is the update of add: the record is queued at now (kept if it
 // exists) and due at remoteDeleteDue(now).
 func rdAddUpdate(nodeId string, target remoteDeleteTarget, now time.Time) db.M {
+	set := db.M{"next_try": remoteDeleteDue(now), "bucket": target.Bucket, "url": target.URL}
+	if target.ArchiveSha256 != "" {
+		set["archive_sha256"], set["archive_size"] = target.ArchiveSha256, target.ArchiveSize
+	}
 	return db.M{
-		"$set":         db.M{"next_try": remoteDeleteDue(now), "bucket": target.Bucket, "url": target.URL},
+		"$set":         set,
 		"$setOnInsert": db.M{"queued": now, "tries": 0},
 		"$addToSet":    db.M{"objects": target.objectName(nodeId)},
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,6 +33,12 @@ import (
 // What comes back is the node as of its last archive upload. A node that
 // never had an archive cannot be undeleted. A node deleted while other
 // nodes used its data file was kept as a data holder and still exists.
+//
+// The archive decides what the node is (ACLs, where its data is), so it is
+// taken only if it is the one last uploaded before the delete: its size and
+// sha256 are in the pending delete (remoteDelete.ArchiveSha256). Without a
+// pending delete with a checksum the bucket alone is trusted, and only for a
+// node that has a data file of its own or none (ErrUndeleteUntrusted).
 
 var (
 	// ErrUndeleteExists: a node with the id exists.
@@ -42,37 +49,51 @@ var (
 	ErrUndeleteNoArchive = errors.New("the location has no archive of this node")
 	// ErrUndeleteNoData: the data file of the node is not at a location.
 	ErrUndeleteNoData = errors.New("the data file of this node is at no S3 location of this server")
+	// ErrUndeleteUntrusted: the archive cannot be checked and its node uses
+	// data that is not its own.
+	ErrUndeleteUntrusted = errors.New("no checksum of this node's archive is recorded (no pending delete with one), and its document uses the data of other nodes or a local path: not restored from the bucket alone")
 	// ErrUndeleteBadArchive: the archive is not the archive of the node.
 	ErrUndeleteBadArchive = errors.New("the archive does not hold the document of this node")
 )
 
-// undeleteSource returns the S3 location to restore node id from: location
-// if it is named (it must be configured with type S3), otherwise the
-// location of a pending delete of the node that lists its archive and still
-// has the bucket and URL of the record.
-func undeleteSource(id string, location string) (*conf.LocationConfig, error) {
+// undeleteSource returns the S3 location to restore node id from, and the
+// pending delete of the node there if it lists the node's archive and the
+// location still has the bucket and URL of the record (nil if there is no
+// such record). With location named it is that location, which must be
+// configured with type S3; otherwise it is the location of such a record.
+func undeleteSource(id string, location string) (*conf.LocationConfig, *remoteDelete, error) {
+	recs, err := rdStore.forNode(id)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot read the pending deletes: %w", err)
+	}
+	usable := func(r remoteDelete) *conf.LocationConfig {
+		lc, ok := conf.LocationsMap[r.Location]
+		if !ok || lc == nil || lc.Type != "S3" || !contains(r.objectNames(), archiveObjectName(id)) {
+			return nil
+		}
+		if bucket, url := s3Address(lc); r.Bucket == nil || r.URL == nil || bucket != *r.Bucket || url != *r.URL {
+			return nil
+		}
+		return lc
+	}
 	if location != "" {
 		lc, ok := conf.LocationsMap[location]
 		if !ok || lc == nil || lc.Type != "S3" {
-			return nil, fmt.Errorf("%w: %q is not a configured S3 location", ErrUndeleteNoSource, location)
+			return nil, nil, fmt.Errorf("%w: %q is not a configured S3 location", ErrUndeleteNoSource, location)
 		}
-		return lc, nil
-	}
-	recs, err := rdStore.forNode(id)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read the pending deletes: %w", err)
-	}
-	for _, r := range recs {
-		lc, ok := conf.LocationsMap[r.Location]
-		if !ok || lc == nil || lc.Type != "S3" || !contains(r.objectNames(), archiveObjectName(id)) {
-			continue
+		for i := range recs {
+			if recs[i].Location == location && usable(recs[i]) != nil {
+				return lc, &recs[i], nil
+			}
 		}
-		if bucket, url := s3Address(lc); r.Bucket == nil || r.URL == nil || bucket != *r.Bucket || url != *r.URL {
-			continue
-		}
-		return lc, nil
+		return lc, nil, nil
 	}
-	return nil, ErrUndeleteNoSource
+	for i := range recs {
+		if lc := usable(recs[i]); lc != nil {
+			return lc, &recs[i], nil
+		}
+	}
+	return nil, nil, ErrUndeleteNoSource
 }
 
 // archiveDocument returns the entry <id>.bson of the node archive at path.
@@ -106,15 +127,10 @@ func archiveDocument(id string, path string) ([]byte, error) {
 	return nil, fmt.Errorf("%w: no entry %s.bson", ErrUndeleteBadArchive, id)
 }
 
-// ownsDataFile reports whether n has a data file of its own (not a copy or
-// subset of another node's, not virtual, not empty).
-func ownsDataFile(n *Node) bool {
-	return n.File.Size > 0 && n.File.Path == "" && !n.File.Virtual && n.Type != "subset"
-}
-
 // undeleteDataAt returns the S3 location where the data file of n was
 // found: one the node document names as stored, configured with type S3,
-// that has an object <id>.data of the size of the file.
+// that has an object <id>.data of the size of the file and, if the document
+// has the ETag of the object, with that ETag.
 func undeleteDataAt(n *Node) (string, error) {
 	var last error
 	for _, l := range n.Locations {
@@ -130,8 +146,13 @@ func undeleteDataAt(n *Node) (string, error) {
 		if !found {
 			continue
 		}
-		if size, _, perr := s3ParseHead(out); perr != nil || size != n.File.Size {
-			last = fmt.Errorf("location %s: the object %s has %d bytes, the node's file %d", l.ID, dataObject(n.Id), size, n.File.Size)
+		size, etag, perr := s3ParseHead(out)
+		if perr != nil || size != n.File.Size {
+			last = fmt.Errorf("%w: at %s the object %s has %d bytes, the node's file %d", ErrUndeleteNoData, l.ID, dataObject(n.Id), size, n.File.Size)
+			continue
+		}
+		if l.ETag != "" && etag != "" && etag != l.ETag {
+			last = fmt.Errorf("%w: at %s the object %s has the ETag %s, the node's file had %s", ErrUndeleteNoData, l.ID, dataObject(n.Id), etag, l.ETag)
 			continue
 		}
 		return l.ID, nil
@@ -142,11 +163,47 @@ func undeleteDataAt(n *Node) (string, error) {
 	return "", ErrUndeleteNoData
 }
 
+// undeleteDataCheck checks that the data of the node n read from an archive
+// can be served: its own data file is at an S3 location (the result), or
+// the node whose data file it uses exists, or its virtual parts exist. An
+// archive that was not checked against a recorded checksum (trusted false)
+// may only be that of a node with a data file of its own or none: a
+// document from the bucket alone must not point this server at the data of
+// other nodes or at a local path.
+func undeleteDataCheck(n *Node, trusted bool) (dataAt string, err error) {
+	if n.DataHolderSince != nil {
+		return "", fmt.Errorf("%w: it is the archive of a data holder, not of a node", ErrUndeleteBadArchive)
+	}
+	virtual := n.File.Virtual || len(n.File.VirtualParts) > 0
+	if n.OwnsDataFile() && !virtual {
+		if !n.HasFile() {
+			return "", nil
+		}
+		return undeleteDataAt(n)
+	}
+	if !trusted {
+		return "", ErrUndeleteUntrusted
+	}
+	for _, part := range n.File.VirtualParts {
+		if _, err = loadAny(part); err != nil {
+			return "", fmt.Errorf("%w: its virtual part %s: %s", ErrUndeleteNoData, part, err.Error())
+		}
+	}
+	if owner, external := dataOwner(n); !external && owner != n.Id {
+		if _, err = loadAny(owner); err != nil {
+			return "", fmt.Errorf("%w: it uses the data file of node %s: %s (undelete that node first)", ErrUndeleteNoData, owner, err.Error())
+		}
+	}
+	return "", nil
+}
+
 // Undelete puts the deleted node id back from its archive at an S3 location
 // (location, or "" for the location of its pending delete) and drops the
-// pending deletes of its objects. Nothing is stored unless the archive holds
-// the node's document and, for a node with a data file of its own, that file
-// is at a location. Local files that exist are kept.
+// pending deletes of its objects. Nothing is stored unless the archive is
+// the one recorded with the pending delete (if a checksum is recorded),
+// holds the node's document, and the node's data can be served
+// (undeleteDataCheck). A failed call leaves no node document in the node
+// directory.
 func Undelete(id string, location string) (n *Node, err error) {
 	if !util.IsUUID(id) {
 		return nil, fmt.Errorf("%w: %q is not a node id", ErrUndeleteBadArchive, id)
@@ -161,10 +218,11 @@ func Undelete(id string, location string) (n *Node, err error) {
 	} else if !db.IsNotFound(err) {
 		return nil, fmt.Errorf("cannot look up the node: %w", err)
 	}
-	lc, err := undeleteSource(id, location)
+	lc, rec, err := undeleteSource(id, location)
 	if err != nil {
 		return nil, err
 	}
+	trusted := rec != nil && rec.ArchiveSha256 != ""
 
 	tempDir := filepath.Join(conf.PATH_DATA, "temp")
 	if err = os.MkdirAll(tempDir, 0700); err != nil {
@@ -183,6 +241,11 @@ func Undelete(id string, location string) (n *Node, err error) {
 		}
 		return nil, fmt.Errorf("download of the archive from %s: %w", lc.ID, err)
 	}
+	if trusted {
+		if err = checkArchiveFile(archive, rec.ArchiveSize, rec.ArchiveSha256); err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrUndeleteBadArchive, err.Error())
+		}
+	}
 	doc, err := archiveDocument(id, archive)
 	if err != nil {
 		return nil, err
@@ -194,19 +257,32 @@ func Undelete(id string, location string) (n *Node, err error) {
 	if n.Id != id {
 		return nil, fmt.Errorf("%w: it holds the document of node %q", ErrUndeleteBadArchive, n.Id)
 	}
-	dataAt := ""
-	if ownsDataFile(n) {
-		if dataAt, err = undeleteDataAt(n); err != nil {
-			return nil, err
-		}
+	dataAt, err := undeleteDataCheck(n, trusted)
+	if err != nil {
+		return nil, err
 	}
 
-	// the node directory: the document, then the other files of the archive
+	// the node directory: the other files of the archive, then the
+	// document, then the record. What this call wrote is removed if it fails.
 	dir := getPath(id)
+	_, statErr := os.Lstat(dir)
+	created := errors.Is(statErr, fs.ErrNotExist)
+	sidecar := filepath.Join(dir, id+".bson")
+	defer func() {
+		if err == nil {
+			return
+		}
+		os.Remove(sidecar)
+		if created {
+			os.RemoveAll(dir)
+		}
+	}()
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	sidecar := filepath.Join(dir, id+".bson")
+	if _, _, err = unpackNodeArchive(id, archive, nil); err != nil {
+		return nil, fmt.Errorf("unpacking the archive: %w", err)
+	}
 	tmp, err := os.CreateTemp(dir, id+".bson.tmp*")
 	if err != nil {
 		return nil, err
@@ -222,10 +298,8 @@ func Undelete(id string, location string) (n *Node, err error) {
 		os.Remove(tmp.Name())
 		return nil, err
 	}
-	if _, _, err = unpackNodeArchive(id, archive, nil); err != nil {
-		return nil, fmt.Errorf("unpacking the archive: %w", err)
-	}
-	// the record, from the document (legacy documents are upgraded)
+	// the record, from the document (legacy documents are upgraded); this
+	// also marks the node for an archive upload
 	if _, err = ReloadNode(dir); err != nil {
 		return nil, fmt.Errorf("storing the node: %w", err)
 	}
@@ -241,13 +315,16 @@ func Undelete(id string, location string) (n *Node, err error) {
 			}
 		}
 	}
-	markArchiveDirty(id)
 	if dataAt != "" {
 		logger.Infof("(Undelete) node %s is back from its archive at %s; its data file is at %s", id, lc.ID, dataAt)
 	} else {
 		logger.Infof("(Undelete) node %s is back from its archive at %s", id, lc.ID)
 	}
-	return loadAny(id)
+	// as stored (ReloadNode may have upgraded the document)
+	if stored, lerr := loadAny(id); lerr == nil {
+		n = stored
+	}
+	return n, nil
 }
 
 // UndeleteRequest is POST /node/{nid}/undelete[?location=<id>]: admins only.
@@ -274,7 +351,7 @@ func UndeleteRequest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status := http.StatusInternalServerError
 		switch {
-		case errors.Is(err, ErrUndeleteExists), errors.Is(err, ErrUndeleteNoData):
+		case errors.Is(err, ErrUndeleteExists), errors.Is(err, ErrUndeleteNoData), errors.Is(err, ErrUndeleteUntrusted):
 			status = http.StatusConflict
 		case errors.Is(err, ErrUndeleteNoSource), errors.Is(err, ErrUndeleteNoArchive):
 			status = http.StatusNotFound
