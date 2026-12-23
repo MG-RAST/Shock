@@ -35,6 +35,12 @@ import (
 // that is still in use. A failed
 // delete keeps the record (tries, last_error) and is tried again after a
 // backoff; the records survive a restart.
+//
+// With [Cache] delete_remote_delay a record is due that long after it was
+// written (remoteDeleteDue), so the objects of a deleted node stay at the
+// location meanwhile. If a node record with that id exists when the record
+// is due, the worker keeps the objects. The delay is the one configured
+// when the record was written; add starts it again.
 
 // remoteDelete is a record of the collection RemoteDeletes. Bucket and URL
 // are the location's bucket and endpoint when the record was written (see
@@ -87,8 +93,9 @@ type remoteDeleteStore interface {
 	// ensureIndexes creates the indexes of the collection (nothing if they
 	// exist).
 	ensureIndexes() error
-	// add queues the object of nodeId at target, due at now (a record that
-	// exists keeps its queued time and tries and gets the object added).
+	// add queues the object of nodeId at target at now, due at
+	// remoteDeleteDue(now) (a record that exists keeps its queued time and
+	// tries and gets the object added).
 	add(nodeId string, target remoteDeleteTarget, now time.Time) error
 	// due returns at most limit records due at now, the longest due first.
 	due(now time.Time, limit int) ([]remoteDelete, error)
@@ -119,6 +126,22 @@ var (
 	remoteDeleteBackoff    = 5 * time.Minute
 	remoteDeleteMaxBackoff = 24 * time.Hour
 )
+
+// remoteDeleteDelay is the time the objects of a deleted node are kept
+// ([Cache] delete_remote_delay); replaced in tests.
+var remoteDeleteDelay = conf.DeleteRemoteDelay
+
+// remoteDeleteDue is when a record written at now is first due.
+func remoteDeleteDue(now time.Time) time.Time { return now.Add(remoteDeleteDelay()) }
+
+// notBefore is the end of a log line about a queued delete: "" without a
+// delay.
+func notBefore(now time.Time) string {
+	if remoteDeleteDelay() <= 0 {
+		return ""
+	}
+	return ", not before " + remoteDeleteDue(now).Format(time.RFC3339)
+}
 
 // remoteDeleteMaxTime bounds the query for due records (maxTimeMS).
 const remoteDeleteMaxTime = time.Minute
@@ -157,12 +180,18 @@ func (mongoRemoteDeletes) add(nodeId string, target remoteDeleteTarget, now time
 	}
 	ctx, cancel := db.Ctx()
 	defer cancel()
-	_, err = c.UpdateOne(ctx, rdKey(nodeId, target.Location), db.M{
-		"$set":         db.M{"next_try": now, "bucket": target.Bucket, "url": target.URL},
+	_, err = c.UpdateOne(ctx, rdKey(nodeId, target.Location), rdAddUpdate(nodeId, target, now), options.UpdateOne().SetUpsert(true))
+	return err
+}
+
+// rdAddUpdate is the update of add: the record is queued at now (kept if it
+// exists) and due at remoteDeleteDue(now).
+func rdAddUpdate(nodeId string, target remoteDeleteTarget, now time.Time) db.M {
+	return db.M{
+		"$set":         db.M{"next_try": remoteDeleteDue(now), "bucket": target.Bucket, "url": target.URL},
 		"$setOnInsert": db.M{"queued": now, "tries": 0},
 		"$addToSet":    db.M{"objects": target.objectName(nodeId)},
-	}, options.UpdateOne().SetUpsert(true))
-	return err
+	}
 }
 
 // dueRemoteDeletesCmd reads the first limit records due at now in next_try
@@ -336,7 +365,7 @@ func (node *Node) queueRemoteDeletes(refs int, newOwner string) {
 		queued = append(queued, t.Location)
 	}
 	if len(queued) != 0 {
-		rdInfof("(Node->Delete) queued the delete of the objects of %s at %v", node.Id, queued)
+		rdInfof("(Node->Delete) queued the delete of the objects of %s at %v%s", node.Id, queued, notBefore(now))
 	}
 }
 
@@ -595,7 +624,11 @@ func InitRemoteDeletes() (stop func()) {
 	if !conf.DELETE_REMOTE {
 		return nil
 	}
-	rdInfof("(InitRemoteDeletes) deleting the objects of deleted nodes at their S3 locations in the background")
+	if d := remoteDeleteDelay(); d > 0 {
+		rdInfof("(InitRemoteDeletes) deleting the objects of deleted nodes at their S3 locations in the background, %s after the node was deleted", d)
+	} else {
+		rdInfof("(InitRemoteDeletes) deleting the objects of deleted nodes at their S3 locations in the background")
+	}
 	logRemoteDeleteLocations()
 	return startRemoteDeletes()
 }

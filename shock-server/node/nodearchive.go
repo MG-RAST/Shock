@@ -1002,11 +1002,12 @@ func queueArchiveDelete(id string, r *nodeArchive) {
 		rdInfof("(Node->Delete) keeping the object %s at %s: the location now has bucket %q and URL %q, the archive was uploaded to bucket %q and URL %q", obj, r.Location, bucket, url, r.Bucket, r.URL)
 		return
 	}
-	if err := rdStore.add(id, remoteDeleteTarget{Location: r.Location, Bucket: bucket, URL: url, Object: obj}, time.Now()); err != nil {
+	now := time.Now()
+	if err := rdStore.add(id, remoteDeleteTarget{Location: r.Location, Bucket: bucket, URL: url, Object: obj}, now); err != nil {
 		rdErrorf("(Node->Delete) cannot queue the delete of the object %s at %s, it is left behind: %s", obj, r.Location, err.Error())
 		return
 	}
-	rdInfof("(Node->Delete) queued the delete of the object %s at %s", obj, r.Location)
+	rdInfof("(Node->Delete) queued the delete of the object %s at %s%s", obj, r.Location, notBefore(now))
 }
 
 // forgetNodeArchive removes the record of node id once Delete removed the
