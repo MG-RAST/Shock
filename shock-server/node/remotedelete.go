@@ -99,6 +99,8 @@ type remoteDeleteStore interface {
 	add(nodeId string, target remoteDeleteTarget, now time.Time) error
 	// due returns at most limit records due at now, the longest due first.
 	due(now time.Time, limit int) ([]remoteDelete, error)
+	// forNode returns the records of nodeId (one per location).
+	forNode(nodeId string) ([]remoteDelete, error)
 	// remove removes a record.
 	remove(nodeId string, location string) error
 	// failed counts a failed try of a record, with its error and the time
@@ -212,6 +214,21 @@ func (mongoRemoteDeletes) due(now time.Time, limit int) (batch []remoteDelete, e
 		return cur.All(ctx, &batch)
 	})
 	return batch, err
+}
+
+func (mongoRemoteDeletes) forNode(nodeId string) (recs []remoteDelete, err error) {
+	c, err := remoteDeletesColl()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := db.Ctx()
+	defer cancel()
+	cur, err := c.Find(ctx, db.M{"node_id": nodeId})
+	if err != nil {
+		return nil, err
+	}
+	err = cur.All(ctx, &recs)
+	return recs, err
 }
 
 func (mongoRemoteDeletes) remove(nodeId string, location string) error {

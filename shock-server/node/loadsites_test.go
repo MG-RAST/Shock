@@ -34,6 +34,8 @@ func TestLoadCallersAreClassified(t *testing.T) {
 		"node/nodearchive.go recordNodeArchive loadAny",
 		"node/remotedelete.go processRemoteDelete loadAny",
 		"node/remotedelete.go queueRemoteDeletes loadAny",
+		"node/undelete.go Undelete loadAny", // a data holder has the id: nothing to undelete
+		"node/undelete.go Undelete loadAny", // again: the node it stored
 		"node/uploader.go processUpload loadAny",
 		"node/util.go FMOpen loadAny",
 		"node/util.go FMOpen loadAny", // again, once the data file is reserved

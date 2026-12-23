@@ -83,6 +83,18 @@ func (m *rdelMem) due(now time.Time, limit int) (batch []remoteDelete, err error
 	return batch, nil
 }
 
+func (m *rdelMem) forNode(id string) (recs []remoteDelete, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.recs {
+		if r.NodeId == id {
+			recs = append(recs, *r)
+		}
+	}
+	sort.Slice(recs, func(i, j int) bool { return recs[i].Location < recs[j].Location })
+	return recs, nil
+}
+
 func (m *rdelMem) remove(id, loc string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
