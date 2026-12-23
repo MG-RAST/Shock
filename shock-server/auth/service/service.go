@@ -3,6 +3,9 @@
 //
 // The server reads a tokens file ([Auth] service_tokens_file) at startup.
 // Each line is "<name> <sha256 hex of the secret>"; '#' starts a comment.
+// A name may have several lines, each with its own secret: every one of them
+// logs in as that account, so one use of the account (or one holder) can be
+// given a secret that is replaced or removed without touching the others.
 // The file must not be readable by group or others. Secrets start with
 // SecretPrefix and are sent as "Authorization: Bearer <secret>" or
 // "Authorization: OAuth <secret>". Service names have no '@', so they can
@@ -59,7 +62,6 @@ func Load(path string) error {
 	defer f.Close()
 
 	m := map[string]string{}
-	seen := map[string]bool{}
 	sc := bufio.NewScanner(f)
 	for ln := 1; sc.Scan(); ln++ {
 		line := sc.Text()
@@ -80,13 +82,9 @@ func Load(path string) error {
 		if !hashRe.MatchString(hash) {
 			return fmt.Errorf("service tokens file %s line %d: second field must be 64 hex digits (sha256 of the secret)", path, ln)
 		}
-		if seen[name] {
-			return fmt.Errorf("service tokens file %s line %d: duplicate service name %q", path, ln, name)
-		}
 		if _, dup := m[hash]; dup {
-			return fmt.Errorf("service tokens file %s line %d: secret hash already used by another service", path, ln)
+			return fmt.Errorf("service tokens file %s line %d: secret hash already used on another line", path, ln)
 		}
-		seen[name] = true
 		m[hash] = name
 	}
 	if err := sc.Err(); err != nil {
