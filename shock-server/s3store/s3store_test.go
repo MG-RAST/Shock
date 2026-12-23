@@ -670,6 +670,7 @@ func TestUploadWithoutETagAsksOnce(t *testing.T) {
 			return true // 200 without ETag
 		case http.MethodHead:
 			heads++
+			w.Header().Set("ETag", `"abc"`)
 			w.Header().Set("Content-Length", "650")
 			return true
 		}
