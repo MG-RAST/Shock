@@ -33,6 +33,9 @@ func SetVerifier(v *Verifier) { verifier = v }
 // SetIssuers makes Auth accept only tokens signed by the issuers in list, a
 // comma-separated list of https key URLs ([Auth] bvbrc_issuers). It fails,
 // changing nothing, when list is empty or has an entry that is not such a URL.
+// A token's SigningSubject must equal an entry byte for byte, so spellings
+// that no token uses (spaces, upper case scheme, slash at the end) are errors.
+// (WithAllowlist's "for tests only" note is from GoWe, which has no setting.)
 func SetIssuers(list string) error {
 	var urls []string
 	for _, s := range strings.Split(list, ",") {
@@ -40,8 +43,9 @@ func SetIssuers(list string) error {
 			continue
 		}
 		p, err := url.Parse(s)
-		if err != nil || p.Scheme != "https" || p.Host == "" || p.User != nil {
-			return fmt.Errorf("bvbrc_issuers: %q is not an https URL", s)
+		if err != nil || !strings.HasPrefix(s, "https://") || p.Host == "" || p.User != nil ||
+			strings.ContainsAny(s, " \t") || p.Path == "" || strings.HasSuffix(p.Path, "/") {
+			return fmt.Errorf("bvbrc_issuers: %q is not the https URL of a public key", s)
 		}
 		urls = append(urls, s)
 	}

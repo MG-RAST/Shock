@@ -14,7 +14,8 @@ func TestSetIssuers(t *testing.T) {
 	t.Cleanup(func() { SetVerifier(old) })
 
 	for _, bad := range []string{"", " , ", "http://user.bv-brc.org/public_key", "user.bv-brc.org/public_key",
-		"https:///public_key", "https://a@user.bv-brc.org/k", "https://user.bv-brc.org/public_key,ftp://x/y"} {
+		"https:///public_key", "https://user.bv-brc.org/public_key/", "HTTPS://user.bv-brc.org/public_key",
+		"https://user.bv-brc.org", "https://user.bv-brc.org/public_key https://user.patricbrc.org/public_key", "https://a@user.bv-brc.org/k", "https://user.bv-brc.org/public_key,ftp://x/y"} {
 		assert.Error(t, SetIssuers(bad), bad)
 		assert.Same(t, old, verifier, bad)
 	}
