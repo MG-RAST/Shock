@@ -638,7 +638,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				preauthFilename = preauthFilename + "." + compressionFormat
 			}
 			// set preauth
-			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options, u.Uuid); err != nil {
+			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options, u.LoginUuid()); err != nil {
 				err_msg := "err:@node_Read: (download_url) " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)

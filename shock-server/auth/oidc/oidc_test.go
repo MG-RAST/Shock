@@ -282,12 +282,44 @@ func TestOutageDoesNotDelayKnownKeys(t *testing.T) {
 	_, _, err := Auth(good, true)
 	assert.NoError(t, err)
 	ks := providers[is.URL].keys
+	now := time.Now().Add(keysFresh + time.Minute) // old enough to be fetched again
+	ks.now = func() time.Time { return now }
 	ks.fetching <- struct{}{} // a fetch is running
 	start := time.Now()
 	_, _, err = Auth(good, true)
 	assert.NoError(t, err)
 	assert.Less(t, time.Since(start), time.Second)
 	<-ks.fetching
+}
+
+// TestClockSetBack: keys fetched "in the future" are fetched again.
+func TestClockSetBack(t *testing.T) {
+	is := setup(t)
+	ks := providers[is.URL].keys
+	now := time.Now().Add(72 * time.Hour)
+	ks.now = func() time.Time { return now }
+	tok := "Bearer " + sign(is.key, is.header(), is.claims())
+	_, _, err := Auth(tok, true)
+	assert.NoError(t, err)
+	now = time.Now()
+	_, _, err = Auth(tok, true)
+	assert.NoError(t, err)
+	assert.EqualValues(t, 2, is.fetches.Load())
+}
+
+func TestFreshLogin(t *testing.T) {
+	is := setup(t)
+	user.MockSetMongoInfo = func(*user.User) error { t.Error("a record was created"); return nil }
+	c := is.claims()
+	u, err := FreshLogin("Bearer " + sign(is.key, is.header(), c))
+	if assert.NoError(t, err) {
+		assert.Equal(t, "1234567890@google", u.Username)
+	}
+	c["iat"] = time.Now().Add(-freshFor - time.Minute).Unix()
+	_, err = FreshLogin("Bearer " + sign(is.key, is.header(), c))
+	assert.ErrorIs(t, err, ErrNotFresh)
+	_, err = FreshLogin("Bearer " + sign(genKey(t, 2048), is.header(), c))
+	assert.ErrorIs(t, err, e.ErrCredentialsRejected)
 }
 
 func TestFetchKeysRefuses(t *testing.T) {

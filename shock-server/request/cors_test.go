@@ -42,7 +42,7 @@ func TestSetCORSHeaders(t *testing.T) {
 		assert.Equal(t, tt.allowed, got, "origins=%q origin=%q", tt.origins, tt.origin)
 		if tt.allowed {
 			assert.Equal(t, tt.origin, h.Get("Access-Control-Allow-Origin"))
-			assert.Equal(t, "Authorization, Link-Authorization", h.Get("Access-Control-Allow-Headers"))
+			assert.Equal(t, "Authorization", h.Get("Access-Control-Allow-Headers"))
 			assert.Equal(t, "POST, GET, PUT, DELETE, OPTIONS", h.Get("Access-Control-Allow-Methods"))
 		} else {
 			for k := range h {

@@ -133,7 +133,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if v.Uploaded {
-				logger.Infof("uploaded index deleted: node=%s index=%s user=%s (%s) old_sha256=%s", nid, idxType, u.Username, u.Uuid, v.Sha256)
+				logger.Infof("uploaded index deleted: node=%s index=%s user=%s old_sha256=%s", nid, idxType, u.LogName(), v.Sha256)
 			}
 			responder.RespondOK(w, r)
 		} else {
@@ -389,7 +389,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if old != nil && old.Uploaded {
-				logger.Infof("uploaded index replaced: node=%s index=%s user=%s (%s) old_sha256=%s", nid, idxType, u.Username, u.Uuid, old.Sha256)
+				logger.Infof("uploaded index replaced: node=%s index=%s user=%s old_sha256=%s", nid, idxType, u.LogName(), old.Sha256)
 			}
 			responder.RespondWithData(w, r, idxInfo)
 			return
@@ -416,7 +416,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 				IndicesPath: indices.Path,
 				Admin:       u.Admin,
 				MayReplace:  mayReplaceUploaded,
-				User:        u.Username + " (" + u.Uuid + ")",
+				User:        u.LogName(),
 			}
 			if err = node.CheckSubsetIndex(n, subset); err != nil {
 				indices.Remove()

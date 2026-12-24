@@ -201,16 +201,31 @@ func Authenticate(header string) (u *user.User, err error) {
 	return nil, err
 }
 
-// AuthenticateLogin checks header for linking accounts: it accepts only a
-// person's own BV-BRC or oidc credential, asks no cache, and returns exactly
-// the login it names, without the accounts linked to it. With create, an oidc
-// user without a record here gets one. The errors are those of Authenticate.
-func AuthenticateLogin(header string, create bool) (*user.User, error) {
-	u, _, err := oidc.Auth(header, create || conf.AUTH_OIDC_SIGNUP)
+// MainLogin checks the credential of an account that another login is to be
+// linked to. It accepts only a person's own BV-BRC or oidc credential, asks no
+// cache, and returns exactly the login it names, without the accounts linked
+// to it. The errors are those of Authenticate.
+func MainLogin(header string) (*user.User, error) {
+	u, _, err := oidcAuth(header)
 	if errors.Is(err, oidc.ErrNotOIDC) && conf.AUTH_BVBRC {
 		u, _, err = realmGuard(bvbrc.Auth)(header)
 	}
 	if errors.Is(err, oidc.ErrNotOIDC) || errors.Is(err, bvbrc.ErrNotBVBRC) {
+		return nil, ErrInvalidCredentials
+	}
+	return u, err
+}
+
+// ErrNotFresh: see oidc.ErrNotFresh.
+var ErrNotFresh = oidc.ErrNotFresh
+
+// LoginToLink checks the credential of a login that is to be linked to an
+// account. Only an oidc token of a login just made is accepted: a BV-BRC
+// token is valid for weeks and passes through other services, and whoever
+// held one could make its user's account a part of their own.
+func LoginToLink(header string) (*user.User, error) {
+	u, err := oidc.FreshLogin(header)
+	if errors.Is(err, oidc.ErrNotOIDC) {
 		return nil, ErrInvalidCredentials
 	}
 	return u, err

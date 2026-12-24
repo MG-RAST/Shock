@@ -17,7 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// LinkHeader carries the credential of the login to link, in the form of an
+// LinkHeader carries the ID token of the login to link, in the form of an
 // Authorization header.
 const LinkHeader = "Link-Authorization"
 
@@ -81,13 +81,16 @@ func AddLink(w http.ResponseWriter, r *http.Request) {
 		responder.RespondWithError(w, r, http.StatusBadRequest, "the credential of the login to link is expected in the "+LinkHeader+" header")
 		return
 	}
-	main, err := auth.AuthenticateLogin(first, false)
+	main, err := auth.MainLogin(first)
 	if err != nil {
 		request.AuthError(err, w, r)
 		return
 	}
-	login, err := auth.AuthenticateLogin(second, true)
-	if err != nil {
+	login, err := auth.LoginToLink(second)
+	if errors.Is(err, auth.ErrNotFresh) {
+		responder.RespondWithError(w, r, http.StatusUnauthorized, err.Error())
+		return
+	} else if err != nil {
 		request.AuthError(err, w, r)
 		return
 	}
@@ -99,7 +102,7 @@ func AddLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	auth.ForgetLogins()
-	logger.Infof("account link added: %s (%s) is a login of %s (%s)", login.Username, login.Uuid, main.Username, main.Uuid)
+	logger.Infof("account link added: %s is a login of %s", login.Username, main.LogName())
 	respondAccount(w, r, main)
 }
 
@@ -127,6 +130,6 @@ func RemoveLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	auth.ForgetLogins()
-	logger.Infof("account link removed: %s, by %s (%s)", name, u.Username, u.Uuid)
+	logger.Infof("account link removed: %s, by %s", name, u.LogName())
 	responder.RespondOK(w, r)
 }

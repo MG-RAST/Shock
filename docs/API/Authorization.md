@@ -37,7 +37,7 @@ oidc_providers=google https://accounts.google.com 1234.apps.googleusercontent.co
 * The client (web page, command-line tool) does the login with the provider and sends the **ID token**, not the access token. Shock has no login page. The client is also the one to check the `nonce`.
 * The token must be made for one of the configured client ids and for nothing else (`aud`, `azp`), be signed with RS256 by the provider, and not be expired. Shock checks it with the provider's public keys; the token is not sent anywhere. Known keys are used for up to 48 hours while the provider cannot be reached.
 * The user is named `<sub>@<label>`, e.g. `110169484474386276334@google`. `sub` is the provider's permanent id of the account; email addresses are not used. No other auth method can log in a name ending in `@<label>`, so do not change a label once it is in use.
-* By default only accounts with a user record here can log in: one that was granted access to a node under that name, or one linked to another account. `oidc_signup=true` admits every account of the provider, and for Google that is anybody.
+* By default only accounts with a user record here can log in: one that was granted access to a node under that name, or one that was linked to another account (also after the link was removed). `oidc_signup=true` admits every account of the provider, and for Google that is anybody.
 * An issuer with `http://` is accepted only on a loopback address, for tests.
 
 # Linked accounts
@@ -47,17 +47,18 @@ With `[Auth] account_links=true` a person who has several logins (BV-BRC, an Ope
     # the caller's account and the logins linked to it
     curl -H "Authorization: OAuth $BVBRC_TOKEN" <shock-api>/user
 
-    # link a Google login to the BV-BRC account; both credentials are needed
+    # link a Google login to the BV-BRC account; log in with Google right before
     curl -X POST -H "Authorization: OAuth $BVBRC_TOKEN" -H "Link-Authorization: Bearer $ID_TOKEN" <shock-api>/user/links
 
     # separate them again
     curl -X DELETE -H "Authorization: OAuth $BVBRC_TOKEN" <shock-api>/user/links/110169484474386276334@google
 
 * The login in `Authorization` is the main account: new nodes belong to it, whichever login is used. The account has the rights of all its logins.
-* Nodes and ACLs are not changed. After unlinking, each login has again what is owned by or granted to its own name.
+* The login in `Link-Authorization` must be an OpenID Connect one, with an ID token issued within the last 10 minutes. A BV-BRC login can only be the main account.
+* Nodes and ACLs are not changed. After unlinking, each login has again what is owned by or granted to its own name, and can still log in by itself.
 * Admin rights are not shared: they apply only to a login whose own name is in `[Admin] users`. Delegates and service accounts cannot be linked.
-* A link stays until it is removed, also when the tokens it was made with have expired. An admin can remove any link. Links are added and removed in the log ("account link added").
-* Links are kept in the `Users` collection. Starting the server with `--reload` drops them with the rest of the database.
+* A link stays until it is removed, also when the tokens it was made with have expired. So whoever gets hold of a token of a user can link a login of their own to that user's account and keep access to it. After a token was lost, look at `GET /user` and remove logins that are not yours. An admin can remove any link. Every change is in the log ("account link added").
+* Links are kept in the `Users` collection. Starting the server with `--reload` drops them with the rest of the database. Do not use links with several servers on one database: a server learns of a change made by another only when its cached logins expire.
 * A linked account is as safe as the weakest of its logins.
 
 # Basic access authentication

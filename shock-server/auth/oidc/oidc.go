@@ -139,28 +139,10 @@ func OwnsRealm(username string) bool {
 // else e.ErrCredentialsRejected, or an error wrapping e.ErrAuthUnavailable
 // when the provider's keys or MongoDB cannot be reached.
 func Auth(header string, signup bool) (*user.User, time.Time, error) {
-	scheme, token, found := strings.Cut(header, " ")
-	if !found || !(strings.EqualFold(scheme, "bearer") || strings.EqualFold(scheme, "oauth")) {
-		return nil, time.Time{}, ErrNotOIDC
-	}
-	t, ok := parse(strings.TrimSpace(token))
-	if !ok {
-		return nil, time.Time{}, ErrNotOIDC
-	}
-	p := providers[t.claims.str("iss")]
-	if p == nil {
-		return nil, time.Time{}, ErrNotOIDC
-	}
-	expires, err := p.verify(t, time.Now())
+	u, t, err := check(header)
 	if err != nil {
-		if errors.Is(err, e.ErrAuthUnavailable) {
-			return nil, time.Time{}, err
-		}
-		logger.Infof("(oidc) %s token refused: %s", p.label, err.Error())
-		return nil, time.Time{}, e.ErrCredentialsRejected
+		return nil, time.Time{}, err
 	}
-
-	u := &user.User{Username: t.claims.str("sub") + "@" + p.label, Fullname: displayName(t.claims.str("name"))}
 	if !signup {
 		if _, err := lookupUser(u.Username); db.IsNotFound(err) {
 			logger.Infof("(oidc) login refused: %s has no user record here (oidc_signup is off)", u.Username)
@@ -172,7 +154,53 @@ func Auth(header string, signup bool) (*user.User, time.Time, error) {
 	if err := u.SetMongoInfo(); err != nil {
 		return nil, time.Time{}, fmt.Errorf("(oidc) MongoDB: %w: %w", e.ErrAuthUnavailable, err)
 	}
+	expires, _ := t.claims.time("exp")
 	return u, expires, nil
+}
+
+// freshFor is how long after its issue a token can be used to link a login.
+const freshFor = 10 * time.Minute
+
+// ErrNotFresh is returned by FreshLogin for a valid token issued too long ago.
+var ErrNotFresh = errors.New("the token to link must be from a login within the last 10 minutes")
+
+// FreshLogin returns the name of the user of a valid ID token issued just
+// now. It neither needs nor creates a user record. The errors are those of
+// Auth, and ErrNotFresh.
+func FreshLogin(header string) (*user.User, error) {
+	u, t, err := check(header)
+	if err != nil {
+		return nil, err
+	}
+	if iat, _ := t.claims.time("iat"); time.Since(iat) > freshFor {
+		return nil, ErrNotFresh
+	}
+	return u, nil
+}
+
+// check verifies the token in header and returns the name of its user.
+func check(header string) (*user.User, jwt, error) {
+	scheme, token, found := strings.Cut(header, " ")
+	if !found || !(strings.EqualFold(scheme, "bearer") || strings.EqualFold(scheme, "oauth")) {
+		return nil, jwt{}, ErrNotOIDC
+	}
+	t, ok := parse(strings.TrimSpace(token))
+	if !ok {
+		return nil, jwt{}, ErrNotOIDC
+	}
+	p := providers[t.claims.str("iss")]
+	if p == nil {
+		return nil, jwt{}, ErrNotOIDC
+	}
+	if err := p.verify(t, time.Now()); err != nil {
+		if errors.Is(err, e.ErrAuthUnavailable) {
+			return nil, jwt{}, err
+		}
+		logger.Infof("(oidc) %s token refused: %s", p.label, err.Error())
+		return nil, jwt{}, e.ErrCredentialsRejected
+	}
+
+	return &user.User{Username: t.claims.str("sub") + "@" + p.label, Fullname: displayName(t.claims.str("name"))}, t, nil
 }
 
 // displayName shortens the free-text name of an account.
@@ -249,48 +277,47 @@ func parse(token string) (t jwt, ok bool) {
 	return t, true
 }
 
-// verify checks t, whose "iss" is p's, and returns its expiry. The cheap
-// checks come first, so a token that cannot be valid causes no key fetch.
-func (p *provider) verify(t jwt, now time.Time) (expires time.Time, err error) {
+// verify checks t, whose "iss" is p's. The cheap checks
+// come first, so a token that cannot be valid causes no key fetch.
+func (p *provider) verify(t jwt, now time.Time) error {
 	// the algorithm is fixed; the token does not choose it
 	if alg := t.header.str("alg"); alg != "RS256" {
-		return expires, fmt.Errorf("alg %.20q is not RS256", alg)
+		return fmt.Errorf("alg %.20q is not RS256", alg)
 	}
 	if _, has := t.header["crit"]; has {
-		return expires, errors.New("unsupported crit header")
+		return errors.New("unsupported crit header")
 	}
 	// an access token of the same issuer ("at+jwt") is not an ID token
 	if _, has := t.header["typ"]; has && !strings.EqualFold(t.header.str("typ"), "JWT") {
-		return expires, errors.New("typ is not JWT")
+		return errors.New("typ is not JWT")
 	}
 	kid := t.header.str("kid")
 	if kid == "" {
-		return expires, errors.New("no kid")
+		return errors.New("no kid")
 	}
 
 	// made for one of our clients, and for nobody else
 	aud := t.claims.strings("aud")
 	if len(aud) != 1 || !slices.Contains(p.clients, aud[0]) {
-		return expires, errors.New("aud is not exactly one of the configured client ids")
+		return errors.New("aud is not exactly one of the configured client ids")
 	}
 	// requested by one of our clients: a Google service account can obtain a
 	// token with any aud, and is named in azp
 	if _, has := t.claims["azp"]; has && !slices.Contains(p.clients, t.claims.str("azp")) {
-		return expires, errors.New("azp is not a configured client id")
+		return errors.New("azp is not a configured client id")
 	}
 	if !subRe.MatchString(t.claims.str("sub")) {
-		return expires, errors.New("missing or unsupported sub")
+		return errors.New("missing or unsupported sub")
 	}
-	expires, ok := t.claims.time("exp")
-	if !ok || !now.Before(expires) {
-		return expires, errors.New("expired or no exp")
+	if expires, ok := t.claims.time("exp"); !ok || !now.Before(expires) {
+		return errors.New("expired or no exp")
 	}
 	if iat, ok := t.claims.time("iat"); !ok || iat.After(now.Add(clockSkew)) {
-		return expires, errors.New("no iat, or issued in the future")
+		return errors.New("no iat, or issued in the future")
 	}
 	if _, has := t.claims["nbf"]; has {
 		if nbf, ok := t.claims.time("nbf"); !ok || nbf.After(now.Add(clockSkew)) {
-			return expires, errors.New("not valid yet")
+			return errors.New("not valid yet")
 		}
 	}
 
@@ -298,11 +325,11 @@ func (p *provider) verify(t jwt, now time.Time) (expires time.Time, err error) {
 	defer cancel()
 	key, err := p.keys.get(ctx, kid)
 	if err != nil {
-		return expires, err
+		return err
 	}
 	sum := sha256.Sum256([]byte(t.signed))
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], t.sig) != nil {
-		return expires, errors.New("bad signature")
+		return errors.New("bad signature")
 	}
-	return expires, nil
+	return nil
 }

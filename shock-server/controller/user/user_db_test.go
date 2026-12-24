@@ -61,10 +61,11 @@ func TestLinkBVBRCAndOIDC(t *testing.T) {
 		sig, _ := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA1, sum[:])
 		return "OAuth " + p + "|sig=" + hex.EncodeToString(sig)
 	}
+	age := time.Duration(0)
 	idToken := func(sub string) string {
 		b := base64.RawURLEncoding.EncodeToString
 		now := time.Now().Unix()
-		c, _ := json.Marshal(map[string]any{"iss": srv.URL, "aud": "c1", "sub": sub, "iat": now, "exp": now + 3600})
+		c, _ := json.Marshal(map[string]any{"iss": srv.URL, "aud": "c1", "sub": sub, "iat": now - int64(age.Seconds()), "exp": now + 3600})
 		s := b([]byte(`{"alg":"RS256","kid":"k"}`)) + "." + b(c)
 		sum := sha256.Sum256([]byte(s))
 		sig, _ := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
@@ -133,8 +134,17 @@ func TestLinkBVBRCAndOIDC(t *testing.T) {
 	assert.True(t, status(200, "GET", "/user", alice, "").Admin)
 
 	status(409, "POST", "/user/links", bob, g)
-	status(409, "POST", "/user/links", bob, alice)
-	status(409, "POST", "/user/links", g, bob) // a linked login cannot add more
+	// a BV-BRC login can only be the main account
+	status(401, "POST", "/user/links", bob, alice)
+	status(401, "POST", "/user/links", g, bob)
+	// a linked login cannot add more, and the refused one gets no record
+	status(409, "POST", "/user/links", g, idToken("43"))
+	_, err = user.LookupUuid("43@google")
+	assert.True(t, db.IsNotFound(err))
+	// nor can a token that has been around for a while be linked
+	age = 20 * time.Minute
+	status(401, "POST", "/user/links", bob, idToken("44"))
+	age = 0
 	status(404, "DELETE", "/user/links/42@google", bob, "")
 	status(200, "DELETE", "/user/links/42%40google", g, "")
 	a = status(200, "GET", "/user", g, "") // has a record now

@@ -45,10 +45,12 @@ func TestForgetLogins(t *testing.T) {
 	assert.NotNil(t, authCache.lookup("a"))
 }
 
-func TestAuthenticateLoginRefusesOtherCredentials(t *testing.T) {
+func TestLinkingRefusesOtherCredentials(t *testing.T) {
 	for _, h := range []string{"", "Bearer shocksvc_x", "Basic YTpi", "OAuth sometoken"} {
-		u, err := AuthenticateLogin(h, true)
-		assert.Nil(t, u, h)
-		assert.ErrorIs(t, err, ErrInvalidCredentials, h)
+		for _, f := range []func(string) (*user.User, error){MainLogin, LoginToLink} {
+			u, err := f(h)
+			assert.Nil(t, u, h)
+			assert.ErrorIs(t, err, ErrInvalidCredentials, h)
+		}
 	}
 }

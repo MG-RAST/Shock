@@ -189,7 +189,7 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 				options["filename"] = options["filename"] + "." + options["archive"]
 			}
 			// set preauth
-			if p, err := preauth.New(preauthId, "download", nodeIds, options, u.Uuid); err != nil {
+			if p, err := preauth.New(preauthId, "download", nodeIds, options, u.LoginUuid()); err != nil {
 				err_msg := "err:@node_Create: (download_url) " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)

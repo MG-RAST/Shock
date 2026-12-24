@@ -52,7 +52,7 @@ func (cr *NodeController) UpdateMany(w http.ResponseWriter, r *http.Request) {
 		responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
 		return
 	}
-	logger.Infof("node archives: %d node(s) marked for upload by %s (%s)", marked, u.Username, u.Uuid)
+	logger.Infof("node archives: %d node(s) marked for upload by %s", marked, u.LogName())
 	responder.RespondWithData(w, r, map[string]int{"marked": marked})
 }
 

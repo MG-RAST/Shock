@@ -28,6 +28,8 @@ type User struct {
 	// Others are the uuids of the other logins of the same person; set by
 	// ResolveLinks, never stored.
 	Others []string `bson:"-" json:"-"`
+	// login is the login used, if ResolveLinks turned it into another account.
+	login *User
 }
 
 // Initialize creates a copy of the mongodb connection and then uses that connection to

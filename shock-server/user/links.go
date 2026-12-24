@@ -16,6 +16,9 @@ import (
 // a login through any of them the user is the main account and also has the
 // rights of the others (User.Others). Nodes and their ACLs are not changed, so
 // unlinking separates the accounts again: each keeps what names it.
+//
+// The checks and the login cache are those of one server process, as Shock's
+// locks are: servers sharing a database do not see each other's changes at once.
 
 // maxLinks is how many logins can be linked to one account.
 const maxLinks = 10
@@ -42,6 +45,24 @@ func (u *User) Is(uuid string) bool {
 // Uuids returns the uuids of all of u's logins.
 func (u *User) Uuids() []string {
 	return append([]string{u.Uuid}, u.Others...)
+}
+
+// LoginUuid returns the uuid of the login used, which is not u.Uuid if it is
+// linked to that account. FindByUuid and ResolveLinks give u again from it.
+func (u *User) LoginUuid() string {
+	if u.login != nil {
+		return u.login.Uuid
+	}
+	return u.Uuid
+}
+
+// LogName names u in the log, with the login used if it is a linked one.
+func (u *User) LogName() string {
+	s := u.Username + " (" + u.Uuid + ")"
+	if u.login != nil {
+		s += " logged in as " + u.login.Username + " (" + u.login.Uuid + ")"
+	}
+	return s
 }
 
 // LinkedLogins returns the user records linked to the main account uuid.
@@ -90,18 +111,22 @@ func (u *User) ResolveLinks() error {
 		}
 		others = append(others, l.Uuid)
 	}
+	if login.Uuid != main.Uuid {
+		u.login = login
+	}
 	u.Uuid, u.Username, u.Fullname, u.Email = main.Uuid, main.Username, main.Fullname, main.Email
 	u.Others = others
 	return nil
 }
 
 // Link makes login another login of the account main. The caller has checked
-// a credential of each. Linking the same two again changes nothing.
+// a credential of each. Linking the same two again changes nothing. A login
+// without a user record gets one, but only if it can be linked.
 func Link(main, login *User) error {
 	linkMu.Lock()
 	defer linkMu.Unlock()
 	refuse := func(reason string) error { return fmt.Errorf("%w: %s", ErrLinkRefused, reason) }
-	if main.Uuid == login.Uuid {
+	if main.Username == login.Username {
 		return refuse("both credentials are of " + main.Username)
 	}
 	for _, u := range []*User{main, login} {
@@ -113,8 +138,12 @@ func Link(main, login *User) error {
 	if err != nil {
 		return err
 	}
-	l, err := FindByUuid(login.Uuid)
-	if err != nil {
+	l := &User{}
+	if id, err := LookupUuid(login.Username); err == nil {
+		if l, err = FindByUuid(id); err != nil {
+			return err
+		}
+	} else if !db.IsNotFound(err) {
 		return err
 	}
 	if m.LinkedTo != "" {
@@ -126,15 +155,23 @@ func Link(main, login *User) error {
 	if l.LinkedTo != "" {
 		return refuse(l.Username + " is already linked to another account")
 	}
-	if sub, err := LinkedLogins(l.Uuid); err != nil {
-		return err
-	} else if len(sub) > 0 {
-		return refuse(l.Username + " has linked logins of its own; remove them first")
+	if l.Uuid != "" {
+		if sub, err := LinkedLogins(l.Uuid); err != nil {
+			return err
+		} else if len(sub) > 0 {
+			return refuse(l.Username + " has linked logins of its own; remove them first")
+		}
 	}
 	if have, err := LinkedLogins(m.Uuid); err != nil {
 		return err
 	} else if len(have) >= maxLinks {
 		return refuse(fmt.Sprintf("%s has %d linked logins, the most allowed", m.Username, len(have)))
+	}
+	if l.Uuid == "" {
+		l = &User{Username: login.Username, Fullname: login.Fullname}
+		if err := l.SetMongoInfo(); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := db.Ctx()
 	defer cancel()

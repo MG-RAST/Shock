@@ -280,3 +280,14 @@ func TestDel(t *testing.T) {
 	result = acl.Del(arr, "test")
 	assert.Len(t, result, 0, "Result should be empty")
 }
+
+// TestLinkedLogins: rights and ownership of any login of the user count.
+func TestLinkedLogins(t *testing.T) {
+	a := acl.Acl{Owner: "o", Read: []string{"main", "r"}, Write: []string{"w"}, Delete: []string{"x"}}
+	u := &user.User{Uuid: "main", Others: []string{"w", "o"}}
+	assert.Equal(t, acl.Rights{"read": true, "write": true, "delete": false}, a.CheckUser(u))
+	assert.True(t, a.OwnedBy(u))
+	alone := &user.User{Uuid: "main"}
+	assert.Equal(t, acl.Rights{"read": true, "write": false, "delete": false}, a.CheckUser(alone))
+	assert.False(t, a.OwnedBy(alone))
+}

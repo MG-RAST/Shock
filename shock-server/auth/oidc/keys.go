@@ -53,8 +53,12 @@ type keySet struct {
 }
 
 func newKeySet(issuer string) *keySet {
-	return &keySet{issuer: issuer, now: time.Now, fetching: make(chan struct{}, 1)}
+	return &keySet{issuer: issuer, now: wallClock, fetching: make(chan struct{}, 1)}
 }
+
+// wallClock is time.Now without the monotonic reading, which stands still
+// while the machine sleeps and would make keys look younger than they are.
+func wallClock() time.Time { return time.Now().Round(0) }
 
 // errUnknownKey: the provider was asked recently and has no such key.
 var errUnknownKey = errors.New("signed with a key the provider does not list")
@@ -88,8 +92,9 @@ func (s *keySet) lookup(kid string) (key *rsa.PublicKey, err error, wait bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	mayFetch := s.tried.IsZero() || now.Sub(s.tried) >= fetchInterval
-	usable := !s.fetched.IsZero() && now.Sub(s.fetched) < keysUsable
+	// times in the future mean that the clock was set back: fetch again
+	mayFetch := s.tried.IsZero() || now.Sub(s.tried) >= fetchInterval || now.Before(s.tried)
+	usable := !s.fetched.IsZero() && now.Sub(s.fetched) < keysUsable && !now.Before(s.fetched)
 	if key = s.keys[kid]; key != nil && usable {
 		if mayFetch && now.Sub(s.fetched) >= keysFresh {
 			select {
