@@ -156,6 +156,22 @@ func (a *Acl) Check(str string) (r Rights) {
 	return
 }
 
+// CheckUser returns the rights the lists give to any of u's logins.
+func (a *Acl) CheckUser(u *user.User) (r Rights) {
+	r = a.Check(u.Uuid)
+	for _, id := range u.Others {
+		for k, v := range a.Check(id) {
+			r[k] = r[k] || v
+		}
+	}
+	return
+}
+
+// OwnedBy reports whether the owner is one of u's logins.
+func (a *Acl) OwnedBy(u *user.User) bool {
+	return u.Is(a.Owner)
+}
+
 // Del removes a string from a string slice (exported for testing)
 func Del(arr []string, s string) []string {
 	return del(arr, s)
@@ -195,7 +211,7 @@ func insert(arr []string, s string) []string {
 
 func insertUser(arr []user.User, s user.User) []user.User {
 	for _, item := range arr {
-		if item == s {
+		if item.Uuid == s.Uuid {
 			return arr
 		}
 	}

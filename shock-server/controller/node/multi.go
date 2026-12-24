@@ -46,7 +46,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		// Skip this part if user is an admin
 		if !u.Admin {
-			qPerm["$or"] = []db.M{db.M{"acl.read": "public"}, db.M{"acl.read": u.Uuid}, db.M{"acl.owner": u.Uuid}}
+			qPerm["$or"] = []db.M{db.M{"acl.read": "public"}, db.M{"acl.read": db.M{"$in": u.Uuids()}}, db.M{"acl.owner": db.M{"$in": u.Uuids()}}}
 		}
 	} else {
 		// User is anonymous

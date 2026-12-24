@@ -25,7 +25,7 @@ func SetCORSHeaders(w http.ResponseWriter, r *http.Request) bool {
 	for _, allowed := range strings.Split(conf.CORS_ORIGINS, ",") {
 		if strings.TrimSpace(allowed) == origin {
 			h.Set("Access-Control-Allow-Origin", origin)
-			h.Set("Access-Control-Allow-Headers", "Authorization")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Link-Authorization")
 			h.Set("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
 			return true
 		}

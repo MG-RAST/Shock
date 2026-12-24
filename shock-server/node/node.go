@@ -144,9 +144,9 @@ var ErrSourceUnauthorized = errors.New(e.UnAuth)
 // CanRead reports whether u may read the node, with the same rules as
 // GET /node/{id}: owner, admin, a user in the read ACL, or public read.
 func (node *Node) CanRead(u *user.User) bool {
-	rights := node.Acl.Check(u.Uuid)
+	rights := node.Acl.CheckUser(u)
 	prights := node.Acl.Check("public")
-	return rights["read"] || u.Admin || node.Acl.Owner == u.Uuid || prights["read"]
+	return rights["read"] || u.Admin || node.Acl.OwnedBy(u) || prights["read"]
 }
 
 // VirtualSources returns the source node ids of a type=virtual request, or nil.
@@ -228,7 +228,7 @@ func CreateNodeUploadFor(u *user.User, owner *user.User, params map[string]strin
 		// with this md5 exists
 		q := db.M{"file.checksum.md5": checkSumMD5, "type": "basic"}
 		if !u.Admin {
-			q["$or"] = []db.M{{"acl.read": "public"}, {"acl.read": u.Uuid}, {"acl.owner": u.Uuid}}
+			q["$or"] = []db.M{{"acl.read": "public"}, {"acl.read": db.M{"$in": u.Uuids()}}, {"acl.owner": db.M{"$in": u.Uuids()}}}
 		}
 		_, err = dbFind(q, &matchingNodes, "", nil)
 		if err != nil {

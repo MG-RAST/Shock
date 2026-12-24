@@ -52,9 +52,9 @@ func (cr *NodeController) Delete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rights := n.Acl.Check(u.Uuid)
+	rights := n.Acl.CheckUser(u)
 	prights := n.Acl.Check("public")
-	if rights["delete"] == false && u.Admin == false && n.Acl.Owner != u.Uuid && prights["delete"] == false {
+	if rights["delete"] == false && u.Admin == false && !n.Acl.OwnedBy(u) && prights["delete"] == false {
 		logger.Error("err@node_Delete: (Authenticate) id=" + id + ": " + e.UnAuth)
 		responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 		return

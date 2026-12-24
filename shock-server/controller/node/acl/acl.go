@@ -69,8 +69,8 @@ func AclRequest(w http.ResponseWriter, r *http.Request) {
 	// NOTE: If the node is publicly owned, then anyone can view all acl's. The owner can only
 	//       be "public" when anonymous node creation (ANON_WRITE) is enabled in Shock config.
 
-	rights := n.Acl.Check(u.Uuid)
-	if n.Acl.Owner != u.Uuid && u.Admin == false && n.Acl.Owner != "public" && rights["read"] == false {
+	rights := n.Acl.CheckUser(u)
+	if !n.Acl.OwnedBy(u) && u.Admin == false && n.Acl.Owner != "public" && rights["read"] == false {
 		logger.Error("err@node_Acl: (Authenticate) id=" + nid + ": " + e.UnAuth)
 		responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 		return
@@ -156,10 +156,10 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Users that are not an admin or the node owner can only delete themselves from an ACL.
-	if n.Acl.Owner != u.Uuid && u.Admin == false {
+	if !n.Acl.OwnedBy(u) && u.Admin == false {
 		// A user who is in no ACL of the node gets the same answer as from
 		// GET /node/{nid}/acl/, unless anyone may view the ACLs (public owner).
-		rights := n.Acl.Check(u.Uuid)
+		rights := n.Acl.CheckUser(u)
 		inAcl := rights["read"] || rights["write"] || rights["delete"]
 		mayView := rights["read"] || n.Acl.Owner == "public"
 		if !inAcl && !mayView {
@@ -185,7 +185,7 @@ func AclTypedRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if rmeth == "DELETE" {
-			if len(ids) != 1 || (len(ids) == 1 && ids[0] != u.Uuid) {
+			if len(ids) != 1 || (len(ids) == 1 && !u.Is(ids[0])) {
 				err_msg := "Users that are not node owners can delete only themselves from ACLs."
 				logger.Error("err@node_Acl: id=" + nid + ": " + err_msg)
 				responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)

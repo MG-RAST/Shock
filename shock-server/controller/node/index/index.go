@@ -104,17 +104,17 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rights := n.Acl.Check(u.Uuid)
+	rights := n.Acl.CheckUser(u)
 	// an uploaded index may be replaced or deleted by an admin, the node owner or a delegate with write rights
 	mayReplaceUploaded := func(n *node.Node) bool {
-		return u.Admin || (n.Acl.Owner == u.Uuid && u.Uuid != "public") || (n.Acl.Check(u.Uuid)["write"] && conf.IsDelegate(u.Username))
+		return u.Admin || (n.Acl.OwnedBy(u) && u.Uuid != "public") || (n.Acl.CheckUser(u)["write"] && conf.IsDelegate(u.Username))
 	}
 	mayChangeUploaded := mayReplaceUploaded(n)
 	prights := n.Acl.Check("public")
 
 	switch rmeth {
 	case "DELETE":
-		if rights["write"] == false && u.Admin == false && n.Acl.Owner != u.Uuid {
+		if rights["write"] == false && u.Admin == false && !n.Acl.OwnedBy(u) {
 			logger.Error("err@node_Index: (Authenticate) id=" + nid + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return
@@ -143,7 +143,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "GET":
-		if rights["read"] == false && u.Admin == false && n.Acl.Owner != u.Uuid && prights["read"] == false {
+		if rights["read"] == false && u.Admin == false && !n.Acl.OwnedBy(u) && prights["read"] == false {
 			logger.Error("err@node_Index: (Authenticate) id=" + nid + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return
@@ -161,7 +161,7 @@ func IndexTypedRequest(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "PUT": // PUT should be idempotent
-		if rights["write"] == false && u.Admin == false && n.Acl.Owner != u.Uuid {
+		if rights["write"] == false && u.Admin == false && !n.Acl.OwnedBy(u) {
 			logger.Error("err@node_Index: (Authenticate) id=" + nid + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return

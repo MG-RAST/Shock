@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"os"
-	"path/filepath"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -16,11 +16,11 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/auth"
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
-	"github.com/MG-RAST/Shock/shock-server/ui"
 	ncon "github.com/MG-RAST/Shock/shock-server/controller/node"
 	acon "github.com/MG-RAST/Shock/shock-server/controller/node/acl"
 	icon "github.com/MG-RAST/Shock/shock-server/controller/node/index"
 	pcon "github.com/MG-RAST/Shock/shock-server/controller/preauth"
+	ucon "github.com/MG-RAST/Shock/shock-server/controller/user"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/location"
@@ -31,6 +31,7 @@ import (
 	"github.com/MG-RAST/Shock/shock-server/request"
 	"github.com/MG-RAST/Shock/shock-server/responder"
 	"github.com/MG-RAST/Shock/shock-server/types"
+	"github.com/MG-RAST/Shock/shock-server/ui"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/MG-RAST/Shock/shock-server/util"
 	"github.com/MG-RAST/Shock/shock-server/versions"
@@ -171,6 +172,11 @@ func newRouter() chi.Router {
 	router.HandleFunc("/node/{nid}/restore/{val}", node.RestoreRequest)
 	router.HandleFunc("/node/{nid}/restore/", node.RestoreRequest)
 	router.HandleFunc("/node/{nid}/undelete", node.UndeleteRequest)
+	if conf.AUTH_ACCOUNT_LINKS {
+		router.Get("/user", ucon.Self)
+		router.Post("/user/links", ucon.AddLink)
+		router.Delete("/user/links/{username}", ucon.RemoveLink)
+	}
 	router.HandleFunc("/location/{loc}/{function}", location.LocRequest)
 	router.HandleFunc("/types/{type}/{function}/", types.TypeRequest)
 

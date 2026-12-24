@@ -141,9 +141,9 @@ func (cr *NodeController) Create(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				// check ACLs
-				rights := n.Acl.Check(u.Uuid)
+				rights := n.Acl.CheckUser(u)
 				prights := n.Acl.Check("public")
-				if rights["read"] == false && u.Admin == false && n.Acl.Owner != u.Uuid && prights["read"] == false {
+				if rights["read"] == false && u.Admin == false && !n.Acl.OwnedBy(u) && prights["read"] == false {
 					logger.Error("err@node_Create: (download_url) (Authenticate) id=" + id + ": " + e.UnAuth)
 					responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 					return

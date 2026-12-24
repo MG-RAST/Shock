@@ -102,7 +102,7 @@ func TestCORSHeaders(t *testing.T) {
 	assert.Equal(t, "https://app.example.org", resp.Header.Get("Access-Control-Allow-Origin"))
 	assert.Equal(t, "Origin", resp.Header.Get("Vary"))
 	assert.Equal(t, "POST, GET, PUT, DELETE, OPTIONS", resp.Header.Get("Access-Control-Allow-Methods"))
-	assert.Equal(t, "Authorization", resp.Header.Get("Access-Control-Allow-Headers"))
+	assert.Equal(t, "Authorization, Link-Authorization", resp.Header.Get("Access-Control-Allow-Headers"))
 	// Note: "Connection: close" is a hop-by-hop header removed by Go's HTTP transport,
 	// so we verify it's set by testing with httptest.ResponseRecorder instead.
 

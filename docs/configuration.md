@@ -75,6 +75,9 @@ Changes from the parser used before Shock switched to go-ini:
 | basic | bool | false | Enable basic authentication |
 | bvbrc | bool | false | Accept signed BV-BRC tokens (`Authorization: OAuth\|Bearer <token>`) |
 | bvbrc_issuers | string | the two production servers | Comma-separated https key URLs whose BV-BRC tokens are accepted. The BV-BRC alpha and beta servers are not accepted unless listed here, e.g. on a development server. With `bvbrc=true` an empty list or an invalid URL stops the server at start |
+| oidc_providers | string | "" | OpenID Connect providers whose ID tokens are accepted: comma-separated `<label> <issuer URL> <client id> [<client id> ...]` entries, e.g. `google https://accounts.google.com 1234.apps.googleusercontent.com`. See [Authorization](API/Authorization.md) |
+| oidc_signup | bool | false | Let every account of an oidc provider log in. When off, only accounts that have a user record here can: those granted access to a node, or linked to another account |
+| account_links | bool | false | Let users link several logins to one account (`/user/links`) |
 | globus_token_url | string | "" | Globus token URL for authentication |
 | globus_profile_url | string | "" | Globus profile URL for authentication |
 | oauth_urls | string | "" | Comma-separated list of OAuth URLs |
