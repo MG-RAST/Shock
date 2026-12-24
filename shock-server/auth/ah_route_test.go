@@ -72,10 +72,18 @@ func TestAhOwnedCredentialNotPassedOn(t *testing.T) {
 	conf.OAUTH_DEFAULT = oauthSrv.URL
 	conf.AUTH_SERVICE_TOKENS_FILE = tokens
 	conf.AUTH_GLOBUS_TOKEN_URL, conf.AUTH_GLOBUS_PROFILE_URL = "", ""
-	bvbrc.SetVerifier(bvbrc.NewVerifier(bvbrc.WithAllowlist(keyURL)))
+	oldIssuers := conf.AUTH_BVBRC_ISSUERS
+	t.Cleanup(func() { conf.AUTH_BVBRC_ISSUERS = oldIssuers })
+	conf.AUTH_BVBRC_ISSUERS = ""
+	if err := Initialize(); err == nil {
+		t.Fatal("Initialize accepted bvbrc=true without an issuer")
+	}
+	conf.AUTH_BVBRC_ISSUERS = "https://user.bv-brc.org/public_key"
 	if err := Initialize(); err != nil {
 		t.Fatal(err)
 	}
+	// Initialize sets the configured issuers; the test needs its local one
+	bvbrc.SetVerifier(bvbrc.NewVerifier(bvbrc.WithAllowlist(keyURL)))
 	mongoDown := false
 	user.MockSetMongoInfo = func(u *user.User) error {
 		if mongoDown {

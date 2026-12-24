@@ -64,6 +64,9 @@ func Initialize() error {
 		authMethods = append(authMethods, exclusive(service.Auth))
 	}
 	if conf.AUTH_BVBRC {
+		if err := bvbrc.SetIssuers(conf.AUTH_BVBRC_ISSUERS); err != nil {
+			return err
+		}
 		authMethods = append(authMethods, exclusive(bvbrc.Auth))
 	}
 	if len(conf.AUTH_OAUTH) > 0 {
