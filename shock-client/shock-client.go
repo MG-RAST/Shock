@@ -98,10 +98,7 @@ func main() {
 			exitError("not linked")
 		}
 		if account, err = client.LinkLogin(ctx, l.Token); err != nil {
-			var ae *sc.APIError
-			if errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound {
-				err = errors.New("this server does not link logins (account_links is off)")
-			}
+			err = linkError(err)
 			break
 		}
 		if err = keepLogin(host, l); err == nil {

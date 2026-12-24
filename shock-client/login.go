@@ -21,6 +21,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	sc "github.com/MG-RAST/Shock/clients/shock-go"
 )
 
 // Login with an OpenID Connect provider such as Google, as described for
@@ -460,4 +462,14 @@ func confirm(question string) bool {
 	fmt.Fscanln(os.Stdin, &answer)
 	answer = strings.ToLower(answer)
 	return answer == "y" || answer == "yes"
+}
+
+// linkError explains the answer of a server without account_links: to Shock an
+// unknown path is a bad request.
+func linkError(err error) error {
+	var ae *sc.APIError
+	if errors.As(err, &ae) && (ae.StatusCode == http.StatusBadRequest || ae.StatusCode == http.StatusNotFound) {
+		return fmt.Errorf("%w\nThis server probably does not link logins (account_links is off)", err)
+	}
+	return err
 }

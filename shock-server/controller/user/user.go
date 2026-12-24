@@ -8,6 +8,7 @@ import (
 	"net/url"
 
 	"github.com/MG-RAST/Shock/shock-server/auth"
+	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
@@ -30,10 +31,13 @@ type account struct {
 }
 
 func respondAccount(w http.ResponseWriter, r *http.Request, u *user.User) {
-	linked, err := user.LinkedLogins(u.Uuid)
-	if err != nil {
-		respondFailure(w, r, err)
-		return
+	var linked user.Users
+	if conf.AUTH_ACCOUNT_LINKS { // else links have no effect
+		var err error
+		if linked, err = user.LinkedLogins(u.Uuid); err != nil {
+			respondFailure(w, r, err)
+			return
+		}
 	}
 	a := account{Uuid: u.Uuid, Username: u.Username, Fullname: u.Fullname, Admin: u.Admin, Linked: []string{}}
 	for _, l := range linked {

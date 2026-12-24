@@ -274,3 +274,8 @@ func TestLoginServerMustBeNamed(t *testing.T) {
 	assert.NoError(t, flags.Parse([]string{"--shock_url=http://localhost:7445"}))
 	assert.NoError(t, loginServer("http://localhost:7445"))
 }
+
+func TestLinkError(t *testing.T) {
+	assert.ErrorContains(t, linkError(&sc.APIError{StatusCode: 400}), "account_links")
+	assert.NotContains(t, linkError(&sc.APIError{StatusCode: 409}).Error(), "account_links")
+}
