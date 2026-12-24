@@ -170,6 +170,9 @@ func (c *Client) setAuth(req *http.Request) {
 	if c.token != "" {
 		req.Header.Set("Authorization", c.authType+" "+c.token)
 	}
+	if c.linkToken != "" {
+		req.Header.Set("Link-Authorization", "Bearer "+c.linkToken)
+	}
 }
 
 // buildURL constructs a full URL from base + path + query params. A path in

@@ -55,11 +55,31 @@ oidc_providers=google https://accounts.google.com 1234.apps.googleusercontent.co
 
     curl -H "Authorization: Bearer $ID_TOKEN" ...
 
-* The client (web page, command-line tool) does the login with the provider and sends the **ID token**, not the access token. Shock has no login page. The client is also the one to check the `nonce`.
+* The client (`shock-client`, see below, or a web page) does the login with the provider and sends the **ID token**, not the access token. Shock has no login page. The client is also the one to check the `nonce`.
 * The token must be made for one of the configured client ids and for nothing else (`aud`, `azp`), be signed with RS256 by the provider, and not be expired. Shock checks it with the provider's public keys; the token is not sent anywhere. Known keys are used for up to 48 hours while the provider cannot be reached.
 * The user is named `<sub>@<label>`, e.g. `110169484474386276334@google`. `sub` is the provider's permanent id of the account; email addresses are not used. No other auth method can log in a name ending in `@<label>`, so do not change a label once it is in use.
 * By default only accounts with a user record here can log in: one that was granted access to a node under that name, or one that was linked to another account (also after the link was removed). `oidc_signup=true` admits every account of the provider, and for Google that is anybody.
 * An issuer with `http://` is accepted only on a loopback address, for tests.
+
+## Logging in with shock-client
+
+`shock-client` does the login in the browser and keeps the ID token for its other commands.
+
+1. In the [Google console](https://console.cloud.google.com/auth/clients) create a client of type **Desktop app**, add its client id to `oidc_providers`, and give the users its JSON file. They save it as `client.json` in the `shock-client` directory of their configuration directory (Linux: `~/.config`, macOS: `~/Library/Application Support`) or name it with `--client_file`. For another provider write `{"issuer": "https://...", "client_id": "...", "client_secret": "..."}`; the provider must accept `http://127.0.0.1:<any port>/callback` as redirect URI and support PKCE.
+2. Log in:
+
+```bash
+export SHOCK_URL=https://shock.example.org:7446
+shock-client link --token_file=bvbrc-token   # once: log in with Google and link that login to the BV-BRC account
+shock-client login                           # from then on
+shock-client whoami
+shock-client logout
+```
+
+* The login is valid for as long as the ID token, with Google one hour; there is no renewal without the browser. It is kept in `login.json` in the same directory, readable by the user only, and is sent only to the server it was made for.
+* `logout` removes the file. The ID token itself stays valid until it ends.
+* The browser must run on the same machine. When working over ssh, choose a port with `--login_port=8400 --no_browser`, connect with `ssh -L 8400:127.0.0.1:8400 ...`, and open the address that is shown in the local browser.
+* The secret of a Desktop app client is not confidential according to Google, but do not publish the file without need.
 
 # Linked accounts
 
