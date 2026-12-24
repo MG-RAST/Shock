@@ -173,8 +173,8 @@ func newRouter() chi.Router {
 	router.HandleFunc("/node/{nid}/restore/{val}", node.RestoreRequest)
 	router.HandleFunc("/node/{nid}/restore/", node.RestoreRequest)
 	router.HandleFunc("/node/{nid}/undelete", node.UndeleteRequest)
+	router.Get("/user", ucon.Self)
 	if conf.AUTH_ACCOUNT_LINKS {
-		router.Get("/user", ucon.Self)
 		router.Post("/user/links", ucon.AddLink)
 		router.Delete("/user/links/{username}", ucon.RemoveLink)
 	}

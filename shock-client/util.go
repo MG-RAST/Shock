@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"math/rand"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -62,20 +64,35 @@ func exitOutput(v interface{}) {
 	os.Exit(0)
 }
 
-func getUserInfo() (host string, tkn string, br string) {
+func getUserInfo(command string) (host string, tkn string, br string) {
 	// set from env if exists
 	if os.Getenv("SHOCK_URL") != "" {
 		shock_url = os.Getenv("SHOCK_URL")
 	}
-	if token == "" {
+	if token == "" && tokenFile == "" {
 		token = os.Getenv("TOKEN")
 	}
-	if os.Getenv("BEARER") != "" {
+	bearerSet := os.Getenv("BEARER") != ""
+	if bearerSet {
 		bearer = os.Getenv("BEARER")
 	}
+	flags.Visit(func(f *flag.Flag) { bearerSet = bearerSet || f.Name == "bearer" })
 	host = shock_url
 	tkn = token
 	br = bearer
+	if tkn == "" && tokenFile != "" {
+		b, err := os.ReadFile(tokenFile)
+		if err != nil {
+			exitError(err.Error())
+		}
+		if tkn = strings.TrimSpace(string(b)); tkn == "" {
+			exitError(tokenFile + " is empty")
+		}
+	}
+	// "mgrast" is no scheme of the logins that can be linked
+	if !bearerSet && (tokenFile != "" && token == "" || command == "link") {
+		br = "OAuth"
+	}
 	return
 }
 

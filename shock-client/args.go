@@ -22,6 +22,7 @@ var (
 	attrQuery   arrayFlags
 	bearer      string
 	chunk       string
+	clientFile  string
 	column      int
 	compression string
 	copy        string
@@ -36,7 +37,9 @@ var (
 	index       string
 	length      int
 	limit       int
+	loginPort   int
 	md5sum      bool
+	noBrowser   bool
 	offset      int
 	order       string
 	otherQuery  arrayFlags
@@ -48,6 +51,7 @@ var (
 	seek        int
 	shock_url   string
 	token       string
+	tokenFile   string
 	unexpire    bool
 	virtual     string
 )
@@ -57,6 +61,9 @@ const USAGE = `Usage: shock-client <command> [options...] [args..]
 Global Options:
     --shock_url=<url>           URL of shock-server, default is http://localhost:7445, or env SHOCK_URL
     --token=<s>                 User token for authorization, or env TOKEN
+    --token_file=<p>            File with the user token; it is sent as 'OAuth' unless --bearer or env BEARER is set
+                                (so is any token used with the link command)
+                                Note: without a token, the login saved by the login command is used
     --bearer=<s>                Bearer token, default is 'mgrast', or env BEARER
     --output=<p>                File to write ouput too, default is stdout
     --pretty                    JSON output is pretty-print format, default is condensed
@@ -65,6 +72,28 @@ Global Options:
 Commands:
 
 help / --help / -h              This help message
+
+login [options...]
+    Note: logs in with Google or another OpenID Connect provider in the browser and
+          saves the login for this shock-server, for about an hour;
+          the server must be named with --shock_url or env SHOCK_URL
+    --client_file=<p>           JSON file of the "Desktop app" client from the Google console,
+                                default is client.json in the shock-client configuration directory
+    --login_port=<i>            Local port the browser is sent back to, default is any free one
+    --no_browser                Only show the address of the login page
+
+logout
+    Note: removes the saved login
+
+whoami
+    Note: shows your account and the logins linked to it
+
+link [options...]
+    Note: logs in like the login command and links that login to the account of the user token
+          given with --token_file, --token or env TOKEN; options are the same as for login
+
+unlink <username>
+    Note: separates a linked login from your account
 
 info
     Note: returns shock-server info from base url
@@ -156,6 +185,7 @@ func setFlags() (flags *flag.FlagSet) {
 	flags.Var(&attrQuery, "attribute", "")
 	flags.StringVar(&bearer, "bearer", "mgrast", "")
 	flags.StringVar(&chunk, "chunk", "", "")
+	flags.StringVar(&clientFile, "client_file", "", "")
 	flags.IntVar(&column, "column", 0, "")
 	flags.StringVar(&compression, "compression", "", "")
 	flags.StringVar(&copy, "copy", "", "")
@@ -170,7 +200,9 @@ func setFlags() (flags *flag.FlagSet) {
 	flags.StringVar(&index, "index", "", "")
 	flags.IntVar(&length, "length", 0, "")
 	flags.IntVar(&limit, "limit", 0, "")
+	flags.IntVar(&loginPort, "login_port", 0, "")
 	flags.BoolVar(&md5sum, "md5", false, "")
+	flags.BoolVar(&noBrowser, "no_browser", false, "")
 	flags.IntVar(&offset, "offset", 0, "")
 	flags.StringVar(&order, "order", "", "")
 	flags.Var(&otherQuery, "other", "")
@@ -182,6 +214,7 @@ func setFlags() (flags *flag.FlagSet) {
 	flags.IntVar(&seek, "seek", -1, "")
 	flags.StringVar(&shock_url, "shock_url", "http://localhost:7445", "")
 	flags.StringVar(&token, "token", "", "")
+	flags.StringVar(&tokenFile, "token_file", "", "")
 	flags.BoolVar(&unexpire, "unexpire", false, "")
 	flags.StringVar(&virtual, "virtual", "", "")
 	return

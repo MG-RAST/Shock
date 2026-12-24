@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strconv"
 
@@ -25,12 +27,88 @@ func main() {
 	flags.Parse(os.Args[2:])
 	args := flags.Args()
 
-	host, tkn, br := getUserInfo()
+	host, tkn, br := getUserInfo(command)
+	switch command {
+	case "login", "link":
+		if err := loginServer(host); err != nil {
+			exitError(err.Error())
+		}
+	case "logout":
+	default:
+		if tkn == "" {
+			saved, err := loadLogin(host)
+			if err != nil {
+				exitError(err.Error())
+			}
+			if saved != "" {
+				tkn, br = saved, "Bearer"
+			}
+		}
+	}
+	// flags after an argument are not read: "unlink NAME --token_file=..."
+	// would act for another account
+	most := map[string]int{"login": 0, "logout": 0, "whoami": 0, "link": 0, "unlink": 1}
+	if n, ok := most[command]; ok && len(args) > n {
+		exitError("too many arguments; options go before them")
+	}
 	client = sc.New(host, sc.WithToken(tkn), sc.WithAuthType(br), sc.WithDebug(debug))
 	ctx := context.Background()
 
 	var err error
 	switch command {
+	case "login":
+		var l idLogin
+		if l, err = startLogin(ctx); err != nil {
+			break
+		}
+		client = sc.New(host, sc.WithToken(l.Token), sc.WithAuthType("Bearer"), sc.WithDebug(debug))
+		var account *sc.Account
+		if account, err = client.GetAccount(ctx); err == nil {
+			if err = keepLogin(host, l); err == nil {
+				exitOutput(&account)
+			}
+			break
+		}
+		var ae *sc.APIError
+		if errors.As(err, &ae) && (ae.StatusCode == http.StatusUnauthorized || ae.StatusCode == http.StatusBadRequest) {
+			err = fmt.Errorf("%w\nYou logged in as %s, but this server does not accept that login. If it is new here, link it to your account with \"shock-client link\"", err, l.Name)
+		}
+	case "logout":
+		err = deleteLogin()
+	case "whoami":
+		var account *sc.Account
+		if account, err = client.GetAccount(ctx); err == nil {
+			exitOutput(&account)
+		}
+	case "link":
+		if tkn == "" {
+			exitError("missing the token of your main account: --token_file, --token or env TOKEN")
+		}
+		// find out about a bad token before the browser opens
+		var account *sc.Account
+		if account, err = client.GetAccount(ctx); err != nil {
+			break
+		}
+		var l idLogin
+		if l, err = startLogin(ctx); err != nil {
+			break
+		}
+		// the last chance to notice a login that is not one's own
+		if !confirm(fmt.Sprintf("Give the login %s full access to the account %q?", l.Name, account.Username)) {
+			exitError("not linked")
+		}
+		if account, err = client.LinkLogin(ctx, l.Token); err != nil {
+			err = linkError(err)
+			break
+		}
+		if err = keepLogin(host, l); err == nil {
+			exitOutput(&account)
+		}
+	case "unlink":
+		if len(args) < 1 {
+			exitError("missing required username")
+		}
+		err = client.UnlinkLogin(ctx, args[0])
 	case "info":
 		var info *sc.ServerInfo
 		info, err = client.ServerInfo(ctx)

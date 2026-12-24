@@ -12,6 +12,7 @@ type Client struct {
 	authType   string
 	httpClient *http.Client
 	debug      bool
+	linkToken  string // see LinkLogin
 }
 
 // Option configures a Client.
