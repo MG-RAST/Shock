@@ -73,6 +73,8 @@ Changes from the parser used before Shock switched to go-ini:
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | basic | bool | false | Enable basic authentication |
+| bvbrc | bool | false | Accept signed BV-BRC tokens (`Authorization: OAuth\|Bearer <token>`) |
+| bvbrc_issuers | string | the two production servers | Comma-separated https key URLs whose BV-BRC tokens are accepted. The BV-BRC alpha and beta servers are not accepted unless listed here, e.g. on a development server. With `bvbrc=true` an empty list or an invalid URL stops the server at start |
 | globus_token_url | string | "" | Globus token URL for authentication |
 | globus_profile_url | string | "" | Globus profile URL for authentication |
 | oauth_urls | string | "" | Comma-separated list of OAuth URLs |

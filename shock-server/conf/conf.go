@@ -150,6 +150,7 @@ var (
 
 	// BV-BRC tokens and Shock-local service accounts
 	AUTH_BVBRC               bool
+	AUTH_BVBRC_ISSUERS       string // comma-separated key URLs whose tokens are accepted
 	AUTH_SERVICE_TOKENS_FILE string
 
 	// Default Chunksize for size virtual index
@@ -396,7 +397,7 @@ func Bool(s string) bool {
 func Print() {
 	fmt.Printf("####### Anonymous ######\nread:\t%v\nwrite:\t%v\ndelete:\t%v\n\n", ANON_READ, ANON_WRITE, ANON_DELETE)
 	if AUTH_BVBRC || AUTH_SERVICE_TOKENS_FILE != "" {
-		fmt.Printf("##### Auth #####\nbvbrc:\t%v\nservice_tokens_file:\t%s\n\n", AUTH_BVBRC, AUTH_SERVICE_TOKENS_FILE)
+		fmt.Printf("##### Auth #####\nbvbrc:\t%v\nbvbrc_issuers:\t%s\nservice_tokens_file:\t%s\n\n", AUTH_BVBRC, AUTH_BVBRC_ISSUERS, AUTH_SERVICE_TOKENS_FILE)
 	}
 	if (AUTH_GLOBUS_TOKEN_URL != "" && AUTH_GLOBUS_PROFILE_URL != "") || len(AUTH_OAUTH) > 0 {
 		fmt.Printf("##### Auth #####\n")
@@ -473,6 +474,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	// Auth
 	c_store.AddBool(&AUTH_BASIC, false, "Auth", "basic", "", "")
 	c_store.AddBool(&AUTH_BVBRC, false, "Auth", "bvbrc", "", "accept signed BV-BRC tokens (Authorization: OAuth|Bearer <token>)")
+	c_store.AddString(&AUTH_BVBRC_ISSUERS, "https://user.patricbrc.org/public_key,https://user.bv-brc.org/public_key", "Auth", "bvbrc_issuers", "", "comma-separated https key URLs (SigningSubject) whose BV-BRC tokens are accepted; the default is the production servers, without the alpha and beta ones")
 	c_store.AddString(&AUTH_SERVICE_TOKENS_FILE, "", "Auth", "service_tokens_file", "", "file of \"<name> <sha256 of secret>\" lines for Shock-local service accounts; mode 0600")
 	c_store.AddString(&AUTH_GLOBUS_TOKEN_URL, "", "Auth", "globus_token_url", "", "")
 	c_store.AddString(&AUTH_GLOBUS_PROFILE_URL, "", "Auth", "globus_profile_url", "", "")

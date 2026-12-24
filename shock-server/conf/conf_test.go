@@ -498,6 +498,7 @@ func TestHardeningDefaults(t *testing.T) {
 	assert.False(t, conf.DOWNLOAD_POST)
 	assert.False(t, conf.DEBUG_PPROF)
 	assert.Equal(t, "", conf.CORS_ORIGINS)
+	assert.Equal(t, "https://user.patricbrc.org/public_key,https://user.bv-brc.org/public_key", conf.AUTH_BVBRC_ISSUERS)
 }
 
 // TestUnknownConfigKeys checks that unknown sections and keys are rejected
