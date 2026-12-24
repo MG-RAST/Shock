@@ -157,7 +157,7 @@ func pavStored(t *testing.T, pid string) *preauth.PreAuth {
 func pavWrite(t *testing.T, nodes []string, creator string) (string, string) {
 	t.Helper()
 	pid := pavTag(t)
-	if _, err := preauth.New(pid, "download", nodes, map[string]string{"filename": "pav.txt"}, creator); err != nil {
+	if _, err := preauth.New(pid, "download", nodes, map[string]string{"filename": "pav.txt"}, creator, ""); err != nil {
 		t.Fatalf("preauth.New: %v", err)
 	}
 	t.Cleanup(func() { preauth.Delete(pid) })

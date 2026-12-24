@@ -22,10 +22,6 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/api/option"
-
-	"cloud.google.com/go/storage"
-
 	"github.com/Azure/azure-storage-blob-go/azblob"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
@@ -977,96 +973,6 @@ func AzureDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
-
-// GCloudStoreDownload support for downloading off https://github.com/daos-stack
-func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.LocationConfig) (err error, md5sum string) {
-
-	itemkey := fmt.Sprintf("%s.data", uuid)
-	indexfile := fmt.Sprintf("%s.idx.zip", uuid) // the zipped contents of the idx directory in S3
-
-	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
-
-	// GCS specific part
-	ctx := context.Background()
-	client, err := storage.NewClient(ctx, option.WithAPIKey(location.SecretKey))
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload)Failed to create GCloud client: %s", err)
-		return
-	}
-
-	//  a Bucket handle
-	bucket := client.Bucket(location.Bucket)
-
-	//	a handle for our file
-	obj := bucket.Object(itemkey)
-
-	// read an object
-	reader, err := obj.NewReader(ctx)
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload)  blob not found: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer reader.Close()
-
-	var dst io.Writer
-	md5h := md5.New()
-	dst = io.MultiWriter(tmpfile, md5h)
-
-	_, err = io.Copy(dst, reader)
-	if err != nil {
-		logger.Debug(3, "(GCloudStoreDownload) error downloading blob: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	// end GCS specific
-	md5sum = fmt.Sprintf("%x", md5h.Sum(nil))
-
-	err = handleDataFile(tmpfile.Name(), uuid, "GCloudStoreDownload")
-	if err != nil {
-		logger.Debug(3, "(GCloudStoreDownload) error moving directory structure and symkink into place for : %s [Err: %s]", uuid, err.Error())
-		return
-	}
-
-	tmpfile.Close()
-
-	// download index files as well
-
-	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
-
-	//	a handle for our file
-	obj = bucket.Object(indexfile)
-
-	// read an object
-	reader, err = obj.NewReader(ctx)
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload) blob not found: %s [Err: %s]", indexfile, err.Error())
-		return
-	}
-	defer reader.Close()
-	_, err = io.Copy(tmpfile, reader)
-	if err != nil {
-		logger.Debug(3, "(GCloudStoreDownload) error downloading blob: %s [Err: %s]", indexfile, err.Error())
-		return
-	}
-
-	err = handleIdxZipFile(tmpfile, uuid, "GCloudStoreDownload")
-	if err != nil {
-		logger.Debug(3, "(GCloudStoreDownload) error moving index structures and symkink into place for : %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	return
-}
 
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************

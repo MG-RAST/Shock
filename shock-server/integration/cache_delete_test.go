@@ -138,8 +138,19 @@ func TestNodeDeleteWithoutCachedCopy(t *testing.T) {
 	assert.False(t, pathExists(nodeCache), "cache node dir removed")
 }
 
-// A copy node takes over the data file of the deleted node; when that file is
-// a symlink into the cache, the cache node dir is pinned and stays.
+// assertHeldForCopy deletes src, whose data file cp uses: src is gone for
+// users, its data stays for cp.
+func assertHeldForCopy(t *testing.T, dataDir, src, cp string) {
+	t.Helper()
+	prB4Fatal(t, assert.Equal(t, http.StatusOK, deleteStatus(t, user1Auth, src)))
+	assert.Equal(t, http.StatusNotFound, parseStandardResponse(t, doRequest(t, "GET", "/node/"+src, user1Auth, nil, "")).Status, "deleted node is hidden")
+	assert.True(t, pathExists(prB4NodeDir(dataDir, src)), "data node dir kept for the copy node")
+	assert.False(t, pathExists(filepath.Join(prB4NodeDir(dataDir, cp), cp+".data")), "nothing handed over")
+	assert.Equal(t, http.StatusOK, parseStandardResponse(t, doRequest(t, "GET", "/node/"+cp, user1Auth, nil, "")).Status, "copy node still answers")
+}
+
+// Deleting a node whose data file a copy node uses keeps the file, also when
+// it is a symlink into the cache.
 func TestNodeDeleteKeepsCacheDirOfCopyNode(t *testing.T) {
 	dataDir, cacheDir := cacheDirs(t)
 	content := []byte("shared by a copy node")
@@ -148,47 +159,11 @@ func TestNodeDeleteKeepsCacheDirOfCopyNode(t *testing.T) {
 	cp := prB4Create(t, user1Auth, "", nil, nil, map[string]string{"copy_data": src})
 	cleanupNode(t, user1Auth, cp)
 
-	prB4Fatal(t, assert.True(t, pathExists(filepath.Join(nodeCache, src+".data")), "cache node dir exists before the delete"))
-	prB4Fatal(t, assert.Equal(t, http.StatusOK, deleteStatus(t, user1Auth, src)))
-	assert.False(t, pathExists(prB4NodeDir(dataDir, src)), "data node dir removed")
-	assert.True(t, pathExists(filepath.Join(nodeCache, src+".data")), "cache node dir kept for the copy node")
-	// the server itself pinned the directory this test looks at
-	assert.True(t, pathExists(filepath.Join(nodeCache, ".shock-keep")), "pin marker written by the server")
-	cpData := filepath.Join(prB4NodeDir(dataDir, cp), cp+".data")
-	assert.True(t, linksInto(cpData, nodeCache), "copy node took over the symlink into the cache dir")
-
+	assertHeldForCopy(t, dataDir, src, cp)
+	assert.True(t, pathExists(filepath.Join(nodeCache, src+".data")), "cached data file kept for the copy node")
 	status, body := download(t, user1Auth, cp)
 	assert.Equal(t, http.StatusOK, status)
 	assert.Equal(t, content, body, "copy node still readable")
-}
-
-// If the cache node dir cannot be pinned, the delete is refused before
-// anything changes: the node, its data link and the copy node stay intact.
-func TestNodeDeleteAbortsWhenPinFails(t *testing.T) {
-	dataDir, cacheDir := cacheDirs(t)
-	content := []byte("pin must succeed first")
-	src := newCacheNode(t, dataDir, "src.txt", content)
-	nodeCache := moveToCache(t, dataDir, cacheDir, src)
-	cp := prB4Create(t, user1Auth, "", nil, nil, map[string]string{"copy_data": src})
-	cleanupNode(t, user1Auth, cp)
-	// read-only cache node dir: the server cannot write the pin marker
-	prB4Fatal(t, assert.NoError(t, os.Chmod(nodeCache, 0500)))
-	t.Cleanup(func() { os.Chmod(nodeCache, 0700) })
-	if f, err := os.Create(filepath.Join(nodeCache, "probe")); err == nil {
-		f.Close()
-		os.Remove(filepath.Join(nodeCache, "probe"))
-		t.Skip("running as a user that ignores directory permissions")
-	}
-
-	assert.NotEqual(t, http.StatusOK, deleteStatus(t, user1Auth, src), "delete refused")
-	srcData := filepath.Join(prB4NodeDir(dataDir, src), src+".data")
-	assert.True(t, linksInto(srcData, nodeCache), "source data link untouched")
-	assert.False(t, pathExists(filepath.Join(nodeCache, ".shock-keep")))
-	for _, id := range []string{src, cp} {
-		status, body := download(t, user1Auth, id)
-		assert.Equal(t, http.StatusOK, status, id)
-		assert.Equal(t, content, body, id)
-	}
 }
 
 // evict removes the node's cached copy the way the cache reaper does: the data
@@ -199,25 +174,10 @@ func evict(t *testing.T, dataDir, cacheDir, id string) {
 	prB4Fatal(t, assert.NoError(t, os.Remove(filepath.Join(prB4NodeDir(cacheDir, id), id+".data"))))
 }
 
-// assertDeleteRefusedDataMissing checks that DELETE of id is refused with 409
-// because its data file, used by copy nodes, is missing.
-func assertDeleteRefusedDataMissing(t *testing.T, id string) {
-	t.Helper()
-	rep := nodesB4Do(t, "DELETE", "/node/"+id, user1Auth, nil, nil)
-	assert.Equal(t, http.StatusConflict, rep.HTTP, "delete refused")
-	assert.Equal(t, http.StatusConflict, rep.Status)
-	if assert.Len(t, rep.Errors, 1) {
-		assert.Contains(t, rep.Errors[0], "node "+id+" not deleted: data file ")
-		assert.Contains(t, rep.Errors[0], "missing (evicted?), used by 1 node(s)")
-		assert.Contains(t, rep.Errors[0], "read it once (GET ?download) and retry")
-	}
-}
-
 // The data file of a node with a copy node was evicted and cannot be fetched
-// again (the node has no location): the delete is refused with 409 before
-// anything changes (Delete does not download), the server keeps serving
-// requests.
-func TestNodeDeleteRefusedWhenEvictedDataOfCopyCannotBeRestored(t *testing.T) {
+// again (the node has no location). The delete does not need the file; reading
+// the copy node fails cleanly.
+func TestNodeDeleteWithCopyAndEvictedData(t *testing.T) {
 	dataDir, cacheDir := cacheDirs(t)
 	src := newCacheNode(t, dataDir, "src.txt", []byte("evicted, not refetchable"))
 	moveToCache(t, dataDir, cacheDir, src)
@@ -225,17 +185,9 @@ func TestNodeDeleteRefusedWhenEvictedDataOfCopyCannotBeRestored(t *testing.T) {
 	cleanupNode(t, user1Auth, cp)
 	evict(t, dataDir, cacheDir, src)
 
-	assertDeleteRefusedDataMissing(t, src)
-	sr := parseStandardResponse(t, doRequest(t, "GET", "/node/"+src, user1Auth, nil, ""))
-	assert.Equal(t, http.StatusOK, sr.Status, "node still in the database")
-	assert.True(t, pathExists(prB4NodeDir(dataDir, src)), "data node dir kept")
-	assert.False(t, pathExists(filepath.Join(prB4NodeDir(cacheDir, src), ".shock-keep")), "nothing pinned")
-	assert.False(t, pathExists(filepath.Join(prB4NodeDir(dataDir, cp), cp+".data")), "nothing handed over")
-	// the copy node's data cannot be fetched either, but the request fails cleanly
+	assertHeldForCopy(t, dataDir, src, cp)
 	status, _ := download(t, user1Auth, cp)
-	assert.NotEqual(t, http.StatusOK, status)
-	sr = parseStandardResponse(t, doRequest(t, "GET", "/node/"+cp, user1Auth, nil, ""))
-	assert.Equal(t, http.StatusOK, sr.Status, "server still answers")
+	assert.GreaterOrEqual(t, status, http.StatusInternalServerError, "clean failure")
 }
 
 // An older delete moved a node's cache link to a copy node without a pin and
@@ -262,21 +214,17 @@ func TestNodeDeleteLeavesCacheDirTakenOverWithoutPin(t *testing.T) {
 	assert.Equal(t, content, body, "other node still readable")
 }
 
-// A node with a copy node whose data file is missing outside the cache (e.g.
-// removed by hand) is not deleted either: 409, nothing changes.
-func TestNodeDeleteRefusedWhenDataOfCopyMissing(t *testing.T) {
+// The same with a data file missing outside the cache (e.g. removed by hand).
+func TestNodeDeleteWithCopyAndMissingData(t *testing.T) {
 	dataDir, _ := cacheDirs(t)
 	src := newCacheNode(t, dataDir, "src.txt", []byte("data file removed"))
 	cp := prB4Create(t, user1Auth, "", nil, nil, map[string]string{"copy_data": src})
 	cleanupNode(t, user1Auth, cp)
-	srcData := filepath.Join(prB4NodeDir(dataDir, src), src+".data")
-	prB4Fatal(t, assert.NoError(t, os.Remove(srcData)))
+	prB4Fatal(t, assert.NoError(t, os.Remove(filepath.Join(prB4NodeDir(dataDir, src), src+".data"))))
 
-	assertDeleteRefusedDataMissing(t, src)
-	sr := parseStandardResponse(t, doRequest(t, "GET", "/node/"+src, user1Auth, nil, ""))
-	assert.Equal(t, http.StatusOK, sr.Status, "node still in the database")
-	assert.True(t, pathExists(prB4NodeDir(dataDir, src)), "data node dir kept")
-	assert.False(t, pathExists(filepath.Join(prB4NodeDir(dataDir, cp), cp+".data")), "nothing handed over")
+	assertHeldForCopy(t, dataDir, src, cp)
+	status, _ := download(t, user1Auth, cp)
+	assert.GreaterOrEqual(t, status, http.StatusInternalServerError, "clean failure")
 }
 
 // POST copy_data from a node whose cached copy was evicted and cannot be

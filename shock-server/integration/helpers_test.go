@@ -107,10 +107,13 @@ type preAuthResponseData struct {
 }
 
 func TestMain(m *testing.M) {
-	// 1. Get server URL from env (set by docker-compose)
+	// 1. Get server URL from env (set by docker-compose). There is no default:
+	// the tests create and delete nodes, and a server on this host's usual
+	// port may be a production one.
 	serverURL = os.Getenv("SHOCK_SERVER_URL")
 	if serverURL == "" {
-		serverURL = "http://localhost:7445"
+		fmt.Fprintln(os.Stderr, "ERROR: SHOCK_SERVER_URL is not set (URL of a test server)")
+		os.Exit(1)
 	}
 
 	// 2. Wait for server to be ready (poll GET / up to 30s)
