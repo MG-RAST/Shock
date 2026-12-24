@@ -22,10 +22,6 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/api/option"
-
-	"cloud.google.com/go/storage"
-
 	"github.com/Azure/azure-storage-blob-go/azblob"
 
 	"github.com/MG-RAST/Shock/shock-server/cache"
@@ -992,38 +988,15 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	defer tmpfile.Close()
 	defer os.Remove(tmpfile.Name())
 
-	// GCS specific part
-	ctx := context.Background()
-	client, err := storage.NewClient(ctx, option.WithAPIKey(location.SecretKey))
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload)Failed to create GCloud client: %s", err)
-		return
-	}
-
-	//  a Bucket handle
-	bucket := client.Bucket(location.Bucket)
-
-	//	a handle for our file
-	obj := bucket.Object(itemkey)
-
-	// read an object
-	reader, err := obj.NewReader(ctx)
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload)  blob not found: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer reader.Close()
-
 	var dst io.Writer
 	md5h := md5.New()
 	dst = io.MultiWriter(tmpfile, md5h)
 
-	_, err = io.Copy(dst, reader)
+	err = gcsFetch(context.Background(), location.Bucket, itemkey, location.SecretKey, dst)
 	if err != nil {
-		logger.Debug(3, "(GCloudStoreDownload) error downloading blob: %s [Err: %s]", uuid, err.Error())
+		logger.Errorf("(GCloudStoreDownload) error downloading blob: %s [Err: %s]", uuid, err.Error())
 		return
 	}
-	// end GCS specific
 	md5sum = fmt.Sprintf("%x", md5h.Sum(nil))
 
 	err = handleDataFile(tmpfile.Name(), uuid, "GCloudStoreDownload")
@@ -1044,19 +1017,9 @@ func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.Locatio
 	defer tmpfile.Close()
 	defer os.Remove(tmpfile.Name())
 
-	//	a handle for our file
-	obj = bucket.Object(indexfile)
-
-	// read an object
-	reader, err = obj.NewReader(ctx)
+	err = gcsFetch(context.Background(), location.Bucket, indexfile, location.SecretKey, tmpfile)
 	if err != nil {
-		logger.Errorf("(GCloudStoreDownload) blob not found: %s [Err: %s]", indexfile, err.Error())
-		return
-	}
-	defer reader.Close()
-	_, err = io.Copy(tmpfile, reader)
-	if err != nil {
-		logger.Debug(3, "(GCloudStoreDownload) error downloading blob: %s [Err: %s]", indexfile, err.Error())
+		logger.Errorf("(GCloudStoreDownload) error downloading blob: %s [Err: %s]", indexfile, err.Error())
 		return
 	}
 
