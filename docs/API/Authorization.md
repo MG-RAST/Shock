@@ -23,6 +23,27 @@ TODO: add documentation
 
 
 
+# Service accounts
+
+`[Auth] service_tokens_file` names a file (mode 0600) with the keys of other services, one per line:
+
+```
+# <name> <sha256 of the secret, 64 hex digits> [from=<address or network>,...]
+gowe      <sha256>
+ragstack  <sha256>  from=10.1.2.3,10.7.0.0/16
+ragstack  <sha256>
+```
+
+    # a new secret; the service sends it as "Authorization: Bearer <secret>"
+    (umask 077; printf 'shocksvc_%s' "$(openssl rand -hex 32)" > gowe.secret)
+    sha256sum < gowe.secret
+
+* The file is read again within about 20 seconds of a change, without a restart. Removing a line ends the use of that key; transfers already running go on. Replace the file in one step (write a new one, then `mv`). If the new file has an error or is missing, **the keys in force stay valid** and the error is logged every minute until it is corrected.
+* A name can have several keys, so a key can be replaced without an interruption: add the new one, change the service, remove the old one.
+* With `from=` a key works only from those addresses. Behind a reverse proxy set `trusted_proxies`, or every client seems to have the proxy's address.
+* `GET /service-keys` (admin) lists the keys with their last use and the addresses they were used from. A key is shown by the first 12 digits of its hash. The first use from a new address is logged.
+* Keys have no end date.
+
 # OpenID Connect (e.g. Google)
 
 With `[Auth] oidc_providers` Shock accepts ID tokens of the providers listed there:

@@ -80,6 +80,9 @@ func Initialize() error {
 		if err := service.Load(conf.AUTH_SERVICE_TOKENS_FILE); err != nil {
 			return err
 		}
+		if err := service.SetTrustedProxies(conf.AUTH_TRUSTED_PROXIES); err != nil {
+			return err
+		}
 		authMethods = append(authMethods, exclusive(service.Auth))
 	}
 	if conf.AUTH_BVBRC {

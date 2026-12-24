@@ -30,6 +30,8 @@ type User struct {
 	Others []string `bson:"-" json:"-"`
 	// login is the login used, if ResolveLinks turned it into another account.
 	login *User
+	// ServiceKey is the hash of the service key used to log in, else "".
+	ServiceKey string `bson:"-" json:"-"`
 }
 
 // Initialize creates a copy of the mongodb connection and then uses that connection to
