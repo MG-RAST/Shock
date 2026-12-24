@@ -8,7 +8,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -137,18 +139,26 @@ func randomToken() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// browserLogin runs the login and returns the ID token and its end. show is
-// called with the address of the login page.
-func browserLogin(ctx context.Context, c oidcClient, port int, show func(loginURL string)) (token string, expires time.Time, err error) {
+// idLogin is a login made with the provider.
+type idLogin struct {
+	Token   string
+	Expires time.Time
+	Name    string // as shown to the user: name and email address
+}
+
+// browserLogin runs the login. show is called with the address of the login
+// page. Whoever learns that address while the login waits can complete it with
+// an account of their own, so it must not become visible to other users.
+func browserLogin(ctx context.Context, c oidcClient, port int, show func(loginURL string)) (login idLogin, err error) {
 	ctx, cancel := context.WithTimeout(ctx, loginTimeout)
 	defer cancel()
 	ep, err := discover(ctx, c.Issuer)
 	if err != nil {
-		return "", expires, err
+		return login, err
 	}
 	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return "", expires, err
+		return login, err
 	}
 	state, nonce, verifier := randomToken(), randomToken(), randomToken()
 	redirect := "http://" + l.Addr().String() + "/callback"
@@ -191,14 +201,14 @@ func browserLogin(ctx context.Context, c oidcClient, port int, show func(loginUR
 	challenge := sha256.Sum256([]byte(verifier))
 	u, err := url.Parse(ep.Auth)
 	if err != nil {
-		return "", expires, err
+		return login, err
 	}
 	q := u.Query()
 	for k, v := range map[string]string{
 		"response_type":         "code",
 		"client_id":             c.ID,
 		"redirect_uri":          redirect,
-		"scope":                 "openid profile",
+		"scope":                 "openid profile email",
 		"state":                 state,
 		"nonce":                 nonce,
 		"code_challenge":        base64.RawURLEncoding.EncodeToString(challenge[:]),
@@ -213,11 +223,11 @@ func browserLogin(ctx context.Context, c oidcClient, port int, show func(loginUR
 	var res result
 	select {
 	case <-ctx.Done():
-		return "", expires, errors.New("no login within " + loginTimeout.String())
+		return login, errors.New("no login within " + loginTimeout.String())
 	case res = <-results:
 	}
 	if res.err != nil {
-		return "", expires, res.err
+		return login, res.err
 	}
 
 	form := url.Values{
@@ -232,7 +242,7 @@ func browserLogin(ctx context.Context, c oidcClient, port int, show func(loginUR
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", ep.Token, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", expires, err
+		return login, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	// access and refresh tokens are not wanted and dropped here
@@ -240,32 +250,34 @@ func browserLogin(ctx context.Context, c oidcClient, port int, show func(loginUR
 		IDToken string `json:"id_token"`
 	}
 	if err := doJSON(req, &tokens); err != nil {
-		return "", expires, fmt.Errorf("login provider: %w", err)
+		return login, fmt.Errorf("login provider: %w", err)
 	}
-	expires, err = checkIDToken(tokens.IDToken, c, nonce)
-	return tokens.IDToken, expires, err
+	return checkIDToken(tokens.IDToken, c, nonce)
 }
 
 // checkIDToken checks that the token is the answer to this login. The
 // signature is left to the Shock server: the token came straight from the
 // provider over TLS (OpenID Connect Core 3.1.3.7).
-func checkIDToken(token string, c oidcClient, nonce string) (expires time.Time, err error) {
+func checkIDToken(token string, c oidcClient, nonce string) (login idLogin, err error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return expires, errors.New("login provider sent no ID token")
+		return login, errors.New("login provider sent no ID token")
 	}
 	b, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return expires, errors.New("login provider sent an unreadable ID token")
+		return login, errors.New("login provider sent an unreadable ID token")
 	}
 	var claims struct {
 		Iss   string      `json:"iss"`
 		Aud   interface{} `json:"aud"`
 		Nonce string      `json:"nonce"`
 		Exp   float64     `json:"exp"`
+		Sub   string      `json:"sub"`
+		Name  string      `json:"name"`
+		Email string      `json:"email"`
 	}
 	if err := json.Unmarshal(b, &claims); err != nil {
-		return expires, errors.New("login provider sent an unreadable ID token")
+		return login, errors.New("login provider sent an unreadable ID token")
 	}
 	aud, _ := claims.Aud.(string)
 	if l, ok := claims.Aud.([]interface{}); ok && len(l) == 1 {
@@ -273,29 +285,47 @@ func checkIDToken(token string, c oidcClient, nonce string) (expires time.Time, 
 	}
 	sameIssuer := claims.Iss == c.Issuer || c.Issuer == defaultIssuer && "https://"+claims.Iss == defaultIssuer
 	if !sameIssuer || aud != c.ID || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(nonce)) != 1 {
-		return expires, errors.New("the ID token is not the answer to this login")
+		return login, errors.New("the ID token is not the answer to this login")
 	}
-	return time.Unix(int64(claims.Exp), 0), nil
+	return idLogin{
+		Token:   token,
+		Expires: time.Unix(int64(claims.Exp), 0),
+		Name:    fmt.Sprintf("%q, email %q, id %q", claims.Name, claims.Email, claims.Sub),
+	}, nil
 }
 
-// openBrowser shows the login address and tries to open it.
-func openBrowser(loginURL string) {
-	fmt.Fprintf(os.Stderr, "Log in with your browser on this machine:\n\n%s\n\n", loginURL)
+// openBrowser shows the login address and tries to open it. Program arguments
+// can be read by every user of the host, so the browser is given a private
+// file that leads to the address. The returned function removes it.
+func openBrowser(loginURL string) (cleanup func()) {
+	fmt.Fprintf(os.Stderr, "Log in with your browser. If it does not open, use this address (do not share it):\n\n%s\n\n", loginURL)
+	cleanup = func() {}
 	if noBrowser {
+		return
+	}
+	f, err := os.CreateTemp("", "shock-login-*.html") // mode 0600
+	if err != nil {
+		return
+	}
+	cleanup = func() { os.Remove(f.Name()) }
+	a := html.EscapeString(loginURL)
+	_, err = fmt.Fprintf(f, `<!DOCTYPE html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=%s"><a href="%s">Log in</a>`, a, a)
+	if cerr := f.Close(); err != nil || cerr != nil {
 		return
 	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", loginURL)
+		cmd = exec.Command("open", f.Name())
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", loginURL)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", f.Name())
 	default:
-		cmd = exec.Command("xdg-open", loginURL)
+		cmd = exec.Command("xdg-open", f.Name())
 	}
 	if cmd.Start() == nil {
 		go cmd.Wait()
 	}
+	return
 }
 
 // savedLogin is the file "login" leaves for the other commands.
@@ -343,25 +373,25 @@ func saveLogin(s savedLogin) error {
 }
 
 // loadLogin returns the saved token if it is for this server. A token is
-// never sent to another one.
-func loadLogin(shockURL string) string {
+// never sent to another one. An expired login is an error: going on without
+// it could create nodes that belong to nobody.
+func loadLogin(shockURL string) (string, error) {
 	path, err := configPath("login.json")
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	var s savedLogin
 	if json.Unmarshal(b, &s) != nil || !sameServer(s.ShockURL, shockURL) {
-		return ""
+		return "", nil
 	}
 	if time.Now().After(s.Expires) {
-		fmt.Fprintln(os.Stderr, "Note: your login has expired, going on without one. Run \"shock-client login\" again.")
-		return ""
+		return "", errors.New("your login has expired: run \"shock-client login\" again, or \"shock-client logout\" to go on without one")
 	}
-	return s.Token
+	return s.Token, nil
 }
 
 func sameServer(a, b string) bool {
@@ -379,29 +409,55 @@ func deleteLogin() error {
 	return nil
 }
 
-// login runs a new login for the server at shockURL and saves it.
-func login(ctx context.Context, shockURL string) (string, error) {
+// startLogin runs a new login in the browser. It is not saved yet.
+func startLogin(ctx context.Context) (login idLogin, err error) {
 	path := clientFile
 	if path == "" {
-		var err error
 		if path, err = configPath("client.json"); err != nil {
-			return "", err
+			return login, err
 		}
 	}
 	c, err := readOIDCClient(path)
 	if err != nil {
-		return "", err
+		return login, err
 	}
+	cleanup := func() {}
+	defer func() { cleanup() }()
+	return browserLogin(ctx, c, loginPort, func(u string) { cleanup = openBrowser(u) })
+}
+
+// keepLogin saves a login the server at shockURL has accepted.
+func keepLogin(shockURL string, l idLogin) error {
+	if err := saveLogin(savedLogin{ShockURL: shockURL, Token: l.Token, Expires: l.Expires}); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Logged in until %s.\n", l.Expires.Local().Format("15:04"))
+	if os.Getenv("TOKEN") != "" {
+		fmt.Fprintln(os.Stderr, "Note: the environment variable TOKEN is set. It is used instead of this login.")
+	}
+	return nil
+}
+
+// loginServer checks, before any credential is sent, that the user named the
+// server: on a shared host anybody can listen on the default address.
+func loginServer(shockURL string) error {
+	named := os.Getenv("SHOCK_URL") != ""
+	flags.Visit(func(f *flag.Flag) { named = named || f.Name == "shock_url" })
+	if !named {
+		return errors.New("name the server to log in to: --shock_url or env SHOCK_URL")
+	}
+	fmt.Fprintf(os.Stderr, "Shock server: %s\n", shockURL)
 	if !secureURL(shockURL) {
-		fmt.Fprintf(os.Stderr, "Warning: %s is not encrypted. Others on the network could read your login.\n", shockURL)
+		fmt.Fprintln(os.Stderr, "Warning: the connection to it is not encrypted. Others on the network could read your login.")
 	}
-	tkn, expires, err := browserLogin(ctx, c, loginPort, openBrowser)
-	if err != nil {
-		return "", err
-	}
-	if err := saveLogin(savedLogin{ShockURL: shockURL, Token: tkn, Expires: expires}); err != nil {
-		return "", err
-	}
-	fmt.Fprintf(os.Stderr, "Logged in until %s.\n", expires.Local().Format("15:04"))
-	return tkn, nil
+	return nil
+}
+
+// confirm asks a question on the terminal; anything but yes is a no.
+func confirm(question string) bool {
+	fmt.Fprint(os.Stderr, question+" [y/N] ")
+	var answer string
+	fmt.Fscanln(os.Stdin, &answer)
+	answer = strings.ToLower(answer)
+	return answer == "y" || answer == "yes"
 }

@@ -62,6 +62,7 @@ Global Options:
     --shock_url=<url>           URL of shock-server, default is http://localhost:7445, or env SHOCK_URL
     --token=<s>                 User token for authorization, or env TOKEN
     --token_file=<p>            File with the user token; it is sent as 'OAuth' unless --bearer or env BEARER is set
+                                (so is any token used with the link command)
                                 Note: without a token, the login saved by the login command is used
     --bearer=<s>                Bearer token, default is 'mgrast', or env BEARER
     --output=<p>                File to write ouput too, default is stdout
@@ -74,7 +75,8 @@ help / --help / -h              This help message
 
 login [options...]
     Note: logs in with Google or another OpenID Connect provider in the browser and
-          saves the login for this shock-server, for about an hour
+          saves the login for this shock-server, for about an hour;
+          the server must be named with --shock_url or env SHOCK_URL
     --client_file=<p>           JSON file of the "Desktop app" client from the Google console,
                                 default is client.json in the shock-client configuration directory
     --login_port=<i>            Local port the browser is sent back to, default is any free one

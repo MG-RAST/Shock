@@ -65,8 +65,9 @@ oidc_providers=google https://accounts.google.com 1234.apps.googleusercontent.co
 
 `shock-client` does the login in the browser and keeps the ID token for its other commands.
 
-1. In the [Google console](https://console.cloud.google.com/auth/clients) create a client of type **Desktop app**, add its client id to `oidc_providers`, and give the users its JSON file. They save it as `client.json` in the `shock-client` directory of their configuration directory (Linux: `~/.config`, macOS: `~/Library/Application Support`) or name it with `--client_file`. For another provider write `{"issuer": "https://...", "client_id": "...", "client_secret": "..."}`; the provider must accept `http://127.0.0.1:<any port>/callback` as redirect URI and support PKCE.
-2. Log in:
+1. In the [Google console](https://console.cloud.google.com/auth/clients) create a client of type **Desktop app**, add its client id to `oidc_providers`, and give the users its JSON file. They save it as `client.json` in the `shock-client` directory of their configuration directory (Linux: `~/.config`, macOS: `~/Library/Application Support`, Windows: `%AppData%`) or name it with `--client_file`. For another provider write `{"issuer": "https://...", "client_id": "...", "client_secret": "..."}`; the provider must accept `http://127.0.0.1:<any port>/callback` as redirect URI and support PKCE.
+2. Set `account_links=true` if users shall link the login to their BV-BRC account (see below).
+3. Log in:
 
 ```bash
 export SHOCK_URL=https://shock.example.org:7446
@@ -76,7 +77,10 @@ shock-client whoami
 shock-client logout
 ```
 
-* The login is valid for as long as the ID token, with Google one hour; there is no renewal without the browser. It is kept in `login.json` in the same directory, readable by the user only, and is sent only to the server it was made for.
+* The login is valid for as long as the ID token, with Google one hour; there is no renewal without the browser. It is kept in `login.json` in the same directory, readable by the user only, and `shock-client` sends it only to the server it was made for. The provider ties an ID token to the client id, though, not to a server: use a client id of its own for every Shock server, or whoever runs one of them could use the logins of its users on the others.
+* When the login has expired, commands stop with an error until `login` or `logout`.
+* `link` shows the name and email address of the login and asks before it links. Say no if it is not yours. Do not share the login address that is printed: whoever opens it can finish the login with another account.
+* The ID token contains the name and email address of the account. Shock stores the name, not the address.
 * `logout` removes the file. The ID token itself stays valid until it ends.
 * The browser must run on the same machine. When working over ssh, choose a port with `--login_port=8400 --no_browser`, connect with `ssh -L 8400:127.0.0.1:8400 ...`, and open the address that is shown in the local browser.
 * The secret of a Desktop app client is not confidential according to Google, but do not publish the file without need.

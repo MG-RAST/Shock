@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	fp "path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,7 +49,7 @@ func newProvider(t *testing.T) *provider {
 			io.WriteString(w, `{"error":"invalid_grant"}`)
 			return
 		}
-		claims := map[string]interface{}{"iss": p.URL, "aud": "client-1", "nonce": p.query.Get("nonce"), "exp": time.Now().Add(time.Hour).Unix()}
+		claims := map[string]interface{}{"sub": "7", "name": "Ann\x1b[2J", "email": "ann@example.org", "iss": p.URL, "aud": "client-1", "nonce": p.query.Get("nonce"), "exp": time.Now().Add(time.Hour).Unix()}
 		for k, v := range p.claims {
 			claims[k] = v
 		}
@@ -58,13 +60,14 @@ func newProvider(t *testing.T) *provider {
 }
 
 // browser answers the login page: the user logs in and is sent back with extra.
+// It leaves the login address alone: see TestOpenBrowser for how it is passed.
 func (p *provider) browser(t *testing.T, back url.Values) func(string) {
 	return func(loginURL string) {
 		u, err := url.Parse(loginURL)
 		assert.NoError(t, err)
 		p.query = u.Query()
 		assert.Equal(t, "S256", p.query.Get("code_challenge_method"))
-		assert.Equal(t, "openid profile", p.query.Get("scope"))
+		assert.Equal(t, "openid profile email", p.query.Get("scope"))
 		if !back.Has("state") {
 			back.Set("state", p.query.Get("state"))
 		}
@@ -107,14 +110,15 @@ func TestBrowserLogin(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			tkn, expires, err := browserLogin(ctx, p.client, 0, p.browser(t, tt.back))
+			l, err := browserLogin(ctx, p.client, 0, p.browser(t, tt.back))
 			if tt.wantErr != "" {
 				assert.ErrorContains(t, err, tt.wantErr)
 				return
 			}
 			assert.NoError(t, err)
-			assert.NotEmpty(t, tkn)
-			assert.WithinDuration(t, time.Now().Add(time.Hour), expires, time.Minute)
+			assert.NotEmpty(t, l.Token)
+			assert.Equal(t, `"Ann\x1b[2J", email "ann@example.org", id "7"`, l.Name, "control characters are quoted")
+			assert.WithinDuration(t, time.Now().Add(time.Hour), l.Expires, time.Minute)
 		})
 	}
 }
@@ -148,18 +152,25 @@ func TestReadOIDCClient(t *testing.T) {
 
 func TestSavedLogin(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	assert.Empty(t, loadLogin("https://a"))
+	load := func(server string) string {
+		s, err := loadLogin(server)
+		assert.NoError(t, err)
+		return s
+	}
+	assert.Empty(t, load("https://a"))
 	assert.NoError(t, deleteLogin(), "nothing to remove")
 	assert.NoError(t, saveLogin(savedLogin{ShockURL: "https://a/", Token: "t", Expires: time.Now().Add(time.Hour)}))
 	path, _ := configPath("login.json")
 	fi, err := os.Stat(path)
 	assert.NoError(t, err)
 	assert.Equal(t, os.FileMode(0600), fi.Mode().Perm())
-	assert.Equal(t, "t", loadLogin("https://a"))
-	assert.Empty(t, loadLogin("https://b"), "only sent to the server it was made for")
-	assert.Empty(t, loadLogin("http://a"))
+	assert.Equal(t, "t", load("https://a"))
+	assert.Empty(t, load("https://b"), "only sent to the server it was made for")
+	assert.Empty(t, load("http://a"))
 	assert.NoError(t, saveLogin(savedLogin{ShockURL: "https://a", Token: "t", Expires: time.Now().Add(-time.Second)}))
-	assert.Empty(t, loadLogin("https://a"), "expired")
+	_, err = loadLogin("https://a")
+	assert.ErrorContains(t, err, "expired")
+	assert.Empty(t, load("https://b"), "an expired login for another server does not matter")
 	assert.NoError(t, deleteLogin())
 	assert.NoFileExists(t, path)
 }
@@ -195,4 +206,71 @@ func TestLinkLoginHeaders(t *testing.T) {
 	redirect = true
 	_, err = c.LinkLogin(context.Background(), "idt")
 	assert.Error(t, err)
+}
+
+// Every user of the host can read the arguments of a program. The login
+// address must not be among them.
+func TestOpenBrowser(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("replaces xdg-open")
+	}
+	dir := t.TempDir()
+	out := fp.Join(dir, "args")
+	assert.NoError(t, os.WriteFile(fp.Join(dir, "xdg-open"), []byte("#!/bin/sh\necho \"$*\" > "+out+".tmp && mv "+out+".tmp "+out+"\n"), 0700))
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("TMPDIR", dir)
+	cleanup := openBrowser("https://p/auth?state=sEcret&nonce=n\"x")
+	var args []byte
+	for i := 0; i < 100 && len(args) == 0; i++ {
+		time.Sleep(20 * time.Millisecond)
+		args, _ = os.ReadFile(out)
+	}
+	path := strings.TrimSpace(string(args))
+	assert.Equal(t, dir, fp.Dir(path))
+	assert.NotContains(t, path, "sEcret")
+	fi, err := os.Stat(path)
+	if assert.NoError(t, err) {
+		assert.Equal(t, os.FileMode(0600), fi.Mode().Perm())
+	}
+	page, _ := os.ReadFile(path)
+	assert.Contains(t, string(page), `url=https://p/auth?state=sEcret&amp;nonce=n&#34;x"`)
+	cleanup()
+	assert.NoFileExists(t, path)
+}
+
+func TestGetUserInfoScheme(t *testing.T) {
+	file := fp.Join(t.TempDir(), "tok")
+	assert.NoError(t, os.WriteFile(file, []byte("filetoken\n"), 0600))
+	tests := []struct {
+		command, envToken, envBearer string
+		args                         []string
+		token, scheme                string
+	}{
+		{"get", "", "", nil, "", "mgrast"},
+		{"get", "e", "", nil, "e", "mgrast"},
+		{"get", "e", "B", nil, "e", "B"},
+		{"get", "e", "", []string{"--token_file=" + file}, "filetoken", "OAuth"},
+		{"get", "", "", []string{"--token_file=" + file, "--bearer=mgrast"}, "filetoken", "mgrast"},
+		{"get", "", "", []string{"--token_file=" + file, "--token=t"}, "t", "mgrast"},
+		{"link", "e", "", nil, "e", "OAuth"},
+		{"link", "", "", []string{"--token=t", "--bearer=Bearer"}, "t", "Bearer"},
+	}
+	for _, tt := range tests {
+		t.Setenv("TOKEN", tt.envToken)
+		t.Setenv("BEARER", tt.envBearer)
+		flags = setFlags()
+		assert.NoError(t, flags.Parse(tt.args))
+		_, tkn, scheme := getUserInfo(tt.command)
+		assert.Equal(t, tt.token, tkn, "%+v", tt)
+		assert.Equal(t, tt.scheme, scheme, "%+v", tt)
+	}
+}
+
+func TestLoginServerMustBeNamed(t *testing.T) {
+	t.Setenv("SHOCK_URL", "")
+	flags = setFlags()
+	assert.NoError(t, flags.Parse(nil))
+	assert.Error(t, loginServer("http://localhost:7445"))
+	assert.NoError(t, flags.Parse([]string{"--shock_url=http://localhost:7445"}))
+	assert.NoError(t, loginServer("http://localhost:7445"))
 }

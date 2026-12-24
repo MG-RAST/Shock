@@ -27,15 +27,29 @@ func main() {
 	flags.Parse(os.Args[2:])
 	args := flags.Args()
 
-	host, tkn, br := getUserInfo()
+	host, tkn, br := getUserInfo(command)
 	switch command {
-	case "login", "logout", "link":
+	case "login", "link":
+		if err := loginServer(host); err != nil {
+			exitError(err.Error())
+		}
+	case "logout":
 	default:
 		if tkn == "" {
-			if tkn = loadLogin(host); tkn != "" {
-				br = "Bearer"
+			saved, err := loadLogin(host)
+			if err != nil {
+				exitError(err.Error())
+			}
+			if saved != "" {
+				tkn, br = saved, "Bearer"
 			}
 		}
+	}
+	// flags after an argument are not read: "unlink NAME --token_file=..."
+	// would act for another account
+	most := map[string]int{"login": 0, "logout": 0, "whoami": 0, "link": 0, "unlink": 1}
+	if n, ok := most[command]; ok && len(args) > n {
+		exitError("too many arguments; options go before them")
 	}
 	client = sc.New(host, sc.WithToken(tkn), sc.WithAuthType(br), sc.WithDebug(debug))
 	ctx := context.Background()
@@ -43,18 +57,21 @@ func main() {
 	var err error
 	switch command {
 	case "login":
-		var idToken string
-		if idToken, err = login(ctx, host); err != nil {
+		var l idLogin
+		if l, err = startLogin(ctx); err != nil {
 			break
 		}
-		client = sc.New(host, sc.WithToken(idToken), sc.WithAuthType("Bearer"), sc.WithDebug(debug))
+		client = sc.New(host, sc.WithToken(l.Token), sc.WithAuthType("Bearer"), sc.WithDebug(debug))
 		var account *sc.Account
 		if account, err = client.GetAccount(ctx); err == nil {
-			exitOutput(&account)
+			if err = keepLogin(host, l); err == nil {
+				exitOutput(&account)
+			}
+			break
 		}
 		var ae *sc.APIError
-		if errors.As(err, &ae) && ae.StatusCode == http.StatusUnauthorized {
-			err = fmt.Errorf("%w\nThe login worked, but this server does not accept it. If it is new here, link it to your account with \"shock-client link\"", err)
+		if errors.As(err, &ae) && (ae.StatusCode == http.StatusUnauthorized || ae.StatusCode == http.StatusBadRequest) {
+			err = fmt.Errorf("%w\nYou logged in as %s, but this server does not accept that login. If it is new here, link it to your account with \"shock-client link\"", err, l.Name)
 		}
 	case "logout":
 		err = deleteLogin()
@@ -68,15 +85,26 @@ func main() {
 			exitError("missing the token of your main account: --token_file, --token or env TOKEN")
 		}
 		// find out about a bad token before the browser opens
-		if _, err = client.GetAccount(ctx); err != nil {
-			break
-		}
-		var idToken string
-		if idToken, err = login(ctx, host); err != nil {
-			break
-		}
 		var account *sc.Account
-		if account, err = client.LinkLogin(ctx, idToken); err == nil {
+		if account, err = client.GetAccount(ctx); err != nil {
+			break
+		}
+		var l idLogin
+		if l, err = startLogin(ctx); err != nil {
+			break
+		}
+		// the last chance to notice a login that is not one's own
+		if !confirm(fmt.Sprintf("Give the login %s full access to the account %q?", l.Name, account.Username)) {
+			exitError("not linked")
+		}
+		if account, err = client.LinkLogin(ctx, l.Token); err != nil {
+			var ae *sc.APIError
+			if errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound {
+				err = errors.New("this server does not link logins (account_links is off)")
+			}
+			break
+		}
+		if err = keepLogin(host, l); err == nil {
 			exitOutput(&account)
 		}
 	case "unlink":

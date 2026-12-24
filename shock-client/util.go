@@ -64,7 +64,7 @@ func exitOutput(v interface{}) {
 	os.Exit(0)
 }
 
-func getUserInfo() (host string, tkn string, br string) {
+func getUserInfo(command string) (host string, tkn string, br string) {
 	// set from env if exists
 	if os.Getenv("SHOCK_URL") != "" {
 		shock_url = os.Getenv("SHOCK_URL")
@@ -88,9 +88,10 @@ func getUserInfo() (host string, tkn string, br string) {
 		if tkn = strings.TrimSpace(string(b)); tkn == "" {
 			exitError(tokenFile + " is empty")
 		}
-		if !bearerSet {
-			br = "OAuth"
-		}
+	}
+	// "mgrast" is no scheme of the logins that can be linked
+	if !bearerSet && (tokenFile != "" && token == "" || command == "link") {
+		br = "OAuth"
 	}
 	return
 }
