@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -499,7 +500,7 @@ func TestB4PreauthKeptOnUnsupportedOptions(t *testing.T) {
 	} {
 		// such options are never stored by the API; write the preauth directly
 		pid := "b4badopt" + c.key
-		_, err := preauth.New(pid, "download", []string{id}, map[string]string{"filename": "x", c.key: c.val}, "")
+		_, err := preauth.New(pid, "download", []string{id}, map[string]string{"filename": "x", c.key: c.val}, "", "")
 		prB4Fatal(t, assert.NoError(t, err))
 		for i := 0; i < 2; i++ {
 			r := prB4Fetch(t, serverURL+"/preauth/"+pid)
@@ -587,7 +588,9 @@ func TestB4PreauthMultiNodeQuery(t *testing.T) {
 		assert.Equal(t, http.StatusOK, r.Status)
 		assert.Equal(t, "attachment; filename="+pid+".zip", r.Header.Get("Content-Disposition"))
 		assert.Equal(t, "application/octet-stream", r.Header.Get("Content-Type"))
-		assert.Equal(t, "", r.Header.Get("Content-Length"), "archives are streamed without a length")
+		if l := r.Header.Get("Content-Length"); l != "" { // net/http adds it to short replies
+			assert.Equal(t, strconv.Itoa(len(r.Body)), l)
+		}
 		assert.Equal(t, wantEntries, prB4ReadZip(t, r.Body))
 		// single use
 		assert.Equal(t, http.StatusNotFound, prB4Fetch(t, p.Url).Status)

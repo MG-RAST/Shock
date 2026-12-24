@@ -279,6 +279,8 @@ Container: "container_name"
 Project: "project_name"
 ```
 
+The server does not fetch from Google Cloud Storage itself: a node whose only copy is there has to be restored with a script.
+
 #### IRods Location
 ```yaml
 Zone: "zone"
