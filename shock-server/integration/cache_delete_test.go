@@ -187,7 +187,7 @@ func TestNodeDeleteWithCopyAndEvictedData(t *testing.T) {
 
 	assertHeldForCopy(t, dataDir, src, cp)
 	status, _ := download(t, user1Auth, cp)
-	assert.NotEqual(t, http.StatusOK, status)
+	assert.GreaterOrEqual(t, status, http.StatusInternalServerError, "clean failure")
 }
 
 // An older delete moved a node's cache link to a copy node without a pin and
@@ -224,7 +224,7 @@ func TestNodeDeleteWithCopyAndMissingData(t *testing.T) {
 
 	assertHeldForCopy(t, dataDir, src, cp)
 	status, _ := download(t, user1Auth, cp)
-	assert.NotEqual(t, http.StatusOK, status)
+	assert.GreaterOrEqual(t, status, http.StatusInternalServerError, "clean failure")
 }
 
 // POST copy_data from a node whose cached copy was evicted and cannot be

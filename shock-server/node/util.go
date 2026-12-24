@@ -974,63 +974,6 @@ func AzureDownload(uuid string, nodeInstance *Node, location *conf.LocationConfi
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 
-// GCloudStoreDownload support for downloading off https://github.com/daos-stack
-func GCloudStoreDownload(uuid string, nodeInstance *Node, location *conf.LocationConfig) (err error, md5sum string) {
-
-	itemkey := fmt.Sprintf("%s.data", uuid)
-	indexfile := fmt.Sprintf("%s.idx.zip", uuid) // the zipped contents of the idx directory in S3
-
-	tmpfile, err := ioutil.TempFile(conf.PATH_CACHE, "")
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload)  cannot create temporary file: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
-
-	var dst io.Writer
-	md5h := md5.New()
-	dst = io.MultiWriter(tmpfile, md5h)
-
-	err = gcsFetch(context.Background(), location.Bucket, itemkey, location.SecretKey, dst)
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload) error downloading blob: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	md5sum = fmt.Sprintf("%x", md5h.Sum(nil))
-
-	err = handleDataFile(tmpfile.Name(), uuid, "GCloudStoreDownload")
-	if err != nil {
-		logger.Debug(3, "(GCloudStoreDownload) error moving directory structure and symkink into place for : %s [Err: %s]", uuid, err.Error())
-		return
-	}
-
-	tmpfile.Close()
-
-	// download index files as well
-
-	tmpfile, err = ioutil.TempFile(conf.PATH_CACHE, "")
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload) cannot create temporary file: %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	defer tmpfile.Close()
-	defer os.Remove(tmpfile.Name())
-
-	err = gcsFetch(context.Background(), location.Bucket, indexfile, location.SecretKey, tmpfile)
-	if err != nil {
-		logger.Errorf("(GCloudStoreDownload) error downloading blob: %s [Err: %s]", indexfile, err.Error())
-		return
-	}
-
-	err = handleIdxZipFile(tmpfile, uuid, "GCloudStoreDownload")
-	if err != nil {
-		logger.Debug(3, "(GCloudStoreDownload) error moving index structures and symkink into place for : %s [Err: %s]", uuid, err.Error())
-		return
-	}
-	return
-}
-
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************
 //  ************************ ************************ ************************ ************************ ************************ ************************ ************************ ************************

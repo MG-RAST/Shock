@@ -29,10 +29,9 @@ func TestDownloadsReturnTempFileErrors(t *testing.T) {
 	n := &Node{Id: fatalTestID}
 	loc := &conf.LocationConfig{ID: "x", URL: "http://127.0.0.1:1", Bucket: "b"}
 	downloads := map[string]func() (error, string){
-		"S3":     func() (error, string) { return S3Download(fatalTestID, n, loc) },
-		"Azure":  func() (error, string) { return AzureDownload(fatalTestID, n, loc) },
-		"GCloud": func() (error, string) { return GCloudStoreDownload(fatalTestID, n, loc) },
-		"Shock":  func() (error, string) { return ShockImport(fatalTestID, n, loc) },
+		"S3":    func() (error, string) { return S3Download(fatalTestID, n, loc) },
+		"Azure": func() (error, string) { return AzureDownload(fatalTestID, n, loc) },
+		"Shock": func() (error, string) { return ShockImport(fatalTestID, n, loc) },
 	}
 	for name, dl := range downloads {
 		err, _ := dl()
