@@ -152,6 +152,7 @@ var (
 	AUTH_BVBRC               bool
 	AUTH_BVBRC_ISSUERS       string // comma-separated key URLs whose tokens are accepted
 	AUTH_SERVICE_TOKENS_FILE string
+	AUTH_TRUSTED_PROXIES     string
 
 	// OpenID Connect (e.g. Google) and account linking
 	AUTH_OIDC_PROVIDERS string
@@ -483,7 +484,8 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddBool(&AUTH_BASIC, false, "Auth", "basic", "", "")
 	c_store.AddBool(&AUTH_BVBRC, false, "Auth", "bvbrc", "", "accept signed BV-BRC tokens (Authorization: OAuth|Bearer <token>)")
 	c_store.AddString(&AUTH_BVBRC_ISSUERS, "https://user.patricbrc.org/public_key,https://user.bv-brc.org/public_key", "Auth", "bvbrc_issuers", "", "comma-separated https key URLs (SigningSubject) whose BV-BRC tokens are accepted; the default is the production servers, without the alpha and beta ones")
-	c_store.AddString(&AUTH_SERVICE_TOKENS_FILE, "", "Auth", "service_tokens_file", "", "file of \"<name> <sha256 of secret>\" lines for Shock-local service accounts; mode 0600")
+	c_store.AddString(&AUTH_SERVICE_TOKENS_FILE, "", "Auth", "service_tokens_file", "", "file of \"<name> <sha256 of secret> [from=<address or network>,...]\" lines for Shock-local service accounts; mode 0600; read again when it changes")
+	c_store.AddString(&AUTH_TRUSTED_PROXIES, "", "Auth", "trusted_proxies", "", "comma-separated addresses or networks of reverse proxies whose X-Forwarded-For names the client; used for the from= limits and the last use of service keys")
 	c_store.AddString(&AUTH_OIDC_PROVIDERS, "", "Auth", "oidc_providers", "", "comma-separated \"<label> <issuer URL> <client id> ...\" entries whose OpenID Connect ID tokens are accepted; users are named <sub>@<label>")
 	c_store.AddBool(&AUTH_OIDC_SIGNUP, false, "Auth", "oidc_signup", "", "let any account of an oidc provider log in; off: only accounts that have a user record here (granted access to a node, or linked)")
 	c_store.AddBool(&AUTH_ACCOUNT_LINKS, false, "Auth", "account_links", "", "let a user link several logins to one account (/user/links)")

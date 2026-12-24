@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/auth"
+	"github.com/MG-RAST/Shock/shock-server/auth/service"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
@@ -60,8 +62,41 @@ func Authenticate(req *http.Request) (u *user.User, err error) {
 		return
 	}
 	header := req.Header.Get("Authorization")
-	u, err = auth.Authenticate(header)
+	if u, err = auth.Authenticate(header); err != nil {
+		return
+	}
+	if u.ServiceKey != "" {
+		// on every request, since the login itself may come from the cache
+		if err = service.Used(u.ServiceKey, clientAddr(req)); err != nil {
+			return nil, err
+		}
+	}
 	return
+}
+
+// clientAddr returns the address a request comes from: the peer's or, if that
+// is one of [Auth] trusted_proxies, the one the proxy put last in
+// X-Forwarded-For. It returns the zero Addr if there is none, which no
+// address restriction admits.
+func clientAddr(req *http.Request) netip.Addr {
+	peer, err := netip.ParseAddrPort(req.RemoteAddr)
+	if err != nil {
+		return netip.Addr{}
+	}
+	addr := peer.Addr().Unmap().WithZone("")
+	if !service.TrustedProxy(addr) {
+		return addr
+	}
+	fwd := req.Header.Values("X-Forwarded-For")
+	if len(fwd) == 0 {
+		return addr // a client on the proxy's own machine
+	}
+	last := fwd[len(fwd)-1]
+	addr, err = netip.ParseAddr(strings.TrimSpace(last[strings.LastIndexByte(last, ',')+1:]))
+	if err != nil {
+		return netip.Addr{}
+	}
+	return addr.Unmap().WithZone("")
 }
 
 // AuthRetryAfter is the Retry-After value (seconds) sent with a 503 when

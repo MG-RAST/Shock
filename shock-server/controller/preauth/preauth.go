@@ -3,6 +3,7 @@ package preauth
 
 import (
 	"errors"
+	"github.com/MG-RAST/Shock/shock-server/auth/service"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
@@ -45,6 +46,10 @@ func PreAuthRequest(w http.ResponseWriter, r *http.Request) {
 			}
 			logger.Error("err:@preAuth: " + id + " expired: " + preAuthNotFound)
 			responder.RespondWithError(w, r, http.StatusNotFound, preAuthNotFound)
+			return
+		}
+		if p.ServiceKey != "" && !service.InForce(p.ServiceKey) {
+			fetchUnauthorized(w, r, id+" was made with a service key that was removed")
 			return
 		}
 		switch p.Type {

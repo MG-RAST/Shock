@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/auth"
+	"github.com/MG-RAST/Shock/shock-server/auth/service"
 	"github.com/MG-RAST/Shock/shock-server/cache"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	ncon "github.com/MG-RAST/Shock/shock-server/controller/node"
@@ -177,6 +178,12 @@ func newRouter() chi.Router {
 		router.Post("/user/links", ucon.AddLink)
 		router.Delete("/user/links/{username}", ucon.RemoveLink)
 	}
+	router.Get("/service-keys", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
+		responder.RespondWithData(w, r, service.Keys())
+	})
 	router.HandleFunc("/location/{loc}/{function}", location.LocRequest)
 	router.HandleFunc("/types/{type}/{function}/", types.TypeRequest)
 
@@ -443,6 +450,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Err@auth.Initialize: %s\n", err.Error())
 		logger.Error("Err@auth.Initialize: " + err.Error())
 		os.Exit(1)
+	}
+
+	if conf.AUTH_SERVICE_TOKENS_FILE != "" {
+		service.LoadUsage()
+		go service.SaveUsage()
+		go service.Watch(conf.AUTH_SERVICE_TOKENS_FILE, auth.ForgetLogins)
 	}
 
 	node.InitReaper()

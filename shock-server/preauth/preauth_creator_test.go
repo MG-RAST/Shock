@@ -32,7 +32,7 @@ func TestNewStoresCreator(t *testing.T) {
 	defer Delete("creator_public")
 	defer Delete("creator_none")
 
-	p, err := New("creator_user", "download", []string{"n1"}, nil, "uuid-1")
+	p, err := New("creator_user", "download", []string{"n1"}, nil, "uuid-1", "")
 	if !assert.NoError(t, err) {
 		return
 	}
@@ -44,7 +44,7 @@ func TestNewStoresCreator(t *testing.T) {
 	}
 	assert.Equal(t, "uuid-1", rawPreAuth(t, "creator_user")["creator"])
 
-	_, err = New("creator_public", "download", []string{"n1"}, nil, "public")
+	_, err = New("creator_public", "download", []string{"n1"}, nil, "public", "")
 	assert.NoError(t, err)
 	l, err = Load("creator_public")
 	if assert.NoError(t, err) {
@@ -52,7 +52,7 @@ func TestNewStoresCreator(t *testing.T) {
 	}
 
 	// an empty creator is not stored (omitempty), like in old records
-	_, err = New("creator_none", "download", []string{"n1"}, nil, "")
+	_, err = New("creator_none", "download", []string{"n1"}, nil, "", "")
 	assert.NoError(t, err)
 	_, has := rawPreAuth(t, "creator_none")["creator"]
 	assert.False(t, has)
