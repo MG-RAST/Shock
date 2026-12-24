@@ -64,9 +64,9 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rights := n.Acl.Check(u.Uuid)
+	rights := n.Acl.CheckUser(u)
 	prights := n.Acl.Check("public")
-	if rights["write"] == false && u.Admin == false && n.Acl.Owner != u.Uuid && prights["write"] == false {
+	if rights["write"] == false && u.Admin == false && !n.Acl.OwnedBy(u) && prights["write"] == false {
 		logger.Error("err@node_Update: (Authenticate) id=" + id + ": " + e.UnAuth)
 		responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 		return
@@ -89,7 +89,7 @@ func (cr *NodeController) Replace(w http.ResponseWriter, r *http.Request) {
 	_, hasExpiration := params["expiration"]
 	_, hasRemoveExpiration := params["remove_expiration"]
 	if hasExpiration || hasRemoveExpiration {
-		if rights["delete"] == false && u.Admin == false && n.Acl.Owner != u.Uuid && prights["delete"] == false {
+		if rights["delete"] == false && u.Admin == false && !n.Acl.OwnedBy(u) && prights["delete"] == false {
 			logger.Error("err@node_Update: (Authenticate) id=" + id + ": " + e.UnAuth)
 			responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 			return

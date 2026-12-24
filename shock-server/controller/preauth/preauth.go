@@ -3,6 +3,7 @@ package preauth
 
 import (
 	"errors"
+	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
 	"github.com/MG-RAST/Shock/shock-server/logger"
@@ -90,6 +91,12 @@ func loadCreator(w http.ResponseWriter, r *http.Request, creator string) (u *use
 			fetchError(w, r, http.StatusInternalServerError, "(user.FindByUuid) creator "+creator+": "+err.Error())
 		}
 		return nil, false
+	}
+	if conf.AUTH_ACCOUNT_LINKS {
+		if err := u.ResolveLinks(); err != nil {
+			fetchError(w, r, http.StatusInternalServerError, "(user.ResolveLinks) creator "+creator+": "+err.Error())
+			return nil, false
+		}
 	}
 	return u, true
 }

@@ -22,6 +22,14 @@ type User struct {
 	Email    string `bson:"email" json:"email"`
 	Password string `bson:"password" json:"-"`
 	Admin    bool   `bson:"shock_admin" json:"shock_admin"`
+
+	// LinkedTo is the uuid of the main account this login is linked to.
+	LinkedTo string `bson:"linked_to,omitempty" json:"-"`
+	// Others are the uuids of the other logins of the same person; set by
+	// ResolveLinks, never stored.
+	Others []string `bson:"-" json:"-"`
+	// login is the login used, if ResolveLinks turned it into another account.
+	login *User
 }
 
 // Initialize creates a copy of the mongodb connection and then uses that connection to
@@ -37,6 +45,13 @@ func Initialize() (err error) {
 		{Keys: bson.D{{Key: "username", Value: 1}}, Options: options.Index().SetUnique(true)},
 	}); err != nil {
 		return err
+	}
+
+	if conf.AUTH_ACCOUNT_LINKS {
+		if _, err = c.Indexes().CreateOne(ctx, mongo.IndexModel{
+			Keys: bson.D{{Key: "linked_to", Value: 1}}, Options: options.Index().SetSparse(true)}); err != nil {
+			return err
+		}
 	}
 
 	// Setting admin users based on config file.  First, set all users to Admin = false

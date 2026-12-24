@@ -31,7 +31,7 @@ var errExportSkip = errors.New("not exported")
 // admin and to the owner of the node, never to the anonymous user "public".
 func exportNode(w http.ResponseWriter, r *http.Request, u *user.User, n *node.Node) {
 	id := n.Id
-	sidecar := u.Admin || (u.Uuid != "public" && u.Uuid == n.Acl.Owner)
+	sidecar := u.Admin || (u.Uuid != "public" && n.Acl.OwnedBy(u))
 
 	bad := ""
 	if n.File.Virtual {

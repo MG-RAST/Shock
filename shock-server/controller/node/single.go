@@ -74,9 +74,9 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rights := n.Acl.Check(u.Uuid)
+	rights := n.Acl.CheckUser(u)
 	prights := n.Acl.Check("public")
-	if rights["read"] == false && u.Admin == false && n.Acl.Owner != u.Uuid && prights["read"] == false {
+	if rights["read"] == false && u.Admin == false && !n.Acl.OwnedBy(u) && prights["read"] == false {
 		logger.Error("err@node_Read: (Authenticate) id=" + id + ": " + e.UnAuth)
 		responder.RespondWithError(w, r, http.StatusUnauthorized, e.UnAuth)
 		return
@@ -638,7 +638,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				preauthFilename = preauthFilename + "." + compressionFormat
 			}
 			// set preauth
-			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options, u.Uuid); err != nil {
+			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options, u.LoginUuid()); err != nil {
 				err_msg := "err:@node_Read: (download_url) " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)

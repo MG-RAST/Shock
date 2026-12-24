@@ -22,6 +22,8 @@ type cache struct {
 	sync.RWMutex
 	m         map[string]cacheValue
 	lastSweep time.Time
+	// generation counts the calls of clear
+	generation uint64
 }
 
 type cacheValue struct {
@@ -72,6 +74,26 @@ func (c *cache) delete(header string) {
 // add caches u for header until the cache timeout or, if earlier and not
 // zero, credentialExpiry (so an expired token is never served from cache).
 func (c *cache) add(header string, u *user.User, credentialExpiry time.Time) {
+	c.addAt(c.currentGeneration(), header, u, credentialExpiry)
+}
+
+func (c *cache) currentGeneration() uint64 {
+	c.RLock()
+	defer c.RUnlock()
+	return c.generation
+}
+
+// clear drops all entries, and those of logins that are being checked now.
+func (c *cache) clear() {
+	c.Lock()
+	defer c.Unlock()
+	c.m = make(map[string]cacheValue)
+	c.generation++
+}
+
+// addAt is add for a login whose check began at generation; it adds nothing
+// if the cache was cleared since.
+func (c *cache) addAt(generation uint64, header string, u *user.User, credentialExpiry time.Time) {
 	now := time.Now()
 	expires := now.Add(time.Duration(conf.AUTH_CACHE_TIMEOUT) * time.Minute)
 	if !credentialExpiry.IsZero() && credentialExpiry.Before(expires) {
@@ -80,6 +102,9 @@ func (c *cache) add(header string, u *user.User, credentialExpiry time.Time) {
 	k := cacheKey(header)
 	c.Lock()
 	defer c.Unlock()
+	if c.generation != generation {
+		return
+	}
 	if _, ok := c.m[k]; !ok {
 		if len(c.m) >= cacheMaxEntries || now.Sub(c.lastSweep) >= cacheSweepInterval {
 			oldestKey, found := c.sweep(now)
