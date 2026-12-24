@@ -52,6 +52,14 @@ type key struct {
 // id names the key in logs and in GET /service-keys.
 func (k key) id() string { return k.hash[:12] }
 
+func (k key) String() string {
+	s := k.name + " " + k.id()
+	for i, p := range k.from {
+		s += map[bool]string{true: " from=", false: ","}[i == 0] + p.String()
+	}
+	return s
+}
+
 // keys holds the keys in force, by hash.
 var keys atomic.Pointer[map[string]key]
 
@@ -184,6 +192,12 @@ func Auth(header string) (*user.User, time.Time, error) {
 		return nil, time.Time{}, fmt.Errorf("(service) MongoDB: %w: %w", e.ErrAuthUnavailable, err)
 	}
 	return u, time.Time{}, nil
+}
+
+// InForce reports whether the key hash is still accepted.
+func InForce(hash string) bool {
+	_, ok := inForce()[hash]
+	return ok
 }
 
 func inForce() map[string]key {

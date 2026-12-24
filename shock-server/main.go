@@ -454,6 +454,7 @@ func main() {
 
 	if conf.AUTH_SERVICE_TOKENS_FILE != "" {
 		service.LoadUsage()
+		go service.SaveUsage()
 		go service.Watch(conf.AUTH_SERVICE_TOKENS_FILE, auth.ForgetLogins)
 	}
 

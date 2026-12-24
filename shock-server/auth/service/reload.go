@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"io/fs"
 	"net/netip"
 	"os"
@@ -38,7 +39,7 @@ type watcher struct {
 	path string
 	// changed is called after new keys came into force
 	changed func()
-	// seen is the file at the last check, loaded the one last read
+	// seen is the file at the last check, loaded the one now in force
 	seen, loaded fs.FileInfo
 	err          error // of the last read
 }
@@ -51,15 +52,24 @@ func same(a, b fs.FileInfo) bool {
 	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size() && a.Mode() == b.Mode()
 }
 
-// check reads the file if it changed and was the same at the check before,
-// so that a file that is being written is not read half finished.
+// fail keeps the keys in force. The error is logged when it is a new one;
+// Watch repeats it every saveInterval.
+func (w *watcher) fail(err error) {
+	if w.err == nil || w.err.Error() != err.Error() {
+		logger.Error("service keys: the tokens file is not used, the keys in force stay valid: " + err.Error())
+	}
+	w.err = err
+}
+
+// check reads the file if it is not the one in force and was the same at the
+// check before, so that a file that is being written is not read half
+// finished. After an error it is read again at every check, since the cause
+// may be gone without a change of the file.
 func (w *watcher) check() {
 	fi, err := os.Stat(w.path)
 	if err != nil {
-		if w.err == nil {
-			logger.Error("service keys: the tokens file cannot be read, the keys in force stay valid: " + err.Error())
-		}
-		w.err, w.seen, w.loaded = err, nil, nil
+		w.seen, w.loaded = nil, nil
+		w.fail(err)
 		return
 	}
 	settled := same(fi, w.seen)
@@ -67,40 +77,45 @@ func (w *watcher) check() {
 	if !settled || same(fi, w.loaded) {
 		return
 	}
-	w.loaded = fi
+	after, err := read(w.path)
 	before := inForce()
-	if w.err = Load(w.path); w.err != nil {
-		logger.Error("service keys: the changed tokens file is not used, the keys in force stay valid: " + w.err.Error())
+	if err == nil && len(after) == 0 && len(before) > 0 {
+		err = errors.New("it has no keys")
+	}
+	if err != nil {
+		w.fail(err)
 		return
 	}
-	after := inForce()
+	keys.Store(&after)
+	w.loaded, w.err = fi, nil
 	for h, k := range before {
 		if _, ok := after[h]; !ok {
-			logger.Infof("service key removed: %s %s", k.name, k.id())
+			logger.Infof("service key removed: %s", k)
 		}
 	}
 	for h, k := range after {
-		if _, ok := before[h]; !ok {
-			logger.Infof("service key added: %s %s", k.name, k.id())
+		if old, ok := before[h]; !ok {
+			logger.Infof("service key added: %s", k)
+		} else if old.String() != k.String() {
+			logger.Infof("service key changed: %s, was: %s", k, old)
 		}
 	}
 	w.changed()
 }
 
-// Watch reads the tokens file again whenever it changes and saves the uses of
-// the keys. It calls changed after new keys came into force, and never returns.
+// Watch reads the tokens file again whenever it changes. It calls changed
+// after new keys came into force, and never returns.
 func Watch(path string, changed func()) {
 	w := &watcher{path: path, changed: changed}
-	saved := time.Now()
+	logged := time.Now()
 	for {
 		// the first check comes at once: the file may have changed since Load
 		w.check()
-		if time.Since(saved) >= saveInterval {
-			saved = time.Now()
-			saveUsage()
-			if w.err != nil {
-				logger.Error("service keys: the tokens file is still not usable, the keys in force stay valid: " + w.err.Error())
-			}
+		if w.err == nil {
+			logged = time.Now()
+		} else if time.Since(logged) >= saveInterval {
+			logged = time.Now()
+			logger.Error("service keys: the tokens file is still not used, the keys in force stay valid: " + w.err.Error())
 		}
 		time.Sleep(checkInterval)
 	}

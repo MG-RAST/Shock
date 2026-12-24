@@ -38,9 +38,9 @@ ragstack  <sha256>
     (umask 077; printf 'shocksvc_%s' "$(openssl rand -hex 32)" > gowe.secret)
     sha256sum < gowe.secret
 
-* The file is read again within about 20 seconds of a change, without a restart. Removing a line ends the use of that key; transfers already running go on. Replace the file in one step (write a new one, then `mv`). If the new file has an error or is missing, **the keys in force stay valid** and the error is logged every minute until it is corrected.
+* The file is read again within about 20 seconds of a change, without a restart. Removing a line ends the use of that key and of the download URLs made with it; transfers already running go on. Replace the file in one step (write a new one, then `mv`). If the new file has an error, has no keys at all, or is missing, **the keys in force stay valid** and the error is logged every minute until it is corrected.
 * A name can have several keys, so a key can be replaced without an interruption: add the new one, change the service, remove the old one.
-* With `from=` a key works only from those addresses. Behind a reverse proxy set `trusted_proxies`, or every client seems to have the proxy's address.
+* With `from=` a key works only from those addresses. A download URL (`?download_url`) made with it works from anywhere, once, for a month. Behind a reverse proxy set `trusted_proxies`, or every client seems to have the proxy's address.
 * `GET /service-keys` (admin) lists the keys with their last use and the addresses they were used from. A key is shown by the first 12 digits of its hash. The first use from a new address is logged.
 * Keys have no end date.
 

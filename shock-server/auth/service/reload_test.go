@@ -3,6 +3,7 @@ package service
 import (
 	"net/netip"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -55,6 +56,7 @@ func TestReload(t *testing.T) {
 		func() { put("gowe zz\n", 0o600) },
 		func() { put("gowe "+hashOf(a)+"\n", 0o644) },
 		func() { os.Remove(p) },
+		func() { put("# nothing\n", 0o600) },
 	} {
 		before := n
 		breakIt()
@@ -69,6 +71,34 @@ func TestReload(t *testing.T) {
 		assert.NoError(t, w.err)
 		assert.Equal(t, before+1, n)
 	}
+}
+
+// TestReloadAfterReadError: a file that could not be read is read again
+// although it did not change since.
+func TestReloadAfterReadError(t *testing.T) {
+	mockUsers(t)
+	a, b := SecretPrefix+"a", SecretPrefix+"b"
+	p := writeTokens(t, "gowe "+hashOf(a)+"\n", 0o600)
+	assert.NoError(t, Load(p))
+	w := &watcher{path: p, changed: func() {}}
+	w.check()
+	w.check()
+	os.WriteFile(p, []byte("gowe "+hashOf(b)+" from=10.0.0.1\n"), 0o600)
+	var lim, low syscall.Rlimit
+	assert.NoError(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim))
+	low = lim
+	low.Cur = 0
+	assert.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low))
+	w.check()
+	w.check()
+	err := w.err
+	assert.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim))
+	assert.Error(t, err)
+	assert.True(t, works(a))
+	w.check()
+	assert.NoError(t, w.err)
+	assert.True(t, works(b) && !works(a))
+	assert.Equal(t, "gowe "+hashOf(b)[:12]+" from=10.0.0.1/32", inForce()[hashOf(b)].String())
 }
 
 func TestFrom(t *testing.T) {

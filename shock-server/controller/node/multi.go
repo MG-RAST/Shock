@@ -192,7 +192,7 @@ func (cr *NodeController) ReadMany(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// set preauth
-		if p, err := preauth.New(preauthId, "download", nodeIds, options, u.LoginUuid()); err != nil {
+		if p, err := preauth.New(preauthId, "download", nodeIds, options, u.LoginUuid(), u.ServiceKey); err != nil {
 			err_msg := "err@node_ReadMany: (download_url) " + err.Error()
 			logger.Error(err_msg)
 			responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)

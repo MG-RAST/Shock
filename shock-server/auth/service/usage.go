@@ -14,7 +14,7 @@ import (
 
 // maxAddresses is how many addresses are kept per key; the one used least
 // recently is dropped first.
-const maxAddresses = 20
+const maxAddresses = 100
 
 // usageCollection keeps the uses across restarts.
 const usageCollection = "ServiceKeyUsage"
@@ -133,6 +133,14 @@ func LoadUsage() {
 		if uses[u.Hash] == nil {
 			uses[u.Hash] = u
 		}
+	}
+}
+
+// SaveUsage saves the uses of the keys regularly. It never returns.
+func SaveUsage() {
+	for {
+		time.Sleep(saveInterval)
+		saveUsage()
 	}
 }
 

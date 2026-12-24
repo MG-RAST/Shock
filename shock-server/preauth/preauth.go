@@ -31,6 +31,9 @@ type PreAuth struct {
 	// an anonymous one). Delivery grants only what the creator can still
 	// read. Records written before this field existed have none.
 	Creator string `bson:"creator,omitempty" json:"creator,omitempty"`
+	// ServiceKey is the hash of the service key the creator used, if any. The
+	// preauth ends with that key.
+	ServiceKey string `bson:"service_key,omitempty" json:"-"`
 }
 
 // Initialize is an explicit init. Requires db.Initialize
@@ -43,9 +46,10 @@ func Initialize() {
 }
 
 // New preauth takes the id, type, node ids, a map of options and the uuid of
-// the creating user ("public" for an anonymous user)
-func New(id string, t string, nids []string, opts map[string]string, creator string) (p *PreAuth, err error) {
-	p = &PreAuth{Id: id, Type: t, Nodes: nids, Options: opts, ValidTill: time.Now().AddDate(0, 1, 0), Creator: creator}
+// the creating user ("public" for an anonymous user) and, if they used one,
+// the hash of their service key
+func New(id string, t string, nids []string, opts map[string]string, creator, serviceKey string) (p *PreAuth, err error) {
+	p = &PreAuth{Id: id, Type: t, Nodes: nids, Options: opts, ValidTill: time.Now().AddDate(0, 1, 0), Creator: creator, ServiceKey: serviceKey}
 	ctx, cancel := db.Ctx()
 	defer cancel()
 	if _, err = collection().ReplaceOne(ctx, db.M{"id": p.Id}, p, options.Replace().SetUpsert(true)); err != nil {
