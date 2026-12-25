@@ -105,7 +105,7 @@ create_key [options...] <name>
     Note: makes an API key with which your programs log in as you; use it with --token_file
     --key_file=<p>              File to write the key to, required; it must not exist
     --days=<i>                  Days until the key ends, default is 365, the most allowed
-    --read_only                 The key cannot change anything
+    --read_only                 The key is for reading only
 
 delete_key <id>
     Note: revokes an API key

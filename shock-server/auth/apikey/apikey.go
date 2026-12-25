@@ -4,7 +4,7 @@
 //
 // A key belongs to the login it was made with. It gives that login's rights,
 // those of the accounts linked to it included, but never admin rights, and
-// with read_only no request that changes something. Only the sha256 of the
+// with read_only only GET and HEAD requests. Only the sha256 of the
 // secret is stored; the secret is shown once, when the key is made.
 //
 // The login cache is that of one server process, as with account links: a
@@ -197,16 +197,22 @@ func Valid(hash string) (bool, error) {
 	return err == nil, err
 }
 
+// IsKey reports whether header carries an API key, valid or not.
+func IsKey(header string) bool {
+	_, secret, _ := strings.Cut(header, " ")
+	return strings.HasPrefix(strings.TrimSpace(secret), SecretPrefix)
+}
+
 // Auth returns the user of the key in header and when the key ends. Errors:
 // ErrNotKey when the header carries no key, e.ErrCredentialsRejected for an
 // unknown or expired one, e.ErrAuthUnavailable when MongoDB fails.
 func Auth(header string) (*user.User, time.Time, error) {
-	scheme, secret, _ := strings.Cut(header, " ")
-	secret = strings.TrimSpace(secret)
-	if !strings.HasPrefix(secret, SecretPrefix) {
+	if !IsKey(header) {
 		return nil, time.Time{}, ErrNotKey
 	}
-	if s := strings.ToLower(scheme); !conf.AUTH_API_KEYS || s != "bearer" && s != "oauth" {
+	scheme, secret, _ := strings.Cut(header, " ")
+	secret = strings.TrimSpace(secret)
+	if s := strings.ToLower(scheme); s != "bearer" && s != "oauth" {
 		return nil, time.Time{}, e.ErrCredentialsRejected
 	}
 	fail := func(err error) (*user.User, time.Time, error) {

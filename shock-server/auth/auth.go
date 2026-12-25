@@ -78,7 +78,7 @@ func Initialize() error {
 	authRejected.reset()
 	authMethods = []authMethod{}
 	if err := service.SetTrustedProxies(conf.AUTH_TRUSTED_PROXIES); err != nil {
-		return err
+		return fmt.Errorf("[Auth] trusted_proxies: %w", err)
 	}
 	if conf.AUTH_SERVICE_TOKENS_FILE != "" {
 		if err := service.Load(conf.AUTH_SERVICE_TOKENS_FILE); err != nil {
@@ -86,16 +86,10 @@ func Initialize() error {
 		}
 		authMethods = append(authMethods, exclusive(service.Auth))
 	}
-	useOAuth := len(conf.AUTH_OAUTH) > 0
-	useGlobus := conf.AUTH_GLOBUS_TOKEN_URL != "" && conf.AUTH_GLOBUS_PROFILE_URL != ""
 	if conf.AUTH_API_KEYS {
 		if err := apikey.Initialize(); err != nil {
 			return err
 		}
-	}
-	// without api_keys it refuses the keys users still have, so that they are
-	// not sent to a remote token server
-	if conf.AUTH_API_KEYS || useOAuth || useGlobus {
 		authMethods = append(authMethods, exclusive(apikey.Auth))
 	}
 	if conf.AUTH_BVBRC {
@@ -110,10 +104,10 @@ func Initialize() error {
 	if oidc.Enabled() {
 		authMethods = append(authMethods, exclusive(oidcAuth))
 	}
-	if useOAuth {
+	if len(conf.AUTH_OAUTH) > 0 {
 		authMethods = append(authMethods, remote(realmGuard(noExpiry(oauth.Auth))))
 	}
-	if useGlobus {
+	if conf.AUTH_GLOBUS_TOKEN_URL != "" && conf.AUTH_GLOBUS_PROFILE_URL != "" {
 		authMethods = append(authMethods, remote(realmGuard(noExpiry(globus.Auth))))
 	}
 
@@ -151,6 +145,12 @@ func Authenticate(header string) (u *user.User, err error) {
 	}
 	if err = authRejected.lookup(header); err != nil {
 		return nil, err
+	}
+
+	if !conf.AUTH_API_KEYS && apikey.IsKey(header) {
+		// a key made before the option was switched off is not sent to a
+		// remote token server
+		return nil, ErrInvalidCredentials
 	}
 
 	generation := authCache.currentGeneration()

@@ -7,6 +7,7 @@ import (
 
 	"github.com/MG-RAST/Shock/shock-server/auth/service"
 	"github.com/MG-RAST/Shock/shock-server/conf"
+	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/stretchr/testify/assert"
 )
@@ -41,6 +42,8 @@ func TestInitializeWithoutAPIKeys(t *testing.T) {
 		conf.AUTH_OAUTH, conf.AUTH_API_KEYS, conf.AUTH_TRUSTED_PROXIES, conf.AUTH_SERVICE_TOKENS_FILE, authMethods = oldOAuth, oldKeys, oldProxies, oldFile, oldMethods
 		service.SetTrustedProxies("")
 	}()
+	conf.LOG_OUTPUT = "console"
+	logger.Initialize()
 	conf.AUTH_OAUTH = map[string]string{"oauth": "http://127.0.0.1:1/"}
 	conf.AUTH_API_KEYS, conf.AUTH_TRUSTED_PROXIES, conf.AUTH_SERVICE_TOKENS_FILE = false, "10.0.0.1", ""
 	assert.NoError(t, Initialize())
