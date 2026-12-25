@@ -20,11 +20,15 @@ const cacheSweepInterval = time.Minute
 // entry's size does not depend on the header's size.
 type cache struct {
 	sync.RWMutex
-	m         map[string]cacheValue
-	lastSweep time.Time
-	// generation counts the calls of clear
-	generation uint64
+	m          map[string]cacheValue
+	lastSweep  time.Time
+	generation generation
 }
+
+// generation counts the calls of clear and of dropKey. They are apart so that
+// a user who revokes keys all the time does not keep the logins of others out
+// of the cache.
+type generation struct{ cleared, keysDropped uint64 }
 
 type cacheValue struct {
 	expires time.Time
@@ -77,7 +81,7 @@ func (c *cache) add(header string, u *user.User, credentialExpiry time.Time) {
 	c.addAt(c.currentGeneration(), header, u, credentialExpiry)
 }
 
-func (c *cache) currentGeneration() uint64 {
+func (c *cache) currentGeneration() generation {
 	c.RLock()
 	defer c.RUnlock()
 	return c.generation
@@ -88,11 +92,11 @@ func (c *cache) clear() {
 	c.Lock()
 	defer c.Unlock()
 	c.m = make(map[string]cacheValue)
-	c.generation++
+	c.generation.cleared++
 }
 
-// dropKey drops the logins made with the API key hash, and those of logins
-// that are being checked now.
+// dropKey drops the logins made with the API key hash, and those with any API
+// key that are being checked now.
 func (c *cache) dropKey(hash string) {
 	c.Lock()
 	defer c.Unlock()
@@ -101,12 +105,13 @@ func (c *cache) dropKey(hash string) {
 			delete(c.m, k)
 		}
 	}
-	c.generation++
+	c.generation.keysDropped++
 }
 
-// addAt is add for a login whose check began at generation; it adds nothing
-// if the cache was cleared, or a key dropped, since.
-func (c *cache) addAt(generation uint64, header string, u *user.User, credentialExpiry time.Time) {
+// addAt is add for a login whose check began at that generation; it adds nothing
+// if the cache was cleared since or, for a login with an API key, a key
+// was dropped.
+func (c *cache) addAt(began generation, header string, u *user.User, credentialExpiry time.Time) {
 	now := time.Now()
 	expires := now.Add(time.Duration(conf.AUTH_CACHE_TIMEOUT) * time.Minute)
 	if !credentialExpiry.IsZero() && credentialExpiry.Before(expires) {
@@ -115,7 +120,7 @@ func (c *cache) addAt(generation uint64, header string, u *user.User, credential
 	k := cacheKey(header)
 	c.Lock()
 	defer c.Unlock()
-	if c.generation != generation {
+	if c.generation.cleared != began.cleared || u.APIKey != "" && c.generation.keysDropped != began.keysDropped {
 		return
 	}
 	if _, ok := c.m[k]; !ok {

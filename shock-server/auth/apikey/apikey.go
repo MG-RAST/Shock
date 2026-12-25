@@ -13,6 +13,7 @@
 package apikey
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -48,6 +49,8 @@ const (
 	keepExpired = 30 * 24 * time.Hour
 	// useInterval is how exact the last use of a key is recorded.
 	useInterval = time.Minute
+	// useTimeout limits how long recording it can hold up a request.
+	useTimeout = 3 * time.Second
 )
 
 var (
@@ -203,7 +206,7 @@ func Auth(header string) (*user.User, time.Time, error) {
 	if !strings.HasPrefix(secret, SecretPrefix) {
 		return nil, time.Time{}, ErrNotKey
 	}
-	if s := strings.ToLower(scheme); s != "bearer" && s != "oauth" {
+	if s := strings.ToLower(scheme); !conf.AUTH_API_KEYS || s != "bearer" && s != "oauth" {
 		return nil, time.Time{}, e.ErrCredentialsRejected
 	}
 	fail := func(err error) (*user.User, time.Time, error) {
@@ -239,7 +242,7 @@ func Used(hash string, addr netip.Addr) {
 	}
 	used[hash] = now
 	usedMu.Unlock()
-	ctx, cancel := db.Ctx()
+	ctx, cancel := context.WithTimeout(context.Background(), useTimeout)
 	defer cancel()
 	// no upsert: the key may have been revoked meanwhile
 	if _, err := collection().UpdateOne(ctx, db.M{"_id": hash}, db.M{"$set": db.M{"last_used": now, "last_address": addr.String()}}); err != nil {

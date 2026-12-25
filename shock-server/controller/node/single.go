@@ -664,6 +664,10 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
 			return
 		}
+		if u.ReadOnly { // it sends the file to an address of the caller's choice
+			request.AuthError(e.ErrReadOnlyKey, w, r)
+			return
+		}
 		if n.Type == "subset" {
 			err_msg := "subset nodes do not currently support download_post operation"
 			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)

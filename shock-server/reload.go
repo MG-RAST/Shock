@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/MG-RAST/Shock/shock-server/auth/apikey"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/node"
@@ -79,6 +80,11 @@ func reloadDB() (err error) {
 		return err
 	}
 	preauth.Initialize()
+	if conf.AUTH_API_KEYS {
+		if err = apikey.Initialize(); err != nil {
+			return err
+		}
+	}
 	if err = versions.Initialize(); err != nil {
 		return err
 	}

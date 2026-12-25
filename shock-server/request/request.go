@@ -73,10 +73,10 @@ func Authenticate(req *http.Request) (u *user.User, err error) {
 		}
 	}
 	if u.APIKey != "" {
+		apikey.Used(u.APIKey, clientAddr(req))
 		if u.ReadOnly && req.Method != http.MethodGet && req.Method != http.MethodHead {
 			return nil, e.ErrReadOnlyKey
 		}
-		apikey.Used(u.APIKey, clientAddr(req))
 	}
 	return
 }

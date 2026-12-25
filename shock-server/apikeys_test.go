@@ -230,6 +230,8 @@ func TestAPIKeys(t *testing.T) {
 	is(200, "root", "DELETE", "/user/keys/"+full.Id)
 	is(401, full.Key, "GET", "/node/"+mine)
 
+	other0 := make1("other", "name=o0")
+
 	// the end of a key, for the key and its download URLs
 	short := make1("main", "name=short&days=1")
 	link = downloadURL(short.Key, mine)
@@ -239,6 +241,12 @@ func TestAPIKeys(t *testing.T) {
 	is(401, short.Key, "GET", "/node/"+mine)
 	is(401, "", "GET", link)
 	assert.Len(t, list("main", ""), 1) // still listed
+
+	// off: refused, not unknown to every method
+	conf.AUTH_API_KEYS = false
+	auth.ForgetLogins()
+	is(401, other0.Key, "GET", "/node/"+others)
+	conf.AUTH_API_KEYS = true
 
 	// a user that becomes a delegate has no key any more
 	other := make1("other", "name=o")

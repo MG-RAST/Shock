@@ -129,13 +129,15 @@ shock-client delete_key --token_file=bvbrc-token <id>
 * The secret (`key`) is shown once, in the answer to `POST`. Shock keeps only its sha256. If it is lost, make a new key.
 * `days` is 1 to 365, 365 if not given. Nobody is reminded: `GET /user/keys` shows when a key ends and when and from which address it was last used. An expired key is listed for 30 more days. A login can have 20 valid keys.
 * A key works for this Shock server only, for BV-BRC jobs or other services it is of no use.
-* With `read_only=true` only GET and HEAD requests are accepted; others get 403. Such a key can still make download URLs (`?download_url`).
+* With `read_only=true` only GET and HEAD requests are accepted; others get 403, and so does `?download_post`. Such a key can still make download URLs (`?download_url`), and the first download by `size` index notes that index in the node, as for every reader.
 * A key belongs to the login it was made with and has the rights that login has at the time of use, those of linked accounts included. Two things need a login and not a key: making, listing and revoking keys, and changing account links.
 * A key never has admin rights, also not that of an admin. Service accounts and delegates cannot have one; they use `service_tokens_file`.
 * Revoking works at once, also for download URLs made with the key; transfers already running go on. With several servers on one database the others learn of it only when their cached logins expire (`cache_timeout`).
 * A key does not depend on the token it was made with. So whoever gets hold of a token of a user can make a key and keep access for up to a year. After a token was lost look at `GET /user/keys` and revoke what is not yours. A key also stays valid when the account is closed at BV-BRC or Google.
 * An admin can list the keys of a user with `GET /user/keys?username=<name>` and revoke any. Making and revoking is in the log ("api key added", "api key revoked").
 * Keys are kept in the `APIKeys` collection. Starting the server with `--reload` drops them with the rest of the database.
+* Switching `api_keys` off suspends the keys; it does not revoke them. They work again when it is switched on.
+* Behind a reverse proxy set `trusted_proxies`, or every key seems to be used from the proxy's address.
 * Send keys over https only.
 
 # Basic access authentication

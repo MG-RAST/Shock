@@ -2,6 +2,7 @@ package shock
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strconv"
 	"time"
@@ -38,6 +39,9 @@ func (c *Client) CreateKey(ctx context.Context, name string, days int, readOnly 
 	var k APIKey
 	if err := c.doRequest(ctx, "POST", "/user/keys", q, &k); err != nil {
 		return nil, err
+	}
+	if k.Key == "" {
+		return nil, errors.New("the server sent no key")
 	}
 	return &k, nil
 }

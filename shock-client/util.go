@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -115,6 +116,10 @@ func createKey(ctx context.Context, name, path string) (*sc.APIKey, error) {
 	if err != nil {
 		f.Close()
 		os.Remove(path)
+		var ae *sc.APIError
+		if !errors.As(err, &ae) {
+			err = fmt.Errorf("%w\nA key may have been made all the same: see \"shock-client keys\" and revoke it with delete_key", err)
+		}
 		return nil, err
 	}
 	_, err = f.WriteString(k.Key + "\n")
