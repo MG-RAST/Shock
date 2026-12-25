@@ -9,12 +9,14 @@ import (
 	"net/url"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/auth"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
 	"github.com/MG-RAST/Shock/shock-server/logger"
 	"github.com/MG-RAST/Shock/shock-server/node"
+	"github.com/MG-RAST/Shock/shock-server/node/locker"
 	"github.com/MG-RAST/Shock/shock-server/preauth"
 	"github.com/MG-RAST/Shock/shock-server/user"
 	"github.com/stretchr/testify/assert"
@@ -149,6 +151,8 @@ func TestLinkedAccountNodes(t *testing.T) {
 
 	// index, acl, update and delete with the other login's rights
 	assert.Equal(t, 200, code("login", "PUT", "/node/"+ofMain+"/index/line"))
+	// wait for the index job: it reads conf values that other tests change
+	assert.Eventually(t, func() bool { return locker.IndexLockMgr.Get(ofMain, "line") == nil }, 30*time.Second, 10*time.Millisecond)
 	assert.Equal(t, 200, code("login", "PUT", "/node/"+ofMain+"/acl/read?users=other"))
 	assert.Equal(t, 200, code("login", "DELETE", "/node/"+ofMain))
 	assert.Equal(t, 401, code("login", "DELETE", "/node/"+ofOther))
