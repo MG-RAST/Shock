@@ -80,6 +80,7 @@ Changes from the parser used before Shock switched to go-ini:
 | oidc_providers | string | "" | OpenID Connect providers whose ID tokens are accepted: comma-separated `<label> <issuer URL> <client id> [<client id> ...]` entries, e.g. `google https://accounts.google.com 1234.apps.googleusercontent.com`. See [Authorization](API/Authorization.md) |
 | oidc_signup | bool | false | Let every account of an oidc provider log in. When off, only accounts that have a user record here can: those granted access to a node, or linked to another account |
 | account_links | bool | false | Let users link several logins to one account (`/user/links`) |
+| api_keys | bool | false | Let users make personal API keys for their own programs (`/user/keys`). See [Authorization](API/Authorization.md) |
 | globus_token_url | string | "" | Globus token URL for authentication |
 | globus_profile_url | string | "" | Globus profile URL for authentication |
 | oauth_urls | string | "" | Comma-separated list of OAuth URLs |

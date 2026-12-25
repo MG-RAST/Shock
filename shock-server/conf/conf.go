@@ -159,6 +159,8 @@ var (
 	AUTH_OIDC_SIGNUP    bool
 	AUTH_ACCOUNT_LINKS  bool
 
+	AUTH_API_KEYS bool
+
 	// Default Chunksize for size virtual index
 	CHUNK_SIZE int64 = 1048576
 
@@ -405,6 +407,9 @@ func Print() {
 	if AUTH_BVBRC || AUTH_SERVICE_TOKENS_FILE != "" {
 		fmt.Printf("##### Auth #####\nbvbrc:\t%v\nbvbrc_issuers:\t%s\nservice_tokens_file:\t%s\n\n", AUTH_BVBRC, AUTH_BVBRC_ISSUERS, AUTH_SERVICE_TOKENS_FILE)
 	}
+	if AUTH_API_KEYS {
+		fmt.Printf("api_keys:\t%v\n\n", AUTH_API_KEYS)
+	}
 	if AUTH_OIDC_PROVIDERS != "" || AUTH_ACCOUNT_LINKS {
 		fmt.Printf("oidc_providers:\t%s\noidc_signup:\t%v\naccount_links:\t%v\n\n", AUTH_OIDC_PROVIDERS, AUTH_OIDC_SIGNUP, AUTH_ACCOUNT_LINKS)
 	}
@@ -489,6 +494,7 @@ func GetConfiguration(c *INI) (c_store *Config_store, err error) {
 	c_store.AddString(&AUTH_OIDC_PROVIDERS, "", "Auth", "oidc_providers", "", "comma-separated \"<label> <issuer URL> <client id> ...\" entries whose OpenID Connect ID tokens are accepted; users are named <sub>@<label>")
 	c_store.AddBool(&AUTH_OIDC_SIGNUP, false, "Auth", "oidc_signup", "", "let any account of an oidc provider log in; off: only accounts that have a user record here (granted access to a node, or linked)")
 	c_store.AddBool(&AUTH_ACCOUNT_LINKS, false, "Auth", "account_links", "", "let a user link several logins to one account (/user/links)")
+	c_store.AddBool(&AUTH_API_KEYS, false, "Auth", "api_keys", "", "let users make personal API keys for their programs (/user/keys)")
 	c_store.AddString(&AUTH_GLOBUS_TOKEN_URL, "", "Auth", "globus_token_url", "", "")
 	c_store.AddString(&AUTH_GLOBUS_PROFILE_URL, "", "Auth", "globus_profile_url", "", "")
 	c_store.AddString(&AUTH_OAUTH_URL_STR, "", "Auth", "oauth_urls", "", "")

@@ -47,7 +47,7 @@ func main() {
 	}
 	// flags after an argument are not read: "unlink NAME --token_file=..."
 	// would act for another account
-	most := map[string]int{"login": 0, "logout": 0, "whoami": 0, "link": 0, "unlink": 1}
+	most := map[string]int{"login": 0, "logout": 0, "whoami": 0, "link": 0, "unlink": 1, "keys": 0, "create_key": 1, "delete_key": 1}
 	if n, ok := most[command]; ok && len(args) > n {
 		exitError("too many arguments; options go before them")
 	}
@@ -109,6 +109,24 @@ func main() {
 			exitError("missing required username")
 		}
 		err = client.UnlinkLogin(ctx, args[0])
+	case "keys":
+		var keys []sc.APIKey
+		if keys, err = client.ListKeys(ctx); err == nil {
+			exitOutput(&keys)
+		}
+	case "create_key":
+		if len(args) < 1 || keyFile == "" {
+			exitError("missing required name or --key_file")
+		}
+		var key *sc.APIKey
+		if key, err = createKey(ctx, args[0], keyFile); err == nil {
+			exitOutput(&key)
+		}
+	case "delete_key":
+		if len(args) < 1 {
+			exitError("missing required id")
+		}
+		err = client.DeleteKey(ctx, args[0])
 	case "info":
 		var info *sc.ServerInfo
 		info, err = client.ServerInfo(ctx)

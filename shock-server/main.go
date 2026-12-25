@@ -178,6 +178,11 @@ func newRouter() chi.Router {
 		router.Post("/user/links", ucon.AddLink)
 		router.Delete("/user/links/{username}", ucon.RemoveLink)
 	}
+	if conf.AUTH_API_KEYS {
+		router.Get("/user/keys", ucon.ListKeys)
+		router.Post("/user/keys", ucon.AddKey)
+		router.Delete("/user/keys/{id}", ucon.RemoveKey)
+	}
 	router.Get("/service-keys", func(w http.ResponseWriter, r *http.Request) {
 		if !requireAdmin(w, r) {
 			return

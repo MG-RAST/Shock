@@ -1,5 +1,5 @@
-// Package user implements the /user resource: the caller's own account and
-// the logins linked to it.
+// Package user implements the /user resource: the caller's own account, the
+// logins linked to it and its API keys.
 package user
 
 import (
@@ -113,7 +113,7 @@ func AddLink(w http.ResponseWriter, r *http.Request) {
 // RemoveLink: DELETE /user/links/{username} separates a linked login from the
 // caller's account; an admin may do so for any account.
 func RemoveLink(w http.ResponseWriter, r *http.Request) {
-	u := authenticate(w, r)
+	u := authenticateLogin(w, r)
 	if u == nil {
 		return
 	}

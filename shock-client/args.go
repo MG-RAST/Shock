@@ -26,6 +26,7 @@ var (
 	column      int
 	compression string
 	copy        string
+	days        int
 	debug       bool
 	dir         string
 	direction   string
@@ -35,6 +36,7 @@ var (
 	filepath    string
 	force       bool
 	index       string
+	keyFile     string
 	length      int
 	limit       int
 	loginPort   int
@@ -47,6 +49,7 @@ var (
 	part        int
 	parts       string
 	pretty      bool
+	readOnly    bool
 	remote      string
 	seek        int
 	shock_url   string
@@ -94,6 +97,18 @@ link [options...]
 
 unlink <username>
     Note: separates a linked login from your account
+
+keys
+    Note: lists your personal API keys
+
+create_key [options...] <name>
+    Note: makes an API key with which your programs log in as you; use it with --token_file
+    --key_file=<p>              File to write the key to, required; it must not exist
+    --days=<i>                  Days until the key ends, default is 365, the most allowed
+    --read_only                 The key cannot change anything
+
+delete_key <id>
+    Note: revokes an API key
 
 info
     Note: returns shock-server info from base url
@@ -189,6 +204,7 @@ func setFlags() (flags *flag.FlagSet) {
 	flags.IntVar(&column, "column", 0, "")
 	flags.StringVar(&compression, "compression", "", "")
 	flags.StringVar(&copy, "copy", "", "")
+	flags.IntVar(&days, "days", 0, "")
 	flags.BoolVar(&debug, "debug", false, "")
 	flags.StringVar(&dir, "dir", ".", "")
 	flags.StringVar(&direction, "direction", "", "")
@@ -198,6 +214,7 @@ func setFlags() (flags *flag.FlagSet) {
 	flags.StringVar(&filepath, "filepath", "", "")
 	flags.BoolVar(&force, "force", false, "")
 	flags.StringVar(&index, "index", "", "")
+	flags.StringVar(&keyFile, "key_file", "", "")
 	flags.IntVar(&length, "length", 0, "")
 	flags.IntVar(&limit, "limit", 0, "")
 	flags.IntVar(&loginPort, "login_port", 0, "")
@@ -210,6 +227,7 @@ func setFlags() (flags *flag.FlagSet) {
 	flags.IntVar(&part, "part", 0, "")
 	flags.StringVar(&parts, "parts", "", "")
 	flags.BoolVar(&pretty, "pretty", false, "")
+	flags.BoolVar(&readOnly, "read_only", false, "")
 	flags.StringVar(&remote, "remote", "", "")
 	flags.IntVar(&seek, "seek", -1, "")
 	flags.StringVar(&shock_url, "shock_url", "http://localhost:7445", "")

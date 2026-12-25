@@ -252,6 +252,7 @@ func TestGetUserInfoScheme(t *testing.T) {
 		{"get", "e", "", []string{"--token_file=" + file}, "filetoken", "OAuth"},
 		{"get", "", "", []string{"--token_file=" + file, "--bearer=mgrast"}, "filetoken", "mgrast"},
 		{"get", "", "", []string{"--token_file=" + file, "--token=t"}, "t", "mgrast"},
+		{"get", "shockkey_1", "", nil, "shockkey_1", "Bearer"},
 		{"link", "e", "", nil, "e", "OAuth"},
 		{"link", "", "", []string{"--token=t", "--bearer=Bearer"}, "t", "Bearer"},
 	}
@@ -278,4 +279,37 @@ func TestLoginServerMustBeNamed(t *testing.T) {
 func TestLinkError(t *testing.T) {
 	assert.ErrorContains(t, linkError(&sc.APIError{StatusCode: 400}), "account_links")
 	assert.NotContains(t, linkError(&sc.APIError{StatusCode: 409}).Error(), "account_links")
+}
+
+func TestCreateKey(t *testing.T) {
+	status := 200
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "POST /user/keys?days=9&name=my+laptop&read_only=true", r.Method+" "+r.URL.String())
+		w.WriteHeader(status)
+		if status == 200 {
+			io.WriteString(w, `{"status":200,"data":{"id":"i1","key":"shockkey_1"},"error":null}`)
+		} else {
+			io.WriteString(w, `{"status":400,"data":null,"error":["no"]}`)
+		}
+	}))
+	defer srv.Close()
+	client, days, readOnly = sc.New(srv.URL), 9, true
+	defer func() { client, days, readOnly = nil, 0, false }()
+
+	path := fp.Join(t.TempDir(), "key")
+	k, err := createKey(context.Background(), "my laptop", path)
+	assert.NoError(t, err)
+	assert.Equal(t, "i1", k.ID)
+	assert.Empty(t, k.Key)
+	b, _ := os.ReadFile(path)
+	assert.Equal(t, "shockkey_1\n", string(b))
+	fi, _ := os.Stat(path)
+	assert.Equal(t, os.FileMode(0600), fi.Mode().Perm())
+	_, err = createKey(context.Background(), "my laptop", path)
+	assert.ErrorIs(t, err, os.ErrExist)
+
+	status = 400
+	_, err = createKey(context.Background(), "my laptop", path+"2")
+	assert.Error(t, err)
+	assert.NoFileExists(t, path+"2")
 }

@@ -91,8 +91,21 @@ func (c *cache) clear() {
 	c.generation++
 }
 
+// dropKey drops the logins made with the API key hash, and those of logins
+// that are being checked now.
+func (c *cache) dropKey(hash string) {
+	c.Lock()
+	defer c.Unlock()
+	for k, v := range c.m {
+		if v.user.APIKey == hash {
+			delete(c.m, k)
+		}
+	}
+	c.generation++
+}
+
 // addAt is add for a login whose check began at generation; it adds nothing
-// if the cache was cleared since.
+// if the cache was cleared, or a key dropped, since.
 func (c *cache) addAt(generation uint64, header string, u *user.User, credentialExpiry time.Time) {
 	now := time.Now()
 	expires := now.Add(time.Duration(conf.AUTH_CACHE_TIMEOUT) * time.Minute)

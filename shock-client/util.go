@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	sc "github.com/MG-RAST/Shock/clients/shock-go"
 )
 
 const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -89,11 +92,40 @@ func getUserInfo(command string) (host string, tkn string, br string) {
 			exitError(tokenFile + " is empty")
 		}
 	}
+	if strings.HasPrefix(tkn, "shockkey_") {
+		br = "Bearer" // a personal API key has no other scheme
+		return
+	}
 	// "mgrast" is no scheme of the logins that can be linked
 	if !bearerSet && (tokenFile != "" && token == "" || command == "link") {
 		br = "OAuth"
 	}
 	return
+}
+
+// createKey makes an API key and writes it to the new file path, readable by
+// the user only. The returned key is without the secret.
+func createKey(ctx context.Context, name, path string) (*sc.APIKey, error) {
+	// first, since a key that cannot be saved would be lost
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	k, err := client.CreateKey(ctx, name, days, readOnly)
+	if err != nil {
+		f.Close()
+		os.Remove(path)
+		return nil, err
+	}
+	_, err = f.WriteString(k.Key + "\n")
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the key %s was made but not saved, revoke it with delete_key: %w", k.ID, err)
+	}
+	k.Key = ""
+	return k, nil
 }
 
 func buildDownloadUrl(host string, id string) string {

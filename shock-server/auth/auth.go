@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/auth/apikey"
 	"github.com/MG-RAST/Shock/shock-server/auth/basic"
 	"github.com/MG-RAST/Shock/shock-server/auth/bvbrc"
 	"github.com/MG-RAST/Shock/shock-server/auth/globus"
@@ -84,6 +85,12 @@ func Initialize() error {
 			return err
 		}
 		authMethods = append(authMethods, exclusive(service.Auth))
+	}
+	if conf.AUTH_API_KEYS {
+		if err := apikey.Initialize(); err != nil {
+			return err
+		}
+		authMethods = append(authMethods, exclusive(apikey.Auth))
 	}
 	if conf.AUTH_BVBRC {
 		if err := bvbrc.SetIssuers(conf.AUTH_BVBRC_ISSUERS); err != nil {
@@ -232,6 +239,11 @@ func LoginToLink(header string) (*user.User, error) {
 		return nil, ErrInvalidCredentials
 	}
 	return u, err
+}
+
+// ForgetKey drops the remembered login of a personal API key that was revoked.
+func ForgetKey(hash string) {
+	authCache.dropKey(hash)
 }
 
 // ForgetLogins drops all remembered logins and refusals. It is called when

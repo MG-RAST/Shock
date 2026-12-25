@@ -24,6 +24,9 @@ var (
 	// ErrAuthUnavailable: the credential could not be checked, e.g. the
 	// token server or MongoDB failed (503).
 	ErrAuthUnavailable = stderrors.New(AuthUnavailable)
+	// ErrReadOnlyKey: a read-only API key was used for a request that may
+	// change something (403).
+	ErrReadOnlyKey = stderrors.New("This API key is read-only")
 )
 
 const (
