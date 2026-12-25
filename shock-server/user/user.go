@@ -32,6 +32,10 @@ type User struct {
 	login *User
 	// ServiceKey is the hash of the service key used to log in, else "".
 	ServiceKey string `bson:"-" json:"-"`
+	// APIKey is the hash of the personal API key used to log in, else "".
+	APIKey string `bson:"-" json:"-"`
+	// ReadOnly: that key may not be used to change anything.
+	ReadOnly bool `bson:"-" json:"-"`
 }
 
 // Initialize creates a copy of the mongodb connection and then uses that connection to

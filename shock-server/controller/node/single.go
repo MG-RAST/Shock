@@ -638,7 +638,7 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 				preauthFilename = preauthFilename + "." + compressionFormat
 			}
 			// set preauth
-			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options, u.LoginUuid(), u.ServiceKey); err != nil {
+			if p, err := preauth.New(util.RandString(20), "download", []string{n.Id}, options, u.LoginUuid(), u.ServiceKey, u.APIKey); err != nil {
 				err_msg := "err:@node_Read: (download_url) " + err.Error()
 				logger.Error(err_msg)
 				responder.RespondWithError(w, r, http.StatusInternalServerError, err_msg)
@@ -662,6 +662,10 @@ func (cr *NodeController) Read(w http.ResponseWriter, r *http.Request) {
 			err_msg := "download_post is disabled on this server ([Uploads] download_post=false)"
 			logger.Error("err@node_Read: (download_post) id=" + id + ": " + err_msg)
 			responder.RespondWithError(w, r, http.StatusBadRequest, err_msg)
+			return
+		}
+		if u.ReadOnly { // it sends the file to an address of the caller's choice
+			request.AuthError(e.ErrReadOnlyKey, w, r)
 			return
 		}
 		if n.Type == "subset" {

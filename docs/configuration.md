@@ -76,10 +76,11 @@ Changes from the parser used before Shock switched to go-ini:
 | bvbrc | bool | false | Accept signed BV-BRC tokens (`Authorization: OAuth\|Bearer <token>`) |
 | bvbrc_issuers | string | the two production servers | Comma-separated https key URLs whose BV-BRC tokens are accepted. The BV-BRC alpha and beta servers are not accepted unless listed here, e.g. on a development server. With `bvbrc=true` an empty list or an invalid URL stops the server at start |
 | service_tokens_file | string | "" | File with the keys of Shock-local service accounts, mode 0600; read again when it changes. See [Authorization](API/Authorization.md) |
-| trusted_proxies | string | "" | Comma-separated addresses or networks of reverse proxies in front of Shock. For requests from them the client's address is the last one in `X-Forwarded-For`; used for the `from=` limits and the last use of service keys. List only proxies that set or extend this header themselves |
+| trusted_proxies | string | "" | Comma-separated addresses or networks of reverse proxies in front of Shock. For requests from them the client's address is the last one in `X-Forwarded-For`; used for the `from=` limits and the last use of service and personal API keys. List only proxies that set or extend this header themselves |
 | oidc_providers | string | "" | OpenID Connect providers whose ID tokens are accepted: comma-separated `<label> <issuer URL> <client id> [<client id> ...]` entries, e.g. `google https://accounts.google.com 1234.apps.googleusercontent.com`. See [Authorization](API/Authorization.md) |
 | oidc_signup | bool | false | Let every account of an oidc provider log in. When off, only accounts that have a user record here can: those granted access to a node, or linked to another account |
 | account_links | bool | false | Let users link several logins to one account (`/user/links`) |
+| api_keys | bool | false | Let users make personal API keys for their own programs (`/user/keys`). See [Authorization](API/Authorization.md) |
 | globus_token_url | string | "" | Globus token URL for authentication |
 | globus_profile_url | string | "" | Globus profile URL for authentication |
 | oauth_urls | string | "" | Comma-separated list of OAuth URLs |

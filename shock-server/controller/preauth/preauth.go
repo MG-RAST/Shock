@@ -3,6 +3,7 @@ package preauth
 
 import (
 	"errors"
+	"github.com/MG-RAST/Shock/shock-server/auth/apikey"
 	"github.com/MG-RAST/Shock/shock-server/auth/service"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	"github.com/MG-RAST/Shock/shock-server/db"
@@ -52,10 +53,19 @@ func PreAuthRequest(w http.ResponseWriter, r *http.Request) {
 			fetchUnauthorized(w, r, id+" was made with a service key that was removed")
 			return
 		}
+		if p.APIKey != "" {
+			if ok, err := apikey.Valid(p.APIKey); err != nil {
+				fetchError(w, r, http.StatusInternalServerError, "(apikey.Valid) "+err.Error())
+				return
+			} else if !ok {
+				fetchUnauthorized(w, r, id+" was made with an API key that was revoked or has expired")
+				return
+			}
+		}
 		switch p.Type {
 		case "download":
 			// the preauth is consumed by streamDownload once streaming starts
-			streamDownload(w, r, id, p.Creator, p.Nodes, p.Options)
+			streamDownload(w, r, id, p.Creator, p.APIKey != "", p.Nodes, p.Options)
 		default:
 			responder.RespondWithError(w, r, http.StatusNotFound, "Preauthorization type not supported: "+p.Type)
 		}
@@ -156,7 +166,7 @@ func claimPreAuth(w http.ResponseWriter, r *http.Request, pid string) bool {
 // handle download and its options
 // Everything that can fail is checked before the preauth is claimed, so a
 // failed fetch leaves the preauth usable.
-func streamDownload(w http.ResponseWriter, r *http.Request, pid string, creator string, nodes []string, options map[string]string) {
+func streamDownload(w http.ResponseWriter, r *http.Request, pid string, creator string, withAPIKey bool, nodes []string, options map[string]string) {
 	// get defaults
 	filename := pid
 	var filterFunc filter.FilterFunc = nil
@@ -194,6 +204,9 @@ func streamDownload(w http.ResponseWriter, r *http.Request, pid string, creator 
 	cu, ok := loadCreator(w, r, creator)
 	if !ok {
 		return
+	}
+	if withAPIKey && cu != nil {
+		cu.Admin = false // an API key has no admin rights
 	}
 
 	// process nodes

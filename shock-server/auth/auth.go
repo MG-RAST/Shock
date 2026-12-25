@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/MG-RAST/Shock/shock-server/auth/apikey"
 	"github.com/MG-RAST/Shock/shock-server/auth/basic"
 	"github.com/MG-RAST/Shock/shock-server/auth/bvbrc"
 	"github.com/MG-RAST/Shock/shock-server/auth/globus"
@@ -76,14 +77,20 @@ func Initialize() error {
 	authCache = cache{m: make(map[string]cacheValue)}
 	authRejected.reset()
 	authMethods = []authMethod{}
+	if err := service.SetTrustedProxies(conf.AUTH_TRUSTED_PROXIES); err != nil {
+		return fmt.Errorf("[Auth] trusted_proxies: %w", err)
+	}
 	if conf.AUTH_SERVICE_TOKENS_FILE != "" {
 		if err := service.Load(conf.AUTH_SERVICE_TOKENS_FILE); err != nil {
 			return err
 		}
-		if err := service.SetTrustedProxies(conf.AUTH_TRUSTED_PROXIES); err != nil {
+		authMethods = append(authMethods, exclusive(service.Auth))
+	}
+	if conf.AUTH_API_KEYS {
+		if err := apikey.Initialize(); err != nil {
 			return err
 		}
-		authMethods = append(authMethods, exclusive(service.Auth))
+		authMethods = append(authMethods, exclusive(apikey.Auth))
 	}
 	if conf.AUTH_BVBRC {
 		if err := bvbrc.SetIssuers(conf.AUTH_BVBRC_ISSUERS); err != nil {
@@ -138,6 +145,12 @@ func Authenticate(header string) (u *user.User, err error) {
 	}
 	if err = authRejected.lookup(header); err != nil {
 		return nil, err
+	}
+
+	if !conf.AUTH_API_KEYS && apikey.IsKey(header) {
+		// a key made before the option was switched off is not sent to a
+		// remote token server
+		return nil, ErrInvalidCredentials
 	}
 
 	generation := authCache.currentGeneration()
@@ -232,6 +245,11 @@ func LoginToLink(header string) (*user.User, error) {
 		return nil, ErrInvalidCredentials
 	}
 	return u, err
+}
+
+// ForgetKey drops the remembered login of a personal API key that was revoked.
+func ForgetKey(hash string) {
+	authCache.dropKey(hash)
 }
 
 // ForgetLogins drops all remembered logins and refusals. It is called when

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/MG-RAST/Shock/shock-server/auth"
+	"github.com/MG-RAST/Shock/shock-server/auth/apikey"
 	"github.com/MG-RAST/Shock/shock-server/auth/service"
 	"github.com/MG-RAST/Shock/shock-server/conf"
 	e "github.com/MG-RAST/Shock/shock-server/errors"
@@ -71,6 +72,12 @@ func Authenticate(req *http.Request) (u *user.User, err error) {
 			return nil, err
 		}
 	}
+	if u.APIKey != "" {
+		apikey.Used(u.APIKey, clientAddr(req))
+		if u.ReadOnly && req.Method != http.MethodGet && req.Method != http.MethodHead {
+			return nil, e.ErrReadOnlyKey
+		}
+	}
 	return
 }
 
@@ -113,6 +120,8 @@ func AuthError(err error, w http.ResponseWriter, r *http.Request) error {
 	case errors.Is(err, auth.ErrUnavailable):
 		w.Header().Set("Retry-After", AuthRetryAfter)
 		status, msg = http.StatusServiceUnavailable, e.AuthUnavailable
+	case errors.Is(err, e.ErrReadOnlyKey):
+		status, msg = http.StatusForbidden, err.Error()
 	// well-formed header with unknown username or wrong password
 	case errors.Is(err, auth.ErrInvalidCredentials) || err.Error() == e.InvalidCredentials:
 		status = http.StatusUnauthorized
