@@ -8,7 +8,7 @@ import (
 // GetAcl retrieves the ACL for a node.
 func (c *Client) GetAcl(ctx context.Context, nodeID string) (*DisplayAcl, error) {
 	var acl DisplayAcl
-	if err := c.doRequest(ctx, "GET", "/node/"+nodeID+"/acl", nil, &acl); err != nil {
+	if err := c.doRequest(ctx, "GET", "/node/"+nodeID+"/acl/", nil, &acl); err != nil {
 		return nil, err
 	}
 	return &acl, nil
